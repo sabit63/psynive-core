@@ -82,7 +82,7 @@ pub use value::{ValueState, ValueTrace};
 use memnive_core::{ConversationId, Core, EnvironmentId, EnvironmentInfo, SaveInput, ScopeId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, config::DbConfig, params};
 use std::cell::OnceCell;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::path::Path;
 use std::time::Duration;
 use uuid::Uuid;
@@ -639,6 +639,42 @@ impl Psynive {
                 |row| row.get(0),
             )
             .optional()?)
+    }
+
+    /// Checks a partner ID without opening a persona or registering the partner.
+    ///
+    /// # Errors
+    /// Returns an error unless the ID contains 1 to 40 lowercase ASCII letters,
+    /// digits, underscores or hyphens.
+    pub fn validate_partner_id(id: &str) -> Result<()> {
+        validate_id("partner_id", id)
+    }
+
+    /// Lists known partners in ID order without creating scopes or sessions.
+    ///
+    /// Partner backgrounds and notes can exist before the first conversation.
+    /// A conversation scope can also survive an interrupted registration.
+    ///
+    /// # Errors
+    /// Returns an error on cancellation or if either store cannot be read.
+    pub fn list_partners(&self, cancel: &Cancel) -> Result<Vec<String>> {
+        cancel.check()?;
+        let mut partners = BTreeSet::new();
+        let mut statement = self.db.prepare("SELECT partner_id FROM partner")?;
+        for id in statement.query_map([], |row| row.get::<_, String>(0))? {
+            cancel.check()?;
+            partners.insert(id?);
+        }
+        for scope in self.memory.list_scopes(cancel)? {
+            cancel.check()?;
+            if let Some((kind, id)) = scope.name.split_once('-')
+                && matches!(kind, "partner" | "background" | "notes")
+                && Self::validate_partner_id(id).is_ok()
+            {
+                partners.insert(id.to_owned());
+            }
+        }
+        Ok(partners.into_iter().collect())
     }
 
     /// Checks for a stored conversation without registering a partner or session.

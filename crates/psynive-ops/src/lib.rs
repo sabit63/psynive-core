@@ -23,6 +23,7 @@ const USAGE: &str = "Usage
   psynive-ops reset --persona <id> [--home <dir>] [--dry-run] [--confirm <id>] [--force] [--drop-backgrounds]
   psynive-ops background add --persona <id> [--home <dir>] --backgrounds <backgrounds.json>
   psynive-ops learn <reflection|consolidation|vector|knowledge> --persona <id> [--home <dir>] [--partner <id>] [--max-steps <N>] [--wait-in-use <seconds>] [--retry-api <N>] [--max-calls-24h <N>]
+  psynive-ops learn run --persona <id> [--home <dir>] [--partner <id>] [--max-steps <N>] [--deadline-secs <seconds>] [--wait-in-use <seconds>] [--retry-api <N>] [--max-calls-24h <N>]
   psynive-ops reflection status --persona <id> [--home <dir>]
   psynive-ops reflection clear --persona <id> [--home <dir>] --partner <id>
   psynive-ops inspect state --persona <id> [--home <dir>] --partner <id>

@@ -129,6 +129,7 @@ psynive-ops inspect context --persona <人格の ID> [--home <家>] --partner <i
 
 ```
 psynive-ops learn <reflection|consolidation|vector|knowledge> --persona <人格の ID> [--home <家>] [--partner <id>] [--max-steps <N>] [--wait-in-use <秒>] [--retry-api <N>] [--max-calls-24h <N>]
+psynive-ops learn run --persona <人格の ID> [--home <家>] [--partner <id>] [--max-steps <N>] [--deadline-secs <秒>] [--wait-in-use <秒>] [--retry-api <N>] [--max-calls-24h <N>]
 ```
 
 | 処理 | すること |
@@ -137,6 +138,29 @@ psynive-ops learn <reflection|consolidation|vector|knowledge> --persona <人格�
 | `consolidation` | まとめる手順。相手ごとの考えを、人格自身の経験則にまとめる（[Core の仕様](../core/spec.md)の 5.4） |
 | `vector` | 許した会話、背景と背景由来の知識を、1 回分だけ埋め込む（[Core の仕様](../core/spec.md)の 5.8.1） |
 | `knowledge` | 背景から知識グラフを作る（[Core の仕様](../core/spec.md)の 5.8.2）。`vector` の設定から背景の埋め込みを組む。組めなければ、Entity が同じかの判断を省き、組み立てに失敗したときは警告する |
+
+**一巡する。** `learn run` は、指定した人格の `models.json` で有効な処理を一巡して終了する。ファイルがなければ全処理を、節がないか `null` または `enabled: false` ならその処理を飛ばす。測定用の `Hooks` とは併用できない。
+
+1. `reflection` で内省する。
+2. `consolidation` で相手ごとの考えをまとめる。
+3. 対象の相手全員について、順に `knowledge` を進める。
+4. 同じ順で全員の `vector` を進める。これにより、今回取り出した知識も同じ一巡で埋め込める。
+
+`--partner <id>`（例は `--partner=--alice`）を渡すと、3 と 4 だけをその相手に絞る。指定した ID は内省の前に検査し、形式が誤っていればモデルを呼ばずに終了する。省くと、3 と 4 の少なくとも一方が有効な場合に限り、相手を一度調べる。`persona.db` の登録と `memory.db` の `partner-X`、`notes-X`、`background-X` から相手の ID を集め、重複を除いて昇順に並べる。共通の背景だけでは相手は決まらない。相手がいなければその旨を表示し、3 と 4 を飛ばす。
+
+- `--max-steps` は処理ごとの上限で、3 と 4 ではさらに相手ごとに数え直す。既定は 1 である。
+- `--deadline-secs` は `run` 専用で、起動からの制限時間を正の 64 ビット符号なし整数の秒数で指定する。省略時は時間を制限しない。各処理、各回、待機の前に残り時間を確かめ、フォルダの空き待ちも API のやり直し待ちも残り時間に収める。期限に達したら `Learning deadline reached.` と出して終了する。実行中の 1 回は結果の確定まで待つため、終了時刻は期限を過ぎることがある。
+- 処理の順と相手の ID 順は毎回同じである。前の処理や相手に時間を使い切ると、後ろの処理や相手には何度起動しても順番が回ってこない。`--deadline-secs` を指定するときは、`--max-steps` と `--retry-api` を小さめにし、最後の相手まで進めているかを出力で確かめる。
+- `--wait-in-use` は相手の一覧取得を含む一巡全体で分け合う。`--retry-api` と `--max-calls-24h` は 1 と 2 だけに効く。下表のとおり両処理の呼出しを合算し、上限に達しても 3 と 4 には進む。
+- 失敗したら処理名と理由、相手別ならその ID を標準エラー出力に示し、独立した処理を続ける。空き待ちを使い切った場合や、1 と 2 で最後の回が API 障害だった場合も失敗に含める。API 障害のあと、やり直せずに期限に達した場合も失敗のままである。
+- 3 と 4 では、設定やキーを読み込めないとき、人格のフォルダを開けないとき、処理結果に API 障害が報告されたときは、その処理の残りの相手を飛ばす。同じ設定や共通の背景で同じ失敗を繰り返さないためである。`knowledge` で残りの相手を飛ばしても、`vector` は最初の相手から実行する。相手固有の保存エラーなら次の相手に進む。相手の一覧取得に失敗したら、3 と 4 は実行できない。
+- 最後に失敗箇所をまとめて終了コード 1 を返す。失敗がなければ期限到達や呼出し上限だけでは失敗にせず、0 を返す。取消しはその時点で一巡を打ち切り、取消しのエラーを返す。
+
+```sh
+psynive-ops learn run --persona aoi --max-steps 4 --deadline-secs 600 --wait-in-use 60 --retry-api 2 --max-calls-24h 200
+```
+
+**処理を個別に実行する。** 以下は処理を 1 つ選んだ場合の動きである。各回の出力と実行管理の規則は、上記の違いを除いて `run` でも共通である。
 
 - `--max-steps`、`--retry-api`、`--max-calls-24h` は正の 32 ビット符号なし整数、`--wait-in-use` は正の 64 ビット符号なし整数である。重複指定はできない。
 - `--partner` は、`vector` と `knowledge` では要り、ほかでは渡せない。
@@ -319,7 +343,48 @@ psynive-ops reset --persona aoi --drop-backgrounds --confirm aoi
 
 ### 3.2 学びを回す時機と待機
 
-いまは、人かハーネスが `learn` を回す。起動の時機と次の実行までの待機は、運用者かハーネスが決める。生成後の確定だけをやり直す待機は Core が担う（2.2）。MCP サーバーには持たせない（[MCP の設計判断](../mcp/decisions.md)の 2）。待ち、API 障害のやり直し、呼出し回数の上限は、`learn` のオプションにある（2.2）。
+`learn run`（2.2）は一巡ごとに終了する。起動の時機と次の起動までの待機は外部のスケジューラが担う。MCP サーバーには持たせず（[MCP の設計判断](../mcp/decisions.md)の 2）、学びのための常駐プロセスも置かない。生成後の確定だけをやり直す待機は Core が担う。
+
+以下は 1 時間ごとに人格 `aoi` の学びを起動する例である。いずれか 1 つを選び、実行ファイルと家の絶対パスを環境に合わせる。モデルのキーは、起動するプロセスが `models.json` の指定した環境変数から読めるようにする。
+
+**launchd** では利用者の LaunchAgent の plist に次の項目を置く。
+
+```xml
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.psynive.learn.aoi</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/local/bin/psynive-ops</string><string>learn</string><string>run</string>
+    <string>--persona</string><string>aoi</string><string>--home</string><string>/Users/me/.psynive</string>
+    <string>--deadline-secs</string><string>600</string>
+    <string>--wait-in-use</string><string>60</string>
+  </array>
+  <key>StartInterval</key><integer>3600</integer>
+</dict></plist>
+```
+
+**systemd** では同名のサービスとタイマーを利用者用に用意し、`systemctl --user enable --now psynive-learn.timer` でタイマーを有効にする。ログアウト中も利用者のタイマーを動かすには、必要に応じて `loginctl enable-linger <ユーザー名>` を実行する。サービス停止時には `KillSignal=SIGINT` で `learn` に取消しを伝える。
+
+```ini
+# psynive-learn.service
+[Service]
+Type=oneshot
+KillSignal=SIGINT
+ExecStart=/usr/local/bin/psynive-ops learn run --persona aoi --home /home/me/.psynive --deadline-secs 600 --wait-in-use 60
+```
+
+```ini
+# psynive-learn.timer
+[Timer]
+OnCalendar=hourly
+[Install]
+WantedBy=timers.target
+```
+
+**cron** では利用者の crontab に次の行を加える。
+
+```cron
+0 * * * * /usr/local/bin/psynive-ops learn run --persona aoi --home /home/me/.psynive --deadline-secs 600 --wait-in-use 60
+```
 
 - 決めること: いつ回すか（会話の終わり、決まった時刻、Hook など）。ホストのモデルで回す入口（材料を作り、返答を適用する）は SDK にある（[Core の仕様](../core/spec.md)の 5.4 と 5.9）。
 - `vector` と `knowledge` の API 障害の再試行方針は、共通背景 Scope での競合を踏まえて決める。`vector` の呼出し中の DB 解放は、`memnive-core` が予約と確定を分けられるようになってから対応する。

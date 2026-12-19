@@ -268,3 +268,46 @@ fn create_and_record_backgrounds_share_keys_but_different_times_are_distinct() {
         2
     );
 }
+
+#[test]
+fn list_partners_unions_scopes_and_registrations_without_creating_sessions() {
+    let (_dir, sdk) = setup();
+    let cancel = Cancel::new();
+    sdk.record_background(&Global, "shared", None, None, &cancel)
+        .unwrap();
+    for name in ["internal", "internal-joe", "partner-", "background-a.b"] {
+        sdk.create_named_scope(name, &cancel).unwrap();
+    }
+    assert!(sdk.list_partners(&cancel).unwrap().is_empty());
+
+    sdk.record_utterance(&utterance("zoe"), &cancel).unwrap();
+    for id in ["zoe", "--alice", "bob-jr"] {
+        sdk.record_background(&Partner(id.into()), "private", None, None, &cancel)
+            .unwrap();
+    }
+    sdk.record_note("carol", "note", 1, None, &cancel).unwrap();
+    sdk.create_named_scope("partner-dan", &cancel).unwrap();
+    let other = sdk.create_named_scope("legacy", &cancel).unwrap();
+    sdk.db
+        .execute(
+            "INSERT INTO partner(partner_id, scope_id) VALUES ('eve', ?)",
+            [other],
+        )
+        .unwrap();
+    let before = sdk.db.total_changes();
+    let scope_count = sdk.memory.list_scopes(&cancel).unwrap().len();
+    for _ in 0..2 {
+        assert_eq!(
+            sdk.list_partners(&cancel).unwrap(),
+            ["--alice", "bob-jr", "carol", "dan", "eve", "zoe"]
+        );
+    }
+    assert_eq!(sdk.db.total_changes(), before);
+    assert_eq!(sdk.memory.list_scopes(&cancel).unwrap().len(), scope_count);
+    assert_eq!(sdk.scope("dan").unwrap(), None);
+    cancel.cancel();
+    assert_eq!(
+        sdk.list_partners(&cancel).unwrap_err().to_string(),
+        Error::from(cancel.check().unwrap_err()).to_string()
+    );
+}

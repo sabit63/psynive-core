@@ -21,7 +21,11 @@ use std::{
 pub struct ModelsJson(Map<String, Value>);
 
 impl ModelsJson {
-    pub(crate) fn read(dir: &Path) -> Result<Option<Self>> {
+    /// Reads models.json from a persona directory, returning None for a missing file.
+    ///
+    /// # Errors
+    /// Returns file access or JSON parsing errors.
+    pub fn read(dir: &Path) -> Result<Option<Self>> {
         match fs::read(dir.join("models.json")) {
             Ok(bytes) => Self::parse(&bytes).map(Some),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -51,20 +55,24 @@ impl ModelsJson {
         Ok(Self(sections))
     }
 
+    /// Checks whether a section should be processed, without validating its settings.
+    pub fn is_enabled(&self, job: Learning<'_>) -> bool {
+        self.enabled_section(job).is_some()
+    }
+
     /// Parses the section for `job`, or returns `None` when the section is absent, null or has
     /// `enabled: false`.
     pub fn section<T: DeserializeOwned>(&self, job: Learning<'_>) -> Result<Option<T>> {
-        let Some(section) = self.raw_section(job) else {
-            return Ok(None);
-        };
-        if section.is_null() || section["enabled"] == false {
-            return Ok(None);
-        }
-        Ok(Some(deserialize_section(section)?))
+        self.enabled_section(job)
+            .cloned()
+            .map(deserialize_section)
+            .transpose()
     }
 
-    fn raw_section(&self, job: Learning<'_>) -> Option<Value> {
-        self.0.get(job.name()).cloned()
+    fn enabled_section(&self, job: Learning<'_>) -> Option<&Value> {
+        self.0
+            .get(job.name())
+            .filter(|section| !section.is_null() && section["enabled"] != false)
     }
 }
 
@@ -224,7 +232,9 @@ impl Persona {
                     .flatten();
                 generator.map(|generator| {
                     let vector = background_embedding(
-                        settings.raw_section(Learning::Vector { partner_id }),
+                        settings
+                            .enabled_section(Learning::Vector { partner_id })
+                            .cloned(),
                         key,
                     )
                     .unwrap_or_else(|e| {
@@ -502,10 +512,7 @@ fn background_embedding(
     let Some(section) = section else {
         return Ok(None);
     };
-    if section.is_null()
-        || section["enabled"] == false
-        || section["materials"]["background"] == false
-    {
+    if section["materials"]["background"] == false {
         return Ok(None);
     }
     deserialize_section::<VectorSettings>(section)?.build(key)

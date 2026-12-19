@@ -201,6 +201,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 相手の発言 | `record_utterance` | `UtteranceInput` の原文を保存し、対応する `Trace` を返す |
 | 人格の応答 | `record_turn` | `TurnInput` の原文を保存し、`InputId` を返す。痕跡は作らない |
 | 応答の材料 | `prepare_turn_context` | 相手、会話、問い、任意の文字予算と類似度の下限、任意の `Embedding` を受け、`TurnContext` を返す |
+| 相手の ID の検査 | `Psynive::validate_partner_id` | DB を開かずに、ID が英小文字・数字・`_`・`-` の 1〜40 文字かを調べる。登録の有無は問わない |
+| 相手の一覧 | `Psynive::list_partners` | `persona.db` の登録と `memory.db` の `partner-X`、`notes-X`、`background-X` から相手の ID を集め、重複を除いて昇順で返す。共通の背景や内部用の Scope は除く。会話のない相手も含み、相手・会話・Scope を新たに作らない |
 | 会話の有無 | `session_exists` | 相手と会話の ID の会話が保存されているかを、相手と会話を登録せずに返す |
 | 記憶を引く | `search_memories`、`find_memories`、`memory_context` | 一致の順、新しい順、指定した原文の前後を、全文で返す（5.6.1） |
 | 覚え書き | `record_note`、`list_notes` | その相手の覚え書きを追記し、`InputId` を返す。残っている覚え書きを保存順に一覧する |

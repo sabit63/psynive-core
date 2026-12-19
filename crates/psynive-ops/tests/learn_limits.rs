@@ -2,6 +2,23 @@ use super::*;
 use crate::tests::{create, record, reflect};
 use psynive_core::{ApiErrorKind::*, Psynive};
 
+impl LearningRun<'_> {
+    fn run(
+        &self,
+        out: &mut dyn Write,
+        step: impl FnMut(NonZeroU32) -> psynive_core::Result<LearnStep>,
+        mut sleep: impl FnMut(Duration),
+        now_ms: impl FnMut() -> i64,
+    ) -> Result<()> {
+        self.run_steps(
+            &mut Budget::new(self.limits, &|| Duration::MAX, &mut sleep),
+            out,
+            step,
+            now_ms,
+        )
+    }
+}
+
 struct Fixture {
     cancel: Cancel,
     _home: tempfile::TempDir,
@@ -29,6 +46,7 @@ impl Fixture {
 
     fn job<'a>(&'a self, stage: &'a str, max_steps: u32, limits: Limits) -> LearningRun<'a> {
         LearningRun {
+            cycle: false,
             cancel: &self.cancel,
             stage,
             persona: &self.persona,
