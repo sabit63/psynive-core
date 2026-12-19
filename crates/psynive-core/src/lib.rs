@@ -39,7 +39,9 @@ pub use consolidation::{
 pub use context::{
     Background, ContextBelief, Message, TurnContext, TurnContextInput, VectorReport,
 };
-pub use conversation::{Confirmation, Conversation, Turn, fence};
+pub use conversation::{
+    Confirmation, Conversation, KnowledgeSearch, MemoryFind, MemorySearch, Turn, fence,
+};
 pub use error::{Error, Result};
 pub use folder::{
     DeleteReport, NewBackground, Persona, PersonaTargetInfo, ResetOptions, ResetReport,

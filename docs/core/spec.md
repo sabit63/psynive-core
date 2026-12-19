@@ -144,9 +144,18 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 入口 | すること |
 |---|---|
 | `seed` | 開いたときの `Seed` を参照する |
-| `turn` | 相手の発言を保存し、`Turn` にそれを問いにした `context`（`TurnContext`）と保存したか（`saved`）を返す。文字予算、類似度の下限、`Embedding` は渡さない |
+| `load_embedding` | Seed を照合し、`models.json` の `vector` 節から任意の `HttpEmbedding` を組み立てる（`memory.db` の排他は取らない。ファイル不在、`null`、`enabled: false` は `None`） |
+| `set_belief_budget` | `turn` 系と `prepare_context` で渡す文字予算を設定する（既定は `None`） |
+| `turn` | 相手の発言を保存し、`Turn` にそれを問いにした `context`（`TurnContext`）と保存したか（`saved`）を返す。文字予算は設定値を使い、類似度の下限と `Embedding` は渡さない |
 | `turn_with_dedupe_key` | `turn` と同じ処理に、任意の重複防止のキーを渡せる。発言の保存後に文脈の取得に失敗しても、同じキー（`dedupe_key`）、発言（`message`）、時刻（`now`）で再試行すれば発言と痕跡は重複しない。同じキーで発言か時刻を変えると、記憶の側が `Conflict` を返す |
-| `reply` | 人格の応答を保存し、保存したかを返す |
+| `turn_with_options` | `turn_with_dedupe_key` に、任意の `Embedding` も渡せる |
+| `prepare_context` | 新しいターンを始め、相手の発言を保存せずに、設定した文字予算と任意の `Embedding` で `TurnContext` だけを返す |
+| `record_utterance` | 保存の停止を解除せず、相手の発言だけを任意の `dedupe_key` 付きで保存し、保存したかを返す |
+| `reply`、`reply_with_dedupe_key` | 人格の応答を任意の `dedupe_key` 付きで保存し、保存したかを返す。発言と応答は同じ相手の Scope を共有するため、別のキーを渡す。同じキーで本文か時刻を変えると `Conflict` を返す |
+| `search_memories` | `MemorySearch` と任意の `Embedding` で、その相手に渡せる原文を一致の順に引く（`query` の空白や範囲外の `min_similarity` は `Invalid`） |
+| `find_memories`、`find_memories_more` | `MemoryFind` で一致する原文を新しい順に引く。SDK の cursor をハンドル内の不透明な UUID に包んで返し、同じ条件の再試行では同じ UUID を返す。忘却の実行成功時に控えを消し、`CursorExpired` は `Invalid("cursor")` に写す |
+| `memory_context` | その相手の会話の原文と前後（各 0〜50。超えれば `Invalid("window")`）を会話の順に読む |
+| `search_knowledge` | `KnowledgeSearch` と任意の `Embedding` で、共通とその相手の背景から作った知識グラフの Claim を引く |
 | `remember` | 覚え書きを追記する。その相手の最新の覚え書きと同じ文なら、保存しない |
 | `forget_search`、`forget_search_more` | 忘却の候補を探し（`find_forget_candidates`）、示した候補を覚える |
 | `forget_preview` | 示した候補に限り、`Confirmation`（下見、対象の候補、確認札）を返す |
@@ -155,19 +164,21 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | `begin_search`、`begin_preview` | 引数を読む前に保存を止める。`begin_preview` だけが以前の札も消す |
 | `finish_forgetting` | 引数を読めなかったときにも、Seed を照合して後片付けをする。保存の状態や札は変えない |
 
-下見の直前に、選んだ ID がすでに忘却されていないかを確かめる。1 件でも忘却されていれば、該当する候補をすべて会話の控えから外し、抜粋も確認札も渡さずに `Error::Forgotten` を返す。
+下見の直前に、選んだ ID がすでに忘却されていないかを確かめる。1 件でも忘却されていれば、該当する候補をすべて会話の控えから外し、抜粋も確認札も渡さずに `Error::Forgotten` を返す。意味の検索を行う操作では、埋め込みの HTTP 呼出し中も `memory.db` の排他を保持するため、対話用途では `vector.timeout_secs` を短めに設定する。
 
 **確認札。** 札は、原文の ID の集合と、下見の照合用の `check` に結ぶ。発行から 0 ミリ秒以上 3,600,000 ミリ秒未満に 1 回限り使える。札と対象と期限が合えば、消す前に使い切る。次の下見と取りやめでも失効する。札が無効なら `InvalidConfirmation`、消える範囲が変われば何も消さずに `ForgetChanged` を返す。途中で失敗したら、後片付けを試みてから `ForgetFailed` を返す。札は同意の証明ではない。相手に確かめるのは、ホストである。
 
-**保存を止める範囲。** 候補を探すか下見をしてから、実行の成功か取りやめのあとの次の `turn` または `turn_with_dedupe_key` までは、次のとおりにする。保存してから消すと、中断したときに、忘却の頼みの文が残るためである。
+**保存を止める範囲。** 候補を探すか下見をしてから、実行の成功か取りやめのあとの次の `turn` 系または `prepare_context` までは、次のとおりにする。保存してから消すと、中断したときに、忘却の頼みの文が残るためである。
 
 | 入口 | 忘却の途中 | 実行の成功か取りやめのあと |
 |---|---|---|
-| `turn`、`turn_with_dedupe_key` | 文脈だけを返し、発言を保存しない | 保存を戻し、発言を保存する |
-| `reply` | 保存しない | 同じ |
+| `turn`、`turn_with_dedupe_key`、`turn_with_options` | 文脈だけを返し、発言を保存しない | 保存を戻し、発言を保存する |
+| `prepare_context` | 文脈だけを返す | 保存を戻し、文脈だけを返す |
+| `record_utterance`、`reply`、`reply_with_dedupe_key` | 保存しない | 同じ |
 | `remember` | `ForgetActive` | `ForgetEnding` |
+| `search_memories`、`find_memories`、`find_memories_more`、`memory_context`、`search_knowledge` | 読取りのみ（保存の状態や忘却候補を変えない） | 同じ |
 
-途中の状態は、`Conversation` の中にだけある。閉じれば消える。
+途中の状態は、`Conversation` の中にだけある。閉じれば消える。別プロセスで動く Hook から `Conversation::open` する場合は、ホスト側で忘却の進行状態と保存除外を共有する必要がある。
 
 材料を文にするのは、アダプタである。`fence` は、本文の中で最も長く続く backtick より長い（3 つ以上の）フェンスを返す。発言をこれで囲めば、本文が見出しを偽れない。
 

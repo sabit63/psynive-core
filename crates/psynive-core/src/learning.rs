@@ -11,14 +11,35 @@ use serde_json::{Map, Value};
 use std::{
     fs, io,
     num::NonZeroU32,
+    path::Path,
     thread,
     time::{Duration, Instant},
 };
 
-/// models.json as `Persona::learner` reads it.
+/// models.json as read by `Persona::learner` and `Conversation::load_embedding`.
 pub struct ModelsJson(Map<String, Value>);
 
 impl ModelsJson {
+    pub(crate) fn read(dir: &Path) -> Result<Option<Self>> {
+        match fs::read(dir.join("models.json")) {
+            Ok(bytes) => Self::parse(&bytes).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    pub(crate) fn embedding(
+        &self,
+        partner_id: &str,
+        key: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<HttpEmbedding>> {
+        let Some(settings) = self.section::<VectorSettings>(Learning::Vector { partner_id })?
+        else {
+            return Ok(None);
+        };
+        settings.build(key)
+    }
+
     /// Requires one JSON object with unique keys in every object.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
@@ -174,10 +195,8 @@ impl Persona {
         job: Learning<'_>,
         key: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Option<Learner>> {
-        let settings = match fs::read(self.dir().join("models.json")) {
-            Ok(bytes) => ModelsJson::parse(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::Io(e)),
+        let Some(settings) = ModelsJson::read(self.dir())? else {
+            return Ok(None);
         };
         let mut warning = None;
         let job = match job {
@@ -194,10 +213,7 @@ impl Persona {
                 .flatten()
                 .map(Job::Consolidation),
             Learning::Vector { partner_id } => settings
-                .section::<VectorSettings>(job)?
-                .map(|settings| settings.build(key))
-                .transpose()?
-                .flatten()
+                .embedding(partner_id, key)?
                 .map(|v| Job::Vector(partner_id.into(), v)),
             Learning::Knowledge { partner_id } => {
                 let generator = settings

@@ -1,6 +1,8 @@
 use crate::{
-    Cancel, Error, ForgetCandidate, ForgetCandidateInput, ForgetCandidates, ForgetCheck,
-    ForgetPreview, ForgetReport, Home, InputId, Psynive, Result, Seed, TurnContext,
+    Cancel, Embedding, Error, FindMemoriesInput, ForgetCandidate, ForgetCandidateInput,
+    ForgetCandidates, ForgetCheck, ForgetPreview, ForgetReport, Home, HttpEmbedding, InputId,
+    KnowledgeItem, MemoryItem, MemoryPage, MemoryTargets, ModelsJson, Psynive, Result,
+    SearchKnowledgeInput, SearchMemoriesInput, SearchMemoriesOutput, Seed, TurnContext,
     TurnContextInput, TurnInput, UtteranceInput, folder, validate_ids,
 };
 use std::{
@@ -15,6 +17,8 @@ pub struct Conversation {
     partner: String,
     session: String,
     seed: Seed,
+    belief_budget: Option<usize>,
+    memory_pages: HashMap<String, FindMemoriesInput>,
     cleaned: bool,
     mode: Mode,
     shown: HashMap<InputId, ForgetCandidate>,
@@ -34,6 +38,32 @@ struct Ticket {
     ids: Vec<InputId>,
     check: ForgetCheck,
     issued: i64,
+}
+
+/// Search originals visible to this conversation's partner.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MemorySearch<'a> {
+    pub query: &'a str,
+    pub targets: MemoryTargets,
+    pub limit: Option<u32>,
+    pub min_similarity: Option<f64>,
+}
+
+/// Filter originals by words and a half-open interval of Unix milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryFind<'a> {
+    pub targets: MemoryTargets,
+    pub words: Option<&'a str>,
+    pub from: Option<i64>,
+    pub to: Option<i64>,
+}
+
+/// Search claims derived from shared and partner-specific background.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct KnowledgeSearch<'a> {
+    pub query: &'a str,
+    pub limit: Option<u32>,
+    pub min_similarity: Option<f64>,
 }
 
 /// Reply context and whether the partner's message was recorded.
@@ -61,6 +91,8 @@ impl Conversation {
             dir,
             partner: partner_id.into(),
             session: session_id.into(),
+            belief_budget: None,
+            memory_pages: HashMap::new(),
             cleaned: false,
             mode: Mode::Normal,
             shown: HashMap::new(),
@@ -75,6 +107,25 @@ impl Conversation {
 
     pub fn seed(&self) -> &Seed {
         &self.seed
+    }
+
+    /// Builds the optional vector model from models.json without opening memory.db.
+    pub fn load_embedding(
+        &self,
+        key: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<HttpEmbedding>> {
+        if folder::read_seed(&self.dir)? != self.seed {
+            return Err(Error::SeedMismatch);
+        }
+        let Some(settings) = ModelsJson::read(&self.dir)? else {
+            return Ok(None);
+        };
+        settings.embedding(&self.partner, key)
+    }
+
+    /// Limits characters in beliefs and supporting messages. Fixed seeds always remain.
+    pub fn set_belief_budget(&mut self, budget: Option<usize>) {
+        self.belief_budget = budget;
     }
 
     fn database(&mut self, forgetting: bool, cancel: &Cancel) -> Result<Psynive> {
@@ -106,40 +157,131 @@ impl Conversation {
         dedupe_key: Option<&str>,
         cancel: &Cancel,
     ) -> Result<Turn> {
+        self.turn_with_options(message, now, dedupe_key, None, cancel)
+    }
+
+    /// Starts a turn with optional retry identification and semantic search.
+    pub fn turn_with_options(
+        &mut self,
+        message: &str,
+        now: i64,
+        dedupe_key: Option<&str>,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<Turn> {
+        let sdk = self.start_turn(message, cancel)?;
+        let saved = self.save_utterance(&sdk, message, now, dedupe_key, cancel)?;
+        let context = self.context(&sdk, message, embedding, cancel)?;
+        Ok(Turn { context, saved })
+    }
+
+    /// Starts a turn without saving the message. A hook can record it at turn end.
+    ///
+    /// Write pauses apply only to this Conversation handle. For hooks in separate
+    /// processes, the host must share forgetting state and which messages to skip.
+    pub fn prepare_context(
+        &mut self,
+        message: &str,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<TurnContext> {
+        let sdk = self.start_turn(message, cancel)?;
+        self.context(&sdk, message, embedding, cancel)
+    }
+
+    fn start_turn(&mut self, message: &str, cancel: &Cancel) -> Result<Psynive> {
         required(message, "message")?;
         let sdk = self.database(false, cancel)?;
         if self.mode == Mode::Ending {
             self.mode = Mode::Normal;
         }
-        let saved = self.mode == Mode::Normal;
-        if saved {
-            sdk.record_utterance(
-                &UtteranceInput {
-                    partner_id: self.partner.clone(),
-                    session_id: self.session.clone(),
-                    text: message.into(),
-                    occurred_at: now,
-                    dedupe_key: dedupe_key.map(str::to_owned),
-                },
-                cancel,
-            )?;
-        }
-        let context = sdk.prepare_turn_context(
+        Ok(sdk)
+    }
+
+    fn context(
+        &self,
+        sdk: &Psynive,
+        message: &str,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<TurnContext> {
+        sdk.prepare_turn_context(
             &TurnContextInput {
                 partner_id: self.partner.clone(),
                 session_id: self.session.clone(),
                 query: message.into(),
-                belief_budget: None,
+                belief_budget: self.belief_budget,
                 min_similarity: None,
             },
-            None,
+            embedding,
+            cancel,
+        )
+    }
+
+    /// Records the partner's message without starting a new turn or resuming paused writes.
+    ///
+    /// Messages and replies share the partner's Scope. Use distinct `dedupe_key` values
+    /// (e.g. include the role). Changing the text or timestamp for the same key returns
+    /// `Error::Memory(memnive_core::Error::Conflict)`.
+    ///
+    /// Write pauses apply only to this Conversation handle. For hooks in separate
+    /// processes, the host must share forgetting state and which messages to skip.
+    pub fn record_utterance(
+        &mut self,
+        message: &str,
+        now: i64,
+        dedupe_key: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        required(message, "message")?;
+        let sdk = self.database(false, cancel)?;
+        self.save_utterance(&sdk, message, now, dedupe_key, cancel)
+    }
+
+    fn save_utterance(
+        &self,
+        sdk: &Psynive,
+        message: &str,
+        now: i64,
+        dedupe_key: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        if self.mode != Mode::Normal {
+            return Ok(false);
+        }
+        sdk.record_utterance(
+            &UtteranceInput {
+                partner_id: self.partner.clone(),
+                session_id: self.session.clone(),
+                text: message.into(),
+                occurred_at: now,
+                dedupe_key: dedupe_key.map(str::to_owned),
+            },
             cancel,
         )?;
-        Ok(Turn { context, saved })
+        Ok(true)
     }
 
     /// Records the reply unless writes are paused for forgetting.
     pub fn reply(&mut self, text: &str, now: i64, cancel: &Cancel) -> Result<bool> {
+        self.reply_with_dedupe_key(text, now, None, cancel)
+    }
+
+    /// Records a reply with an optional retry key unless writes are paused for forgetting.
+    ///
+    /// Messages and replies share the partner's Scope. Use distinct `dedupe_key` values
+    /// (e.g. include the role). Changing the text or timestamp for the same key returns
+    /// `Error::Memory(memnive_core::Error::Conflict)`.
+    ///
+    /// Write pauses apply only to this Conversation handle. For hooks in separate
+    /// processes, the host must share forgetting state and which messages to skip.
+    pub fn reply_with_dedupe_key(
+        &mut self,
+        text: &str,
+        now: i64,
+        dedupe_key: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<bool> {
         required(text, "text")?;
         let sdk = self.database(false, cancel)?;
         if self.mode != Mode::Normal {
@@ -151,11 +293,116 @@ impl Conversation {
                 session_id: self.session.clone(),
                 text: text.into(),
                 occurred_at: now,
-                dedupe_key: None,
+                dedupe_key: dedupe_key.map(str::to_owned),
             },
             cancel,
         )?;
         Ok(true)
+    }
+
+    /// Searches originals without adding them to the candidates for forgetting.
+    pub fn search_memories(
+        &mut self,
+        query: &MemorySearch<'_>,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<SearchMemoriesOutput> {
+        validate_search(query.query, query.min_similarity)?;
+        self.database(false, cancel)?.search_memories(
+            &SearchMemoriesInput {
+                partner_id: self.partner.clone(),
+                query: query.query.into(),
+                targets: query.targets,
+                limit: query.limit,
+                min_similarity: query.min_similarity,
+            },
+            embedding,
+            cancel,
+        )
+    }
+
+    /// Reads matching originals newest first, with a cursor local to this handle.
+    pub fn find_memories(&mut self, query: &MemoryFind<'_>, cancel: &Cancel) -> Result<MemoryPage> {
+        validate_filters(query.words, query.from, query.to)?;
+        self.memory_page(
+            FindMemoriesInput {
+                partner_id: self.partner.clone(),
+                targets: query.targets,
+                words: query.words.map(str::to_owned),
+                from: query.from,
+                to: query.to,
+                cursor: None,
+            },
+            cancel,
+        )
+    }
+
+    /// Retries the same page with its original filters. A reset or a change in the
+    /// set of targeted Scopes (e.g. the first `remember`) can invalidate the cursor.
+    /// Successful forgetting also invalidates all cursors on this handle.
+    pub fn find_memories_more(&mut self, cursor: &str, cancel: &Cancel) -> Result<MemoryPage> {
+        let input = self
+            .memory_pages
+            .get(cursor)
+            .ok_or(Error::Invalid("cursor"))?
+            .clone();
+        self.memory_page(input, cancel).map_err(|err| match err {
+            Error::Memory(memnive_core::Error::CursorExpired) => Error::Invalid("cursor"),
+            other => other,
+        })
+    }
+
+    fn memory_page(&mut self, mut input: FindMemoriesInput, cancel: &Cancel) -> Result<MemoryPage> {
+        let mut page = self
+            .database(false, cancel)?
+            .find_memories(&input, cancel)?;
+        // Keep the SDK cursor, which includes the partner ID, inside this handle.
+        if let Some(cursor) = page.next_cursor.take() {
+            input.cursor = Some(cursor);
+            if let Some((token, _)) = self.memory_pages.iter().find(|(_, saved)| **saved == input) {
+                page.next_cursor = Some(token.clone());
+            } else {
+                let token = Uuid::new_v4().simple().to_string();
+                self.memory_pages.insert(token.clone(), input);
+                page.next_cursor = Some(token);
+            }
+        }
+        Ok(page)
+    }
+
+    /// Reads a conversation message and its neighbors for this partner.
+    pub fn memory_context(
+        &mut self,
+        input_id: InputId,
+        before: u32,
+        after: u32,
+        cancel: &Cancel,
+    ) -> Result<Vec<MemoryItem>> {
+        if before > 50 || after > 50 {
+            return Err(Error::Invalid("window"));
+        }
+        self.database(false, cancel)?
+            .memory_context(&self.partner, input_id, before, after, cancel)
+    }
+
+    /// Searches claims from background visible to this partner.
+    pub fn search_knowledge(
+        &mut self,
+        query: &KnowledgeSearch<'_>,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<Vec<KnowledgeItem>> {
+        validate_search(query.query, query.min_similarity)?;
+        self.database(false, cancel)?.search_knowledge(
+            &SearchKnowledgeInput {
+                partner_id: self.partner.clone(),
+                query: query.query.into(),
+                limit: query.limit,
+                min_similarity: query.min_similarity,
+            },
+            embedding,
+            cancel,
+        )
     }
 
     /// Saves a note unless it repeats this partner's latest note.
@@ -204,12 +451,7 @@ impl Conversation {
         cancel: &Cancel,
     ) -> Result<ForgetCandidates> {
         self.begin_search();
-        if let Some(words) = words {
-            required(words, "words")?;
-        }
-        if matches!((from, to), (Some(a), Some(b)) if a >= b) {
-            return Err(Error::Invalid("time range"));
-        }
+        validate_filters(words, from, to)?;
         self.search(
             ForgetCandidateInput {
                 partner_id: self.partner.clone(),
@@ -327,6 +569,7 @@ impl Conversation {
         }
         match result {
             Ok(report) => {
+                self.memory_pages.clear();
                 self.mode = Mode::Ending;
                 Ok(report)
             }
@@ -347,6 +590,24 @@ impl Conversation {
         self.mode = Mode::Ending;
         Ok(true)
     }
+}
+
+fn validate_search(query: &str, min_similarity: Option<f64>) -> Result<()> {
+    required(query, "query")?;
+    if min_similarity.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+        return Err(Error::Invalid("min_similarity"));
+    }
+    Ok(())
+}
+
+fn validate_filters(words: Option<&str>, from: Option<i64>, to: Option<i64>) -> Result<()> {
+    if let Some(words) = words {
+        required(words, "words")?;
+    }
+    if matches!((from, to), (Some(a), Some(b)) if a >= b) {
+        return Err(Error::Invalid("time range"));
+    }
+    Ok(())
 }
 
 fn required(text: &str, field: &'static str) -> Result<()> {

@@ -6,7 +6,7 @@ use serde_json::json;
 use std::sync::Mutex;
 
 #[derive(Default)]
-struct Fake {
+pub(super) struct Fake {
     calls: Mutex<Vec<LlmRequest>>,
     invalid: bool,
     fail: bool,
