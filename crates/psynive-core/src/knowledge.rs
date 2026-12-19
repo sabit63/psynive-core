@@ -2,10 +2,15 @@ use crate::{
     Cancel, Embedding, Error, InputId, MemorySource, Psynive, Result, TokenUsage, validate_id,
 };
 use memnive_core::{
-    ApiError, Generator, GeneratorId, LlmPolicy, LlmRequest, LlmStep, LlmStepOutcome, LlmWorkQuery,
-    RecordKind, Reply, SearchInput, SearchRecord, SearchScope, Stage,
+    ApiError, ApiErrorKind, CallId, CompleteLlmOutcome, FailLlmOutcome, Generator, GeneratorId,
+    LeaseLlmRequests, LeasedLlmRequest, LlmCallResult, LlmMarkReason, LlmPolicy, LlmRequest,
+    LlmStep, LlmStepOutcome, LlmUsageRecord, LlmWorkQuery, RecordKind, Reply, ScopeId, SearchInput,
+    SearchRecord, SearchScope, Stage,
 };
-use std::sync::Mutex;
+use std::{
+    sync::Mutex,
+    time::{Instant, SystemTime},
+};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct KnowledgeReport {
@@ -71,13 +76,45 @@ impl Psynive {
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<KnowledgeReport> {
+        let Some((query, scopes)) = self.knowledge_work(partner_id, embedding, cancel)? else {
+            return Ok(KnowledgeReport::default());
+        };
+        let meter = Meter {
+            inner: generator,
+            usage: Mutex::default(),
+        };
+        let step = self.memory.run_llm_step(
+            query,
+            &scopes,
+            &meter,
+            &|_| true,
+            &LlmPolicy::default(),
+            cancel,
+        )?;
+        let LlmStep::Ran(report) = step else {
+            return Ok(KnowledgeReport::default());
+        };
+        Ok(KnowledgeReport {
+            outcome: Some(report.outcome),
+            calls: report.calls,
+            invalid: report.rejections.len(),
+            usage: meter.usage.into_inner().unwrap(),
+        })
+    }
+
+    fn knowledge_work(
+        &self,
+        partner_id: &str,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<Option<(LlmWorkQuery, Vec<ScopeId>)>> {
         validate_id("partner_id", partner_id)?;
         let scopes: Vec<_> = self
             .background_scopes(partner_id, cancel)?
             .into_keys()
             .collect();
         if scopes.is_empty() {
-            return Ok(KnowledgeReport::default());
+            return Ok(None);
         }
         let entity = embedding
             .filter(|e| e.materials.background)
@@ -94,27 +131,38 @@ impl Psynive {
             {
                 continue;
             }
-            let meter = Meter {
-                inner: generator,
-                usage: Mutex::default(),
-            };
-            let step = self.memory.run_llm_step(
-                query,
-                &scopes,
-                &meter,
-                &|_| true,
-                &LlmPolicy::default(),
-                cancel,
-            )?;
-            let LlmStep::Ran(report) = step else { break };
-            return Ok(KnowledgeReport {
-                outcome: Some(report.outcome),
-                calls: report.calls,
-                invalid: report.rejections.len(),
-                usage: meter.usage.into_inner().unwrap(),
-            });
+            return Ok(Some((query, scopes)));
         }
-        Ok(KnowledgeReport::default())
+        Ok(None)
+    }
+
+    pub(super) fn lease_knowledge(
+        &self,
+        partner: &str,
+        generator: &dyn Generator,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<Option<LeasedLlmRequest>> {
+        let Some((query, scopes)) = self.knowledge_work(partner, embedding, cancel)? else {
+            return Ok(None);
+        };
+        let stage = query.stage();
+        let leased = self.memory.lease_llm_requests(
+            &LeaseLlmRequests {
+                query,
+                scope_ids: &scopes,
+                batch: false,
+                input_limit_bytes: generator.input_limit_bytes(stage),
+                generator_id: generator.generator_id(stage),
+                limit: 1,
+                // Match the sequential Memnive lease, including time to reopen for commit.
+                ttl_ms: 1_800_000,
+                plan_ready_before: None,
+                contents_kind: Default::default(),
+            },
+            cancel,
+        )?;
+        Ok(leased.requests.into_iter().next())
     }
 
     /// Return only published claims whose entire evidence is still readable.
@@ -179,5 +227,206 @@ impl Psynive {
             }
         }
         Ok(items)
+    }
+}
+
+// Preserve both call IDs and measurements across commit retries.
+pub(super) struct KnowledgeAttempt {
+    primary: KnowledgeCall,
+    probe: Option<KnowledgeCall>,
+}
+
+impl KnowledgeAttempt {
+    pub(super) fn generate(
+        work: &LeasedLlmRequest,
+        generator: &dyn Generator,
+        cancel: &Cancel,
+    ) -> Option<Self> {
+        let request = work.request.as_ref()?;
+        let primary = KnowledgeCall::generate(work, request, work.call_id, generator, cancel)?;
+        let probe = if matches!(
+            primary.reply,
+            Err(ApiError {
+                kind: ApiErrorKind::HttpStatus(400 | 413 | 422),
+                ..
+            })
+        ) && !cancel.is_cancelled()
+        {
+            // Match Memnive's sequential probe. Change only the input.
+            let mut probe = request.clone();
+            probe.input = "memnive".into();
+            let id = CallId::from_bytes(*uuid::Uuid::new_v4().as_bytes());
+            KnowledgeCall::generate(work, &probe, id, generator, cancel)
+        } else {
+            None
+        };
+        Some(Self { primary, probe })
+    }
+
+    fn calls(&self) -> impl Iterator<Item = &KnowledgeCall> {
+        std::iter::once(&self.primary).chain(&self.probe)
+    }
+
+    pub(super) fn usage(&self) -> impl Iterator<Item = TokenUsage> {
+        self.calls().map(|call| match &call.reply {
+            Ok(reply) => reply.usage,
+            Err(error) => error.usage,
+        })
+    }
+}
+
+struct KnowledgeCall {
+    reply: std::result::Result<Reply, ApiError>,
+    record: LlmUsageRecord,
+}
+
+impl KnowledgeCall {
+    fn generate(
+        work: &LeasedLlmRequest,
+        request: &LlmRequest,
+        call_id: CallId,
+        generator: &dyn Generator,
+        cancel: &Cancel,
+    ) -> Option<Self> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let started_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let start = Instant::now();
+        let reply = generator.generate(request, cancel);
+        let duration_ms = start.elapsed().as_millis();
+        let (usage, result) = match &reply {
+            Ok(r) => (r.usage, LlmCallResult::Completed),
+            Err(e) => {
+                if e.kind == ApiErrorKind::Cancelled && e.usage == TokenUsage::default() {
+                    return None;
+                }
+                let reason = match e.kind {
+                    ApiErrorKind::Authentication => "AUTHENTICATION_FAILED",
+                    ApiErrorKind::Connection => "CONNECTION_FAILED",
+                    ApiErrorKind::Timeout => "TIMEOUT",
+                    ApiErrorKind::InvalidResponse => "INVALID_RESPONSE",
+                    ApiErrorKind::HttpStatus(404) => "MODEL_UNAVAILABLE",
+                    ApiErrorKind::HttpStatus(_) => "HTTP_ERROR",
+                    ApiErrorKind::InputLimitMismatch | ApiErrorKind::Cancelled => "UNKNOWN",
+                };
+                (
+                    e.usage,
+                    LlmCallResult::Failed {
+                        reason: reason.into(),
+                    },
+                )
+            }
+        };
+        let record = LlmUsageRecord {
+            batch: false,
+            call_id,
+            stage: work.stage,
+            scope_id: work.scope_id,
+            target_key: work.target_key,
+            provider_id: generator.provider_id().into(),
+            model_id: generator.model_id().into(),
+            started_at: i64::try_from(started_at).unwrap_or(i64::MAX),
+            duration_ms: u64::try_from(duration_ms).unwrap_or(u64::MAX),
+            result,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cached_input_tokens: usage.cached_input_tokens,
+            reasoning_output_tokens: usage.reasoning_output_tokens,
+        };
+        let reply = reply.and_then(|r| {
+            if r.generator_id == generator.generator_id(work.stage) {
+                Ok(r)
+            } else {
+                Err(ApiError {
+                    kind: ApiErrorKind::InvalidResponse,
+                    usage,
+                })
+            }
+        });
+        Some(Self { reply, record })
+    }
+}
+
+impl Psynive {
+    // None requests a retry of the same rejected input. Never retry a paid call
+    // because reopening or recording usage failed.
+    pub(super) fn commit_knowledge(
+        &self,
+        work: &LeasedLlmRequest,
+        attempt: Option<&KnowledgeAttempt>,
+    ) -> Result<Option<LlmStepOutcome>> {
+        let finish = Cancel::new();
+        let id = work.request_id;
+        let Some(attempt) = attempt else {
+            if work.request.is_some() {
+                self.memory.fail_llm_request(id, None, &finish)?;
+                return Err(memnive_core::Error::Cancelled.into());
+            }
+            return Ok(Some(
+                match self.memory.fail_llm_request(id, Some(1), &finish)? {
+                    FailLlmOutcome::MarkedFailed => {
+                        LlmStepOutcome::Marked(LlmMarkReason::InputTooLarge)
+                    }
+                    _ => LlmStepOutcome::Stale,
+                },
+            ));
+        };
+        // Try to persist every call and consume the lease even on accounting errors.
+        let mut recorded = Ok(());
+        for call in attempt.calls() {
+            recorded = recorded.and(self.memory.record_llm_usage(&call.record, &finish));
+        }
+        if matches!(recorded, Err(memnive_core::Error::UnknownScope)) {
+            self.memory.fail_llm_request(id, None, &finish)?;
+            return Ok(Some(LlmStepOutcome::Stale));
+        }
+        let outcome = match &attempt.primary.reply {
+            Ok(reply) => match self.memory.complete_llm_request(
+                id,
+                &reply.text,
+                Some(LlmPolicy::default().max_invalid),
+                &finish,
+            )? {
+                CompleteLlmOutcome::Saved => LlmStepOutcome::Saved,
+                CompleteLlmOutcome::Published => LlmStepOutcome::Published,
+                CompleteLlmOutcome::Stale | CompleteLlmOutcome::AlreadyProcessed => {
+                    LlmStepOutcome::Stale
+                }
+                CompleteLlmOutcome::Invalid(_) => {
+                    recorded?;
+                    return Ok(None);
+                }
+                CompleteLlmOutcome::MarkedFailed(_) => {
+                    LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse)
+                }
+            },
+            Err(ApiError {
+                kind: ApiErrorKind::HttpStatus(status),
+                ..
+            }) if attempt
+                .probe
+                .as_ref()
+                .is_some_and(|probe| probe.reply.is_ok()) =>
+            {
+                // The public API stores INVALID_RESPONSE until Memnive exposes
+                // INPUT_REJECTED. Report the original HTTP status to the caller.
+                match self.memory.fail_llm_request(id, Some(1), &finish)? {
+                    FailLlmOutcome::MarkedFailed => {
+                        LlmStepOutcome::Marked(LlmMarkReason::InputRejected(*status))
+                    }
+                    _ => LlmStepOutcome::Stale,
+                }
+            }
+            Err(error) => {
+                self.memory.fail_llm_request(id, None, &finish)?;
+                LlmStepOutcome::ApiFailed(*error)
+            }
+        };
+        recorded?;
+        Ok(Some(outcome))
     }
 }

@@ -355,15 +355,7 @@ impl Psynive {
         cancel: &Cancel,
     ) -> Result<HashMap<ScopeId, BeliefScope>> {
         Ok(self
-            .read_scopes(
-                partner_id,
-                MemoryTargets {
-                    conversation: false,
-                    notes: false,
-                    background: true,
-                },
-                cancel,
-            )?
+            .read_scopes(partner_id, MemoryTargets::BACKGROUND, cancel)?
             .background)
     }
 

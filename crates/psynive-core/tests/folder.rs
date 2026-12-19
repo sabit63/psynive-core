@@ -1124,3 +1124,38 @@ fn failed_cleanup_reports_the_leftover_path_after_delete_and_reset() {
         assert_eq!(dir.exists(), reset);
     }
 }
+
+#[test]
+fn active_knowledge_lease_blocks_delete_and_both_reset_modes() {
+    for owner in [BeliefScope::Global, BeliefScope::Partner("alice".into())] {
+        let (_root, home, sdk) = setup_persona();
+        let c = Cancel::new();
+        sdk.record_background(&owner, "Beacon shared", None, None, &c)
+            .unwrap();
+        let work = sdk
+            .lease_knowledge("alice", &knowledge::Fake::default(), None, &c)
+            .unwrap()
+            .unwrap();
+        drop(sdk);
+        assert!(matches!(
+            Persona::delete(&home, "aoi", false),
+            Err(Error::Leased)
+        ));
+        for drop_backgrounds in [false, true] {
+            let options = ResetOptions {
+                drop_backgrounds,
+                force: false,
+            };
+            assert!(matches!(
+                Persona::reset(&home, "aoi", options, &c),
+                Err(Error::Leased)
+            ));
+        }
+        let persona = Persona::open(&home, "aoi").unwrap();
+        persona
+            .operate(|sdk| Ok(sdk.memory.fail_llm_request(work.request_id, None, &c)?))
+            .unwrap();
+        Persona::reset(&home, "aoi", ResetOptions::default(), &c).unwrap();
+        Persona::delete(&home, "aoi", false).unwrap();
+    }
+}

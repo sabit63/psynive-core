@@ -123,19 +123,20 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 |---|---|---|
 | 作る | `Persona::create(&home, id, seed, backgrounds, models, cancel)` | 新しい ID で、Seed と背景（`NewBackground`）を取り込み、渡された `models.json` の中身をそのまま置いて、まとめて公開する。中身が JSON のオブジェクトでないか、どの階層でも同じオブジェクト内に重複するキーがあれば、ファイル全体を拒み、作らない。フォルダがあれば、空でも失敗する |
 | 開く | `Persona::open(&home, id)` | Seed を読み、`memory.db` があることを確かめる。フォルダも DB も作らず、`memory.db` の排他も取らない |
-| 下見 | `Persona::preview(&home, id)` | 削除やリセットの前に、Seed 名（または異常理由）、シンボリックリンクか、有効なリース、`models.json` の有無を読み取り専用で返す。`memory.db` の排他は取らない |
+| 下見 | `Persona::preview(&home, id)` | 削除やリセットの前に、Seed 名（または異常理由）、シンボリックリンクか、内省・まとめの有効なリース、`models.json` の有無を読み取り専用で返す。`memory.db` の排他は取らない |
 | リセットの下見 | `Persona::preview_reset(&home, id, options)` | `preview` と同じ `PersonaTargetInfo` を返す。シンボリックリンクと Seed の欠損を拒み、背景を残すときだけ `memory.db` の有無と大きさも確かめる |
 | 消す | `Persona::delete(&home, id, force)` | 人格のフォルダを完全に消す。シンボリックリンクはリンク自体だけを外し、リンク先は消さない。不完全・破損フォルダも消せる。`DeleteReport` にリンクを外したかを返す。`force` が偽なら、`in_use` と有効なリースを拒む |
 | リセット | `Persona::reset(&home, id, options, cancel)` | Seed と `models.json`（あれば）と、既定では背景（`!options.drop_backgrounds`）を残して新しいフォルダに作り直し、入れ替えて `state_version = 0` に戻す。シンボリックリンクは `Error::PersonaSymlink` で拒む。`force` が偽なら `in_use` と有効なリースを拒む（背景を残す場合は `force` でも `memory.db` の排他取得が要る）。背景の独自 `dedupe_key` は引き継がれない。`ResetOptions` で指定し、残した背景の件数を `ResetReport` に返す |
 | 操作 | `operate` | 呼ぶたびに 2 つの DB を開いて `Psynive` を渡し、返ると閉じる |
 | 学び | `learner` | フォルダの `models.json` から、選んだ処理（`Learning`）の節だけを読み、`Learner` を返す |
 
+- `force` が偽の `delete` と `reset` は、内省・まとめのリースに加え、`memory.db` の排他を取って共通・全相手の背景の知識抽出リースも調べる。有効なものがあれば `Error::Leased` を返す。背景を消す場合も同じである。
 - `create` は、`<home>/personas/` の中の仮のフォルダに背景と Seed をこの順に取り込み、2 つの DB を閉じてから、名前を変えて公開する。失敗と取消しでは、その ID で公開しない。残った仮のフォルダは ID の形に合わないので、Seed があっても一覧に出ず、ID でも開けない。Unix では、家、`personas/`、仮のフォルダを 0700 で作る。既にあるフォルダの権限は変えない。
 - `operate` と会話の各操作で 2 つの DB を開く間は `personas/.<id>.lock` の共有ロックを取る。`create` の公開、`delete` の退避、`reset` の入れ替えには排他ロックを取る。ロックファイルは人格の削除後も残り、`Home::list` には出ない。また、既存の人格を開く経路は欠けたフォルダや DB を自動作成しない。
 - 人格のフォルダがなければ `PersonaMissing` を返す。フォルダがあっても、`Persona::open` と `Conversation::open` は `persona.db` か Seed がなければ、`operate` は `persona.db` がなければ、何も作らずに `SeedMissing` を返す。打ち間違えた ID で、新しい人格を作らないためである。`Psynive::open` は、なければ作る。
 - `Persona::open`、`Conversation::open`、`Home::list` が使う `read_seed` は、既存の `persona.db` を読み書き可能な形（`SQLITE_OPEN_READ_WRITE`）で開き、すぐに `PRAGMA query_only = ON` を設定する。これにより、強制終了で残ったロールバックジャーナルから SQLite が最初の読み出し時に復旧できる。一覧を読むだけの `Home::list`（`psynive-ops ls`）でも、この復旧で DB に書き込むことがある。開くときに `SQLITE_CANTOPEN` または `SQLITE_READONLY` になれば、読み取り専用で開き直す。復旧には書き込み権限が要る。
 - `open`、`operate`、`Conversation::open` と会話の各操作は、`memory.db` が中身のあるファイルでなければ（ないか、空か、フォルダなど）、作らずに `MemoryMissing` を返す。両方がなければ `SeedMissing` が先である。作り直すと、`persona.db` の痕跡が指す原文のない記憶で、会話と学びが続き、欠けに気づけない。あとで元の `memory.db` を戻すと、その間の会話が失われる。
-- `learner` は、ファイルか節がないとき、節が `null` か `enabled` が偽のときは、キーを引かずに `None` を返す。ファイル全体の書式とキーの重複は先に調べる（5.8.1）。キーは、ホストが渡す関数で引く。`Learner::step` は 1 回分を進める。内省とまとめは生成中に DB を閉じる（5.9）。仕事がなければ `LearnStep::Idle` を返す。知識では、`vector` の節も読み、背景の埋め込みを組む。その節が未設定か無効か、背景を許していなければ、埋め込みなしで進む。組み立てに失敗すれば、その失敗を `warning` に持つ。どちらでも、Entity の同一性の判断を省く（5.8.2）。
+- `learner` は、ファイルか節がないとき、節が `null` か `enabled` が偽のときは、キーを引かずに `None` を返す。ファイル全体の書式とキーの重複は先に調べる（5.8.1）。キーは、ホストが渡す関数で引く。`Learner::step` は 1 回分を進める。内省・まとめ（5.9）と背景の知識抽出（5.8.2）は生成中に両 DB を閉じる。Vector の学習は `memnive-core` に予約と確定を分ける API がないため、保存用の埋め込み中も DB を開いたままにする。仕事がなければ `LearnStep::Idle` を返す。知識では、`vector` の節も読み、背景の埋め込みを組む。その節が未設定か無効か、背景を許していなければ、埋め込みなしで進む。組み立てに失敗すれば、その失敗を `warning` に持つ。どちらでも、Entity の同一性の判断を省く（5.8.2）。
 
 ### 相手との会話の入口
 
@@ -150,6 +151,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | `turn_with_dedupe_key` | `turn` と同じ処理に、任意の重複防止のキーを渡せる。発言の保存後に文脈の取得に失敗しても、同じキー（`dedupe_key`）、発言（`message`）、時刻（`now`）で再試行すれば発言と痕跡は重複しない。同じキーで発言か時刻を変えると、記憶の側が `Conflict` を返す |
 | `turn_with_options` | `turn_with_dedupe_key` に、任意の `Embedding` も渡せる |
 | `prepare_context` | 新しいターンを始め、相手の発言を保存せずに、設定した文字予算と任意の `Embedding` で `TurnContext` だけを返す |
+| `commit_turn` | 発言と応答をそれぞれ `TurnMessage`（本文、時刻、任意の `dedupe_key`）で受ける。両方を検証し、各 DB を 1 回だけ開いて保存する。保存停止中は書き込まずに偽を返す |
 | `record_utterance` | 保存の停止を解除せず、相手の発言だけを任意の `dedupe_key` 付きで保存し、保存したかを返す |
 | `reply`、`reply_with_dedupe_key` | 人格の応答を任意の `dedupe_key` 付きで保存し、保存したかを返す。発言と応答は同じ相手の Scope を共有するため、別のキーを渡す。同じキーで本文か時刻を変えると `Conflict` を返す |
 | `search_memories` | `MemorySearch` と任意の `Embedding` で、その相手に渡せる原文を一致の順に引く（`query` の空白や範囲外の `min_similarity` は `Invalid`） |
@@ -164,7 +166,13 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | `begin_search`、`begin_preview` | 引数を読む前に保存を止める。`begin_preview` だけが以前の札も消す |
 | `finish_forgetting` | 引数を読めなかったときにも、Seed を照合して後片付けをする。保存の状態や札は変えない |
 
-下見の直前に、選んだ ID がすでに忘却されていないかを確かめる。1 件でも忘却されていれば、該当する候補をすべて会話の控えから外し、抜粋も確認札も渡さずに `Error::Forgotten` を返す。意味の検索を行う操作では、埋め込みの HTTP 呼出し中も `memory.db` の排他を保持するため、対話用途では `vector.timeout_secs` を短めに設定する。
+下見の直前に、選んだ ID がすでに忘却されていないかを確かめる。1 件でも忘却されていれば、該当する候補をすべて会話の控えから外し、抜粋も確認札も渡さずに `Error::Forgotten` を返す。
+
+**意味の検索。** `turn_with_options`、`prepare_context`、`search_memories`、`search_knowledge` は入力と Seed を確かめ、相手に見える検索対象のうち `materials` で許された会話か背景の Scope があるときだけ、両 DB を閉じて問いを埋め込む。開き直すときに競合したら、埋め込みの結果を保持したまま最大 500 ミリ秒間、DB を開く操作だけを再試行する。開き直して Seed と対象を確かめ、語の一致と意味の検索に使う。埋め込みの失敗時も取消しを除いて語の一致で検索する。
+
+`turn_with_options` は発言を保存する前に埋め込みの要否を決める。保存と文脈の取得は同じ DB ハンドルで行う。開き直せなければ発言は残らない。保存後に文脈の取得が失敗したときは `turn_with_dedupe_key` と同じ再送規則に従う。
+
+**ターンの一括保存。** `commit_turn` は各 DB で発言と応答をまとめて確定する。両 DB の確定の間で中断した場合や、発言だけを先に保存した場合は、役割ごとに異なるキーと元の本文・時刻で再送する。保存済みのキーで本文か時刻を変えると `Conflict` を返す。
 
 **確認札。** 札は、原文の ID の集合と、下見の照合用の `check` に結ぶ。発行から 0 ミリ秒以上 3,600,000 ミリ秒未満に 1 回限り使える。札と対象と期限が合えば、消す前に使い切る。次の下見と取りやめでも失効する。札が無効なら `InvalidConfirmation`、消える範囲が変われば何も消さずに `ForgetChanged` を返す。途中で失敗したら、後片付けを試みてから `ForgetFailed` を返す。札は同意の証明ではない。相手に確かめるのは、ホストである。
 
@@ -174,7 +182,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 |---|---|---|
 | `turn`、`turn_with_dedupe_key`、`turn_with_options` | 文脈だけを返し、発言を保存しない | 保存を戻し、発言を保存する |
 | `prepare_context` | 文脈だけを返す | 保存を戻し、文脈だけを返す |
-| `record_utterance`、`reply`、`reply_with_dedupe_key` | 保存しない | 同じ |
+| `commit_turn`、`record_utterance`、`reply`、`reply_with_dedupe_key` | 保存しない | 同じ |
 | `remember` | `ForgetActive` | `ForgetEnding` |
 | `search_memories`、`find_memories`、`find_memories_more`、`memory_context`、`search_knowledge` | 読取りのみ（保存の状態や忘却候補を変えない） | 同じ |
 
@@ -512,7 +520,9 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `run_knowledge_step` は相手、`Generator`（設定からは `HttpGenerator`）、任意の `Embedding`、取消しを受ける。対象は共通とその相手の背景だけである。会話と覚え書きは、知識のモデルに送らない。出所の記録がない会話や、忘却が途中で止まった覚え書きから作った知識を、応答から外す照合がない。
 
-保存した下書きを先に公開するため Contents、Plan、Entity の順に仕事を探し、`memnive-core` の既定の `LlmPolicy` で `run_llm_step` を最大 1 回進める。Entity の同一性の判断には、背景を許した `Embedding` と、その対象の Vector の準備が要る。`KnowledgeReport` は `outcome`（作業なしなら `None`、保存、公開、失敗の印、API エラーなど）、実呼出し数 `calls`、無効な返答の件数 `invalid`、呼出し順のトークン使用量 `usage` を返す。内部の ID は含めない。
+`Psynive::run_knowledge_step` は DB を開いたまま、保存した下書きを先に公開するため Contents、Plan、Entity の順に仕事を探し、`memnive-core` の既定の `LlmPolicy` で `run_llm_step` を最大 1 回進める。Entity の同一性の判断には、背景を許した `Embedding` と、その対象の Vector の準備が要る。`KnowledgeReport` は `outcome`（作業なしなら `None`、保存、公開、失敗の印、API エラーなど）、実呼出し数 `calls`、無効な返答の件数 `invalid`、呼出し順のトークン使用量 `usage` を返す。内部の ID は含めない。
+
+`Learner` は同じ順で 1 件を予約し、両 DB を閉じて生成する。HTTP 400・413・422 のときは、入力だけを `memnive` に替えて 1 回確認し、両方の使用量を記録する。確認が成功したらその仕事に失敗の印を付け、`Marked(InputRejected(元の HTTP 状態コード))` を返す。現行の `memnive-core` の公開 API で保存できる印は `INVALID_RESPONSE` である。確認も失敗したら印を付けずに予約を解放し、初回の API エラーを返す。
 
 `search_knowledge` は `SearchKnowledgeInput`（相手、問い、件数（既定 20、1〜100）、`min_similarity`）、任意の `Embedding`、取消しを受ける。背景を許していれば意味でも検索する。共通とその相手の背景の公開済み Claim だけを検索し、候補ごとに証拠の原文を同じ範囲で読み直す。証拠が空か、1 件でも読めなければ除く。同じ原文の ID は 1 件にまとめる。`KnowledgeItem` は文、Claim の範囲から決める `MemorySource::Background`、証拠の `InputId` の並びを返す。Topic と Entity は返さない。`search_memories` は原文だけを返し、`prepare_turn_context` も知識を自動では加えない。
 
@@ -595,6 +605,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - `commit_reflection_lease` / `commit_consolidation_lease` は、`&lease` のトークンが一致すれば（期限直後でも他者が奪っていなければ）提案の適用、`model_call` の記録、必要に応じた失敗回数の更新、リース削除を 1 トランザクションで確定する。`Reply` でトークンが一致しなければ適用せず、`model_call` に `'rejected'` と使用量を記して `Rejection::LeaseLost` を返す。`Failed` は失敗として扱い、`NotPermitted`・`Aborted` は呼出しを記さない。どの場合も別のワーカーのリースは消さない。
 - 既存の `run_reflection_step` / `run_consolidation_step` は、開始時に有効なリースがあれば `Error::Leased` を返す。
 - `Learner::step` の `reflection` と `consolidation` は、リースを取得して DB を閉じ、モデルを呼んでから DB を開き直して確定する。内省は確認も同じリースで行う。既定の TTL は内省で `2 × timeout_secs + 660 + 60` 秒、まとめで `timeout_secs + 660 + 60` 秒である。最大呼出し数分の制限時間に、確定を待つ最大 660 秒と余裕の 60 秒を加える。確定待ちの途中で別のワーカーが同じ入力を再送するのを防ぐ分、強制終了後にリースを回収できるまでの時間は長くなる。確定時に `in_use` で競合してもモデルを再び呼ばず、Core 内で確定だけを再試行する（1 回でも呼んでいれば最大 660 秒、呼んでいなければ最大 5 秒）。待ち切れば `Error::CommitInUse` を返す。
+- `knowledge` は背景の仕事ごとに `memory.db` で 30 分間のリースを取る（5.8.2）。生成と確認のあとに DB を開き直して確定する。取消し後も使用量の記録と結果の確定を最大 660 秒、未使用のリースの解放を最大 5 秒待つ。無効な返答を記録したあとの再取得待ちは取消しで中断する。
 - `Learner::step_with_call_budget` は、この回の内省・まとめの呼出し回数に正の上限を受け取る。残り 1 回なら内省の確認を省く。`step` はこの上限を設けない。
 - `reflection_status` は、`ReflectionStatus` に未処理数、相手別の失敗（`ReflectionFailure`）、入力上限超過（`ReflectionTooLarge`）、入力拒否（`ReflectionInputRejected`）を返す。現在有効なリースがあれば `lease`（`LearningLeaseInfo`）として返す。
 

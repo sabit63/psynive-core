@@ -344,6 +344,21 @@ fn damaged_memory(error: &MemoryError) -> bool {
     }
 }
 
+// Inspect all stages, including Entity, without depending on current model
+// settings. Hold the memory lock from this check through the directory swap.
+fn check_knowledge_leases(memory: &Core, cancel: &Cancel) -> Result<()> {
+    let scopes: Vec<_> = memory
+        .list_scopes(cancel)?
+        .into_iter()
+        .filter(|scope| scope.name == "background" || scope.name.starts_with("background-"))
+        .map(|scope| scope.id)
+        .collect();
+    if !scopes.is_empty() && !memory.list_active_llm_requests(&scopes, cancel)?.is_empty() {
+        return Err(Error::Leased);
+    }
+    Ok(())
+}
+
 // Missing or corrupt stores must remain removable. Keep a successful lock
 // until the old folder has been moved out of the persona namespace.
 fn removal_lock(dir: &Path, force: bool) -> Result<Option<Core>> {
@@ -354,7 +369,11 @@ fn removal_lock(dir: &Path, force: bool) -> Result<Option<Core>> {
         Err(Error::MemoryMissing) => Ok(None),
         Err(e) => return Err(e),
         Ok(()) => match Core::open(dir.join("memory.db")) {
-            Ok(core) => Ok(Some(core)),
+            Ok(core) => match check_knowledge_leases(&core, &Cancel::new()) {
+                Ok(()) => Ok(Some(core)),
+                Err(Error::Memory(error)) if damaged_memory(&error) => Ok(Some(core)),
+                Err(error) => Err(error),
+            },
             Err(error) if damaged_memory(&error) => Ok(None),
             Err(error) => Err(Error::Memory(error)),
         },
@@ -482,8 +501,11 @@ impl Persona {
         } else {
             let sdk = Psynive::open_existing(&dir)?;
             // Recheck after acquiring memory.db in case a worker just finished preparation.
-            if !options.force && sdk.active_lease()?.is_some() {
-                return Err(Error::Leased);
+            if !options.force {
+                if sdk.active_lease()?.is_some() {
+                    return Err(Error::Leased);
+                }
+                check_knowledge_leases(&sdk.memory, cancel)?;
             }
             let backgrounds = sdk.all_backgrounds(cancel)?;
             (Some(sdk.memory), backgrounds)

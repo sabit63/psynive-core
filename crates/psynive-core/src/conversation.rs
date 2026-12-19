@@ -1,13 +1,16 @@
 use crate::{
-    Cancel, Embedding, Error, FindMemoriesInput, ForgetCandidate, ForgetCandidateInput,
-    ForgetCandidates, ForgetCheck, ForgetPreview, ForgetReport, Home, HttpEmbedding, InputId,
-    KnowledgeItem, MemoryItem, MemoryPage, MemoryTargets, ModelsJson, Psynive, Result,
-    SearchKnowledgeInput, SearchMemoriesInput, SearchMemoriesOutput, Seed, TurnContext,
-    TurnContextInput, TurnInput, UtteranceInput, folder, validate_ids,
+    ApiError, Cancel, Embedder, Embedding, Error, FindMemoriesInput, ForgetCandidate,
+    ForgetCandidateInput, ForgetCandidates, ForgetCheck, ForgetPreview, ForgetReport, Home,
+    HttpEmbedding, InputId, KnowledgeItem, MemoryItem, MemoryPage, MemoryTargets, ModelsJson,
+    Psynive, Result, SearchKnowledgeInput, SearchMemoriesInput, SearchMemoriesOutput, Seed,
+    TurnContext, TurnContextInput, TurnInput, UtteranceInput, VectorTarget, folder, validate_ids,
 };
+use memnive_core::{ConversationId, SaveInput, SaveManyOutcome, ScopeId};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -66,6 +69,48 @@ pub struct KnowledgeSearch<'a> {
     pub min_similarity: Option<f64>,
 }
 
+/// One side of a turn, with its original UTC Unix timestamp in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnMessage<'a> {
+    pub text: &'a str,
+    pub occurred_at: i64,
+    pub dedupe_key: Option<&'a str>,
+}
+
+impl TurnMessage<'_> {
+    fn validate(&self, field: &'static str) -> Result<()> {
+        required(self.text, field)?;
+        // save_many skips invalid entries, so check both bodies before saving either.
+        if self.text.contains('\0') || self.text.chars().count() > 1_048_576 {
+            return Err(Error::Invalid(field));
+        }
+        if self.occurred_at < 0 {
+            return Err(Error::Invalid("occurred_at"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_input(
+        self,
+        scope_id: ScopeId,
+        conversation_id: ConversationId,
+        speaker: String,
+        tag: &str,
+    ) -> SaveInput {
+        SaveInput {
+            scope_id,
+            environment_id: crate::ENVIRONMENT,
+            time_zone: None,
+            speaker: Some(speaker),
+            body: self.text.into(),
+            occurred_at: Some(self.occurred_at),
+            source_tag: Some(tag.into()),
+            conversation_id: Some(conversation_id),
+            dedupe_key: self.dedupe_key.map(|s| s.as_bytes().to_vec()),
+        }
+    }
+}
+
 /// Reply context and whether the partner's message was recorded.
 #[derive(Debug)]
 pub struct Turn {
@@ -79,6 +124,23 @@ pub struct Confirmation {
     pub preview: ForgetPreview,
     pub candidates: Vec<ForgetCandidate>,
     pub token: String,
+}
+
+// The reopened Core still validates vectors, caches them across searches
+// and reports semantic failures alongside lexical results.
+struct PrecomputedEmbedder {
+    target: VectorTarget,
+    result: std::result::Result<Vec<Vec<f32>>, ApiError>,
+}
+
+impl Embedder for PrecomputedEmbedder {
+    fn target(&self) -> VectorTarget {
+        self.target
+    }
+
+    fn embed(&self, _: &[&str], _: &Cancel) -> std::result::Result<Vec<Vec<f32>>, ApiError> {
+        self.result.clone()
+    }
 }
 
 impl Conversation {
@@ -170,9 +232,27 @@ impl Conversation {
         cancel: &Cancel,
     ) -> Result<Turn> {
         let sdk = self.start_turn(message, cancel)?;
-        let saved = self.save_utterance(&sdk, message, now, dedupe_key, cancel)?;
-        let context = self.context(&sdk, message, embedding, cancel)?;
-        Ok(Turn { context, saved })
+        if self.mode == Mode::Normal && embedding.is_some() {
+            crate::validate_distinct_partner(&self.partner, &self.seed.name)?;
+            TurnMessage {
+                text: message,
+                occurred_at: now,
+                dedupe_key,
+            }
+            .validate("message")?;
+        }
+        self.with_embedding(
+            sdk,
+            message,
+            MemoryTargets::default(),
+            embedding,
+            cancel,
+            |chat, sdk, embedding| {
+                let saved = chat.save_utterance(sdk, message, now, dedupe_key, cancel)?;
+                let context = chat.context(sdk, message, embedding, cancel)?;
+                Ok(Turn { context, saved })
+            },
+        )
     }
 
     /// Starts a turn without saving the message. A hook can record it at turn end.
@@ -186,7 +266,14 @@ impl Conversation {
         cancel: &Cancel,
     ) -> Result<TurnContext> {
         let sdk = self.start_turn(message, cancel)?;
-        self.context(&sdk, message, embedding, cancel)
+        self.with_embedding(
+            sdk,
+            message,
+            MemoryTargets::default(),
+            embedding,
+            cancel,
+            |chat, sdk, embedding| chat.context(sdk, message, embedding, cancel),
+        )
     }
 
     fn start_turn(&mut self, message: &str, cancel: &Cancel) -> Result<Psynive> {
@@ -205,17 +292,132 @@ impl Conversation {
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<TurnContext> {
-        sdk.prepare_turn_context(
-            &TurnContextInput {
-                partner_id: self.partner.clone(),
-                session_id: self.session.clone(),
-                query: message.into(),
-                belief_budget: self.belief_budget,
-                min_similarity: None,
+        let input = TurnContextInput {
+            partner_id: self.partner.clone(),
+            session_id: self.session.clone(),
+            query: message.into(),
+            belief_budget: self.belief_budget,
+            min_similarity: None,
+        };
+        sdk.prepare_turn_context(&input, embedding, cancel)
+    }
+
+    // Retry only the open. Repeating the callback could duplicate an unkeyed turn.
+    fn reopen_after_embedding(&mut self, cancel: &Cancel) -> Result<Psynive> {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            cancel.check()?;
+            match self.database(false, cancel) {
+                Err(error) if error.is_in_use() && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn with_embedding<T>(
+        &mut self,
+        sdk: Psynive,
+        query: &str,
+        targets: MemoryTargets,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+        search: impl FnOnce(&Self, &Psynive, Option<&Embedding<'_>>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(embedding) = embedding else {
+            return search(self, &sdk, None);
+        };
+        let scopes = sdk.read_scopes(
+            &self.partner,
+            MemoryTargets {
+                notes: false,
+                ..targets
             },
-            embedding,
             cancel,
+        )?;
+        if !scopes.supports(embedding) {
+            return search(self, &sdk, None);
+        }
+        validate_search(query, embedding.min_similarity, None)?;
+        drop(sdk);
+        cancel.check()?;
+        let precomputed = PrecomputedEmbedder {
+            target: embedding.embedder.target(),
+            result: embedding.embedder.embed(&[query], cancel),
+        };
+        // Recheck the seed and resolve current scopes after the external call.
+        let sdk = self.reopen_after_embedding(cancel)?;
+        search(
+            self,
+            &sdk,
+            Some(&Embedding {
+                embedder: &precomputed,
+                ..*embedding
+            }),
         )
+    }
+
+    /// Records both sides with one database open, unless writes are paused.
+    ///
+    /// Each store commits the pair together. Use distinct, stable keys and
+    /// timestamps to recover from interruption between the two stores.
+    /// A saved key with different content returns a memory conflict.
+    ///
+    /// Write pauses apply only to this Conversation handle. For hooks in separate
+    /// processes, the host must share forgetting state and which messages to skip.
+    pub fn commit_turn(
+        &mut self,
+        utterance: TurnMessage<'_>,
+        reply: TurnMessage<'_>,
+        cancel: &Cancel,
+    ) -> Result<bool> {
+        utterance.validate("message")?;
+        reply.validate("text")?;
+        if utterance.dedupe_key.is_some() && utterance.dedupe_key == reply.dedupe_key {
+            return Err(memnive_core::Error::Conflict.into());
+        }
+        let sdk = self.database(false, cancel)?;
+        if self.mode != Mode::Normal {
+            return Ok(false);
+        }
+        crate::validate_distinct_partner(&self.partner, &self.seed.name)?;
+        let (scope, session) = sdk.session(&self.partner, &self.session, cancel)?;
+        let inputs = [
+            utterance.save_input(scope, session, self.partner.clone(), "utterance"),
+            reply.save_input(scope, session, self.seed.name.clone(), "turn"),
+        ];
+        // A conflict in save_many would skip only that side. Under the exclusive
+        // memory handle, save on a known key can only match or reject it.
+        for input in &inputs {
+            if let Some(key) = &input.dedupe_key
+                && sdk.memory.dedupe_scopes(&[key], cancel)?[0].contains(&scope)
+            {
+                let id = sdk.memory.save(input, cancel)?;
+                if sdk.is_forgotten(id)? {
+                    return Err(Error::Forgotten);
+                }
+            }
+        }
+        let saved = sdk.memory.save_many(&inputs, cancel)?;
+        let id = |outcome: &SaveManyOutcome| match outcome {
+            SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(*id),
+            SaveManyOutcome::Conflict => Err(memnive_core::Error::Conflict),
+            SaveManyOutcome::Invalid(invalid) => Err(memnive_core::Error::Invalid(*invalid)),
+        };
+        let message_id = id(&saved[0])?;
+        let reply_id = id(&saved[1])?;
+        let tx = sdk.record_input(message_id, &self.partner, "partner")?;
+        sdk.insert_owner(&tx, reply_id, &self.partner, "persona")?;
+        sdk.insert_trace(
+            &tx,
+            &self.partner,
+            &self.session,
+            message_id,
+            utterance.occurred_at,
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Records the partner's message without starting a new turn or resuming paused writes.
@@ -307,17 +509,26 @@ impl Conversation {
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<SearchMemoriesOutput> {
-        validate_search(query.query, query.min_similarity)?;
-        self.database(false, cancel)?.search_memories(
-            &SearchMemoriesInput {
-                partner_id: self.partner.clone(),
-                query: query.query.into(),
-                targets: query.targets,
-                limit: query.limit,
-                min_similarity: query.min_similarity,
-            },
-            embedding,
+        validate_search(query.query, query.min_similarity, query.limit)?;
+        let sdk = self.database(false, cancel)?;
+        let input = SearchMemoriesInput {
+            partner_id: self.partner.clone(),
+            query: query.query.into(),
+            targets: query.targets,
+            limit: query.limit,
+            min_similarity: query.min_similarity,
+        };
+        let embedding = embedding.copied().map(|e| Embedding {
+            min_similarity: query.min_similarity.or(e.min_similarity),
+            ..e
+        });
+        self.with_embedding(
+            sdk,
+            query.query,
+            query.targets,
+            embedding.as_ref(),
             cancel,
+            |_, sdk, embedding| sdk.search_memories(&input, embedding, cancel),
         )
     }
 
@@ -392,16 +603,25 @@ impl Conversation {
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<Vec<KnowledgeItem>> {
-        validate_search(query.query, query.min_similarity)?;
-        self.database(false, cancel)?.search_knowledge(
-            &SearchKnowledgeInput {
-                partner_id: self.partner.clone(),
-                query: query.query.into(),
-                limit: query.limit,
-                min_similarity: query.min_similarity,
-            },
-            embedding,
+        validate_search(query.query, query.min_similarity, query.limit)?;
+        let sdk = self.database(false, cancel)?;
+        let input = SearchKnowledgeInput {
+            partner_id: self.partner.clone(),
+            query: query.query.into(),
+            limit: query.limit,
+            min_similarity: query.min_similarity,
+        };
+        let embedding = embedding.copied().map(|e| Embedding {
+            min_similarity: query.min_similarity.or(e.min_similarity),
+            ..e
+        });
+        self.with_embedding(
+            sdk,
+            query.query,
+            MemoryTargets::BACKGROUND,
+            embedding.as_ref(),
             cancel,
+            |_, sdk, embedding| sdk.search_knowledge(&input, embedding, cancel),
         )
     }
 
@@ -592,8 +812,14 @@ impl Conversation {
     }
 }
 
-fn validate_search(query: &str, min_similarity: Option<f64>) -> Result<()> {
+fn validate_search(query: &str, min_similarity: Option<f64>, limit: Option<u32>) -> Result<()> {
     required(query, "query")?;
+    if query.contains('\0') {
+        return Err(Error::Invalid("query"));
+    }
+    if limit.is_some_and(|n| !(1..=100).contains(&n)) {
+        return Err(Error::Invalid("limit"));
+    }
     if min_similarity.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
         return Err(Error::Invalid("min_similarity"));
     }

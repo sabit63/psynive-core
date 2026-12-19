@@ -981,3 +981,422 @@ fn turn_keeps_lexical_matches_when_embedding_fails() {
     );
     assert_eq!(turn.context.background[0].input_id, id);
 }
+
+const UTTERANCE: TurnMessage<'static> = TurnMessage {
+    text: "hello",
+    occurred_at: 11,
+    dedupe_key: Some("u:1"),
+};
+const REPLY: TurnMessage<'static> = TurnMessage {
+    text: "hi",
+    occurred_at: 12,
+    dedupe_key: Some("r:1"),
+};
+
+#[test]
+fn commit_turn_reuses_both_records_and_recovers_an_existing_utterance() {
+    for previously_saved in [false, true] {
+        let (_dir, mut chat, c) = start();
+        if previously_saved {
+            chat.record_utterance("hello", 11, Some("u:1"), &c).unwrap();
+        }
+        for _ in 0..2 {
+            assert!(chat.commit_turn(UTTERANCE, REPLY, &c).unwrap());
+        }
+        let ctx = chat.prepare_context("next", None, &c).unwrap();
+        assert_eq!(ctx.recent.len(), 2);
+        for (actual, expected) in ctx.recent.iter().zip([UTTERANCE, REPLY]) {
+            assert_eq!(actual.text, expected.text);
+            assert_eq!(actual.occurred_at, expected.occurred_at);
+        }
+        let sdk = Psynive::open(chat.dir()).unwrap();
+        let traces = sdk.list_traces("alice").unwrap();
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].input_id, ctx.recent[0].input_id);
+    }
+}
+
+#[test]
+fn commit_turn_validates_before_writing_and_respects_both_paused_modes() {
+    let (_dir, mut chat, c) = start();
+    for bad in [
+        TurnMessage { text: " ", ..REPLY },
+        TurnMessage {
+            text: "bad\0",
+            ..REPLY
+        },
+        TurnMessage {
+            occurred_at: -1,
+            ..REPLY
+        },
+        TurnMessage {
+            dedupe_key: UTTERANCE.dedupe_key,
+            ..REPLY
+        },
+    ] {
+        assert!(chat.commit_turn(UTTERANCE, bad, &c).is_err());
+    }
+    chat.begin_search();
+    assert!(!chat.commit_turn(UTTERANCE, REPLY, &c).unwrap());
+    assert!(chat.forget_cancel(&c).unwrap());
+    assert!(!chat.commit_turn(UTTERANCE, REPLY, &c).unwrap());
+    assert!(
+        chat.prepare_context("next", None, &c)
+            .unwrap()
+            .recent
+            .is_empty()
+    );
+    assert!(
+        chat.commit_turn(
+            TurnMessage {
+                dedupe_key: None,
+                ..UTTERANCE
+            },
+            TurnMessage {
+                dedupe_key: None,
+                ..REPLY
+            },
+            &c
+        )
+        .unwrap()
+    );
+}
+
+#[test]
+fn commit_turn_rejects_conflicts_without_saving_the_other_side() {
+    let (_dir, mut chat, c) = start();
+    chat.commit_turn(UTTERANCE, REPLY, &c).unwrap();
+    for (u, r) in [
+        (
+            TurnMessage {
+                text: "different",
+                ..UTTERANCE
+            },
+            REPLY,
+        ),
+        (
+            TurnMessage {
+                occurred_at: 0,
+                ..UTTERANCE
+            },
+            REPLY,
+        ),
+        (
+            TurnMessage {
+                dedupe_key: None,
+                ..UTTERANCE
+            },
+            TurnMessage {
+                text: "different",
+                ..REPLY
+            },
+        ),
+        (
+            UTTERANCE,
+            TurnMessage {
+                occurred_at: 100,
+                ..REPLY
+            },
+        ),
+    ] {
+        assert!(matches!(
+            chat.commit_turn(u, r, &c),
+            Err(Error::Memory(memnive_core::Error::Conflict))
+        ));
+    }
+    let sdk = Psynive::open(chat.dir()).unwrap();
+    let scope = sdk.scope("alice").unwrap().unwrap();
+    assert_eq!(
+        sdk.memory
+            .export_memories(scope, 100, None, &c)
+            .unwrap()
+            .memories
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn commit_turn_retries_after_persona_transaction_rolls_back() {
+    let (_dir, mut chat, c) = start();
+    let db = Connection::open(chat.dir().join("persona.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_turn BEFORE INSERT ON recorded_input
+        WHEN NEW.owner='persona' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        chat.commit_turn(UTTERANCE, REPLY, &c),
+        Err(Error::Sqlite(_))
+    ));
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM recorded_input", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+    db.execute_batch("DROP TRIGGER interrupt_turn").unwrap();
+    assert!(chat.commit_turn(UTTERANCE, REPLY, &c).unwrap());
+    assert_eq!(
+        chat.prepare_context("next", None, &c).unwrap().recent.len(),
+        2
+    );
+}
+
+struct ReopeningEmbedder {
+    persona: Persona,
+    queries: std::sync::Mutex<Vec<String>>,
+}
+
+impl Embedder for ReopeningEmbedder {
+    fn target(&self) -> VectorTarget {
+        semantic::FakeEmbedder::new().target()
+    }
+
+    fn embed(&self, texts: &[&str], _: &Cancel) -> std::result::Result<Vec<Vec<f32>>, ApiError> {
+        self.persona.operate(Psynive::seed).unwrap();
+        assert_eq!(texts.len(), 1);
+        self.queries.lock().unwrap().push(texts[0].into());
+        Ok(vec![vec![0.0, 1.0]])
+    }
+}
+
+#[test]
+fn conversation_releases_the_store_for_each_query_and_shares_the_vector() {
+    let (_dir, home, sdk) = setup_persona();
+    let c = Cancel::new();
+    let probe = ReopeningEmbedder {
+        persona: Persona::open(&home, "aoi").unwrap(),
+        queries: Default::default(),
+    };
+    sdk.record_background(&BeliefScope::Global, "Beacon", None, None, &c)
+        .unwrap();
+    sdk.run_vector_step("alice", &all_materials(&semantic::FakeEmbedder::new()), &c)
+        .unwrap();
+    drop(sdk);
+    let mut chat = Conversation::open(&home, "aoi", "alice", "s").unwrap();
+    let embedding = all_materials(&probe);
+    let e = Some(&embedding);
+    let turn = chat.turn_with_options("first", 1, None, e, &c).unwrap();
+    assert_eq!(turn.context.semantic, SemanticSearch::Cached);
+    let ctx = chat.prepare_context("second", e, &c).unwrap();
+    assert_eq!(ctx.semantic, SemanticSearch::Cached);
+    let memories = chat
+        .search_memories(
+            &MemorySearch {
+                query: "third",
+                ..Default::default()
+            },
+            e,
+            &c,
+        )
+        .unwrap();
+    assert_eq!(memories.semantic, SemanticSearch::Used);
+    chat.search_knowledge(
+        &KnowledgeSearch {
+            query: "fourth",
+            ..Default::default()
+        },
+        e,
+        &c,
+    )
+    .unwrap();
+    assert_eq!(
+        *probe.queries.lock().unwrap(),
+        ["first", "second", "third", "fourth"]
+    );
+}
+
+#[test]
+fn semantic_preflight_skips_ineligible_scopes_and_invalid_queries() {
+    let (_dir, home, sdk) = setup_persona();
+    let c = Cancel::new();
+    let probe = ReopeningEmbedder {
+        persona: Persona::open(&home, "aoi").unwrap(),
+        queries: Default::default(),
+    };
+    sdk.record_note("alice", "private", 1, None, &c).unwrap();
+    sdk.record_background(
+        &BeliefScope::Partner("bob".into()),
+        "secret",
+        None,
+        None,
+        &c,
+    )
+    .unwrap();
+    drop(sdk);
+    let mut chat = Conversation::open(&home, "aoi", "alice", "s").unwrap();
+    let mut embedding = all_materials(&probe);
+    let e = Some(&embedding);
+    let memories = MemorySearch {
+        query: "private",
+        ..Default::default()
+    };
+    let knowledge = KnowledgeSearch {
+        query: "private",
+        ..Default::default()
+    };
+    assert_eq!(
+        chat.prepare_context("private", e, &c).unwrap().semantic,
+        SemanticSearch::NotRequested
+    );
+    assert_eq!(
+        chat.search_memories(&memories, e, &c).unwrap().semantic,
+        SemanticSearch::NotRequested
+    );
+    chat.search_knowledge(&knowledge, e, &c).unwrap();
+    let first = chat.turn_with_options("first", 1, None, e, &c).unwrap();
+    assert!(first.saved);
+    assert_eq!(first.context.semantic, SemanticSearch::NotRequested);
+    embedding.materials.conversation = false;
+    let turn = chat
+        .turn_with_options("private", 2, None, Some(&embedding), &c)
+        .unwrap();
+    assert_eq!(turn.context.semantic, SemanticSearch::NotRequested);
+    embedding.materials.conversation = true;
+    let e = Some(&embedding);
+    chat.search_memories(
+        &MemorySearch {
+            targets: MemoryTargets {
+                conversation: false,
+                ..Default::default()
+            },
+            ..memories
+        },
+        e,
+        &c,
+    )
+    .unwrap();
+    assert!(
+        chat.search_memories(
+            &MemorySearch {
+                limit: Some(0),
+                ..memories
+            },
+            e,
+            &c
+        )
+        .is_err()
+    );
+    assert!(chat.prepare_context("bad\0", e, &c).is_err());
+    probe
+        .persona
+        .operate(|sdk| sdk.record_background(&BeliefScope::Global, "Beacon", None, None, &c))
+        .unwrap();
+    assert!(
+        chat.search_knowledge(
+            &KnowledgeSearch {
+                limit: Some(101),
+                ..knowledge
+            },
+            e,
+            &c
+        )
+        .is_err()
+    );
+    embedding.materials.background = false;
+    chat.search_knowledge(&knowledge, Some(&embedding), &c)
+        .unwrap();
+    assert!(probe.queries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn semantic_search_checks_the_seed_before_and_after_embedding() {
+    struct ReplaceSeed(std::path::PathBuf);
+    impl Embedder for ReplaceSeed {
+        fn target(&self) -> VectorTarget {
+            semantic::FakeEmbedder::new().target()
+        }
+
+        fn embed(
+            &self,
+            texts: &[&str],
+            _: &Cancel,
+        ) -> std::result::Result<Vec<Vec<f32>>, ApiError> {
+            assert_eq!(texts, ["first"]);
+            let mut replacement = seed();
+            replacement.name.push('2');
+            Connection::open(&self.0)
+                .unwrap()
+                .execute(
+                    "UPDATE persona SET seed_json = ? WHERE id = 1",
+                    [serde_json::to_string(&replacement).unwrap()],
+                )
+                .unwrap();
+            Ok(vec![vec![0.0, 1.0]])
+        }
+    }
+
+    let (_dir, mut chat, c) = start();
+    chat.record_utterance("hello", 1, None, &c).unwrap();
+    let probe = ReplaceSeed(chat.dir().join("persona.db"));
+    for query in ["first", "must stay local"] {
+        assert!(matches!(
+            chat.prepare_context(query, Some(&all_materials(&probe)), &c),
+            Err(Error::SeedMismatch)
+        ));
+    }
+}
+
+#[test]
+fn turn_retries_only_the_reopen_and_never_saves_before_embedding() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    struct ContendedEmbedder {
+        persona: Persona,
+        calls: AtomicUsize,
+        hold_until_return: bool,
+        held: Mutex<Option<Psynive>>,
+    }
+
+    impl Embedder for ContendedEmbedder {
+        fn target(&self) -> VectorTarget {
+            semantic::FakeEmbedder::new().target()
+        }
+
+        fn embed(&self, _: &[&str], _: &Cancel) -> std::result::Result<Vec<Vec<f32>>, ApiError> {
+            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+            let sdk = Psynive::open(self.persona.dir()).unwrap();
+            assert!(sdk.list_traces("alice").unwrap().is_empty());
+            if self.hold_until_return {
+                *self.held.lock().unwrap() = Some(sdk);
+            } else {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(75));
+                    drop(sdk);
+                });
+            }
+            Ok(vec![vec![0.0, 1.0]])
+        }
+    }
+
+    for hold_until_return in [false, true] {
+        let (_dir, home, sdk) = setup_persona();
+        let c = Cancel::new();
+        sdk.record_background(&BeliefScope::Global, "Beacon", None, None, &c)
+            .unwrap();
+        drop(sdk);
+        let probe = ContendedEmbedder {
+            persona: Persona::open(&home, "aoi").unwrap(),
+            calls: AtomicUsize::new(0),
+            hold_until_return,
+            held: Mutex::default(),
+        };
+        let mut chat = Conversation::open(&home, "aoi", "alice", "s").unwrap();
+        let result = chat.turn_with_options("query", 1, None, Some(&all_materials(&probe)), &c);
+        drop(probe.held.lock().unwrap().take());
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        if hold_until_return {
+            assert!(result.unwrap_err().is_in_use());
+        } else {
+            let turn = result.unwrap();
+            assert!(turn.saved);
+            assert_eq!(turn.context.recent.len(), 1);
+        }
+        let traces = probe
+            .persona
+            .operate(|sdk| sdk.list_traces("alice"))
+            .unwrap();
+        assert_eq!(traces.len(), usize::from(!hold_until_return));
+    }
+}

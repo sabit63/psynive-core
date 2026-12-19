@@ -40,7 +40,7 @@ pub use context::{
     Background, ContextBelief, Message, TurnContext, TurnContextInput, VectorReport,
 };
 pub use conversation::{
-    Confirmation, Conversation, KnowledgeSearch, MemoryFind, MemorySearch, Turn, fence,
+    Confirmation, Conversation, KnowledgeSearch, MemoryFind, MemorySearch, Turn, TurnMessage, fence,
 };
 pub use error::{Error, Result};
 pub use folder::{
@@ -351,31 +351,27 @@ impl Psynive {
         validate_distinct_partner(&input.partner_id, &name)?;
         let (scope_id, conversation_id) =
             self.session(&input.partner_id, &input.session_id, cancel)?;
+        let message = TurnMessage {
+            text: &input.text,
+            occurred_at: input.occurred_at,
+            dedupe_key: input.dedupe_key.as_deref(),
+        };
         let input_id = self.memory.save(
-            &SaveInput {
+            &message.save_input(
                 scope_id,
-                environment_id: ENVIRONMENT,
-                time_zone: None,
-                speaker: Some(input.partner_id.clone()),
-                body: input.text.clone(),
-                occurred_at: Some(input.occurred_at),
-                source_tag: Some("utterance".into()),
-                conversation_id: Some(conversation_id),
-                dedupe_key: input.dedupe_key.as_deref().map(|s| s.as_bytes().to_vec()),
-            },
+                conversation_id,
+                input.partner_id.clone(),
+                "utterance",
+            ),
             cancel,
         )?;
         let tx = self.record_input(input_id, &input.partner_id, "partner")?;
-        tx.execute(
-            "INSERT INTO experience_trace(partner_id, session_id, input_id, occurred_at, weight)
-             VALUES (?, ?, ?, ?, ?) ON CONFLICT(input_id) DO NOTHING",
-            params![
-                input.partner_id,
-                input.session_id,
-                input_id,
-                input.occurred_at,
-                self.policy.trace_weight
-            ],
+        self.insert_trace(
+            &tx,
+            &input.partner_id,
+            &input.session_id,
+            input_id,
+            input.occurred_at,
         )?;
         let trace = tx.query_row(
             "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
@@ -394,18 +390,13 @@ impl Psynive {
         validate_distinct_partner(&input.partner_id, &name)?;
         let (scope_id, conversation_id) =
             self.session(&input.partner_id, &input.session_id, cancel)?;
+        let message = TurnMessage {
+            text: &input.text,
+            occurred_at: input.occurred_at,
+            dedupe_key: input.dedupe_key.as_deref(),
+        };
         let input_id = self.memory.save(
-            &SaveInput {
-                scope_id,
-                environment_id: ENVIRONMENT,
-                time_zone: None,
-                speaker: Some(name),
-                body: input.text.clone(),
-                occurred_at: Some(input.occurred_at),
-                source_tag: Some("turn".into()),
-                conversation_id: Some(conversation_id),
-                dedupe_key: input.dedupe_key.as_deref().map(|s| s.as_bytes().to_vec()),
-            },
+            &message.save_input(scope_id, conversation_id, name, "turn"),
             cancel,
         )?;
         self.record_input(input_id, &input.partner_id, "persona")?
@@ -569,6 +560,28 @@ impl Psynive {
         }
     }
 
+    fn insert_trace(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        partner: &str,
+        session: &str,
+        input_id: InputId,
+        occurred_at: i64,
+    ) -> Result<()> {
+        tx.execute(
+            "INSERT INTO experience_trace(partner_id, session_id, input_id, occurred_at, weight)
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT(input_id) DO NOTHING",
+            params![
+                partner,
+                session,
+                input_id,
+                occurred_at,
+                self.policy.trace_weight
+            ],
+        )?;
+        Ok(())
+    }
+
     fn record_input(
         &self,
         id: InputId,
@@ -579,6 +592,17 @@ impl Psynive {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        self.insert_owner(&tx, id, partner, owner)?;
+        Ok(tx)
+    }
+
+    fn insert_owner(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        id: InputId,
+        partner: &str,
+        owner: &str,
+    ) -> Result<()> {
         if self.is_forgotten(id)? {
             return Err(Error::Forgotten);
         }
@@ -587,7 +611,7 @@ impl Psynive {
                     ON CONFLICT(input_id) DO NOTHING",
             params![id, partner, owner],
         )?;
-        Ok(tx)
+        Ok(())
     }
 
     fn can_read_conversation_input(&self, partner: &str, id: InputId) -> Result<bool> {

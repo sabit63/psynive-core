@@ -416,3 +416,308 @@ fn learner_releases_both_calls_and_retries_only_the_probe_commit() {
     assert_eq!(permits.load(Ordering::SeqCst), 3);
     assert_eq!(persona.operate(Psynive::list_model_calls).unwrap().len(), 3);
 }
+
+const PLAN: &str = r#"{"claims":[{"id":"c1","text":"Beacon shared","memoryIds":["m1"],"position":null,"validTime":{"from":{"kind":"unknown"},"to":{"kind":"unknown"}},"occurredTime":null}]}"#;
+
+struct ReopeningGenerator {
+    persona: Persona,
+    result: std::result::Result<&'static str, ApiError>,
+    probe: Option<std::result::Result<&'static str, ApiError>>,
+    cancel_on_return: bool,
+}
+
+impl Generator for ReopeningGenerator {
+    fn provider_id(&self) -> &str {
+        "test"
+    }
+    fn model_id(&self) -> &str {
+        "test"
+    }
+    fn generator_id(&self, _: memnive_core::Stage) -> memnive_core::GeneratorId {
+        memnive_core::GeneratorId::from_bytes([1; 32])
+    }
+    fn input_limit_bytes(&self, _: memnive_core::Stage) -> u32 {
+        65_536
+    }
+
+    fn generate(
+        &self,
+        request: &memnive_core::LlmRequest,
+        cancel: &Cancel,
+    ) -> std::result::Result<memnive_core::Reply, ApiError> {
+        self.persona.operate(Psynive::seed).unwrap();
+        let result = if request.input == "memnive" {
+            self.probe.expect("unexpected probe")
+        } else {
+            if self.cancel_on_return {
+                cancel.cancel();
+            }
+            self.result
+        };
+        Ok(memnive_core::Reply {
+            generator_id: self.generator_id(request.stage),
+            text: result?.into(),
+            usage: crate::TokenUsage {
+                input_tokens: Some(12),
+                ..Default::default()
+            },
+            stop_reason: None,
+        })
+    }
+}
+
+fn knowledge_learner(
+    persona: &Persona,
+    result: std::result::Result<&'static str, ApiError>,
+) -> Learner {
+    knowledge_learner_with_options(persona, result, None, result.is_err())
+}
+
+fn knowledge_learner_with_options(
+    persona: &Persona,
+    result: std::result::Result<&'static str, ApiError>,
+    probe: Option<std::result::Result<&'static str, ApiError>>,
+    cancel_on_return: bool,
+) -> Learner {
+    let generator = ReopeningGenerator {
+        persona: persona.clone(),
+        result,
+        probe,
+        cancel_on_return,
+    };
+    Learner {
+        job: Job::Knowledge("alice".into(), Box::new(generator), None),
+        persona: persona.clone(),
+        test_generator: None,
+        warning: None,
+    }
+}
+
+#[test]
+fn knowledge_reopens_during_generation_and_accounts_for_failure_after_cancel() {
+    let (_dir, home, sdk) = setup_persona();
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let c = Cancel::new();
+    sdk.record_background(&crate::BeliefScope::Global, "Beacon shared", None, None, &c)
+        .unwrap();
+    let scope = *sdk
+        .background_scopes("alice", &c)
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    drop(sdk);
+    let aborted = knowledge_learner(&persona, Err(ApiError::new(ApiErrorKind::Cancelled)));
+    assert!(matches!(
+        aborted.step(&Cancel::new()),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+    let failure = ApiError {
+        kind: ApiErrorKind::Timeout,
+        usage: crate::TokenUsage {
+            input_tokens: Some(5),
+            ..Default::default()
+        },
+    };
+    let failed = knowledge_learner(&persona, Err(failure));
+    let LearnStep::Knowledge(report) = failed.step(&c).unwrap() else {
+        panic!()
+    };
+    assert!(c.is_cancelled());
+    assert_eq!(report.outcome, Some(LlmStepOutcome::ApiFailed(failure)));
+    assert_eq!(report.usage, [failure.usage]);
+    assert_eq!(report.calls, 1);
+
+    let c = Cancel::new();
+
+    let contents = r#"{"topics":[],"entities":[{"id":"e1","name":"Beacon","description":"Summary","claimIds":["c1"],"targetClaimIds":["c1"]}]}"#;
+    for (reply, outcome) in [
+        (PLAN, LlmStepOutcome::Saved),
+        (contents, LlmStepOutcome::Published),
+    ] {
+        let LearnStep::Knowledge(report) = knowledge_learner(&persona, Ok(reply)).step(&c).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(report.outcome, Some(outcome));
+        assert_eq!(report.calls, 1);
+        assert_eq!(report.usage[0].input_tokens, Some(12));
+    }
+    assert!(matches!(failed.step(&c).unwrap(), LearnStep::Idle));
+    let usage = persona
+        .operate(|sdk| Ok(sdk.memory.llm_usage(scope, Default::default(), &c)?))
+        .unwrap();
+    assert_eq!(usage.iter().map(|row| row.calls).sum::<u64>(), 3);
+    assert_eq!(
+        usage
+            .iter()
+            .find(|row| !row.completed)
+            .unwrap()
+            .input_tokens,
+        5
+    );
+}
+
+#[test]
+fn knowledge_retries_invalid_replies_with_separate_usage() {
+    let (_dir, home, sdk) = setup_persona();
+    let c = Cancel::new();
+    sdk.record_background(&crate::BeliefScope::Global, "Beacon shared", None, None, &c)
+        .unwrap();
+    drop(sdk);
+    let learner = knowledge_learner(&Persona::open(&home, "aoi").unwrap(), Ok("?"));
+    let LearnStep::Knowledge(report) = learner.step(&c).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        report.outcome,
+        Some(LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse))
+    );
+    assert_eq!(
+        (report.calls, report.invalid, report.usage.len()),
+        (3, 3, 3)
+    );
+}
+
+fn rejection(status: u16) -> ApiError {
+    ApiError {
+        kind: ApiErrorKind::HttpStatus(status),
+        usage: crate::TokenUsage {
+            input_tokens: Some(5),
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn knowledge_confirmed_rejection_marks_one_item_and_allows_progress() {
+    for status in [400, 413, 422] {
+        let (_dir, home, sdk) = setup_persona();
+        let c = Cancel::new();
+        let persona = Persona::open(&home, "aoi").unwrap();
+        sdk.record_background(&crate::BeliefScope::Global, "Beacon shared", None, None, &c)
+            .unwrap();
+        let scope = *sdk
+            .background_scopes("alice", &c)
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        drop(sdk);
+        let learner = knowledge_learner_with_options(
+            &persona,
+            Err(rejection(status)),
+            Some(Ok("discard")),
+            false,
+        );
+        let LearnStep::Knowledge(report) = learner.step(&c).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            report.outcome,
+            Some(LlmStepOutcome::Marked(LlmMarkReason::InputRejected(status)))
+        );
+        assert_eq!((report.calls, report.invalid), (2, 0));
+        assert_eq!(
+            report
+                .usage
+                .iter()
+                .map(|u| u.input_tokens)
+                .collect::<Vec<_>>(),
+            [Some(5), Some(12)]
+        );
+        let usage = persona
+            .operate(|sdk| Ok(sdk.memory.llm_usage(scope, Default::default(), &c)?))
+            .unwrap();
+        assert_eq!(usage.iter().map(|r| r.calls).sum::<u64>(), 2);
+        assert_eq!(usage.iter().map(|r| r.input_tokens).sum::<u64>(), 17);
+        assert!(matches!(learner.step(&c).unwrap(), LearnStep::Idle));
+        persona
+            .operate(|sdk| {
+                sdk.record_background(
+                    &crate::BeliefScope::Partner("alice".into()),
+                    "Beacon shared",
+                    None,
+                    None,
+                    &c,
+                )
+            })
+            .unwrap();
+        let LearnStep::Knowledge(next) = knowledge_learner(&persona, Ok(PLAN)).step(&c).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(next.outcome, Some(LlmStepOutcome::Saved));
+    }
+}
+
+#[test]
+fn knowledge_failed_probe_preserves_original_error_and_releases_work() {
+    let (_dir, home, sdk) = setup_persona();
+    let c = Cancel::new();
+    let persona = Persona::open(&home, "aoi").unwrap();
+    sdk.record_background(&crate::BeliefScope::Global, "Beacon shared", None, None, &c)
+        .unwrap();
+    drop(sdk);
+    let original = rejection(400);
+    let probe = rejection(422);
+    let learner = knowledge_learner_with_options(&persona, Err(original), Some(Err(probe)), false);
+    let LearnStep::Knowledge(report) = learner.step(&c).unwrap() else {
+        panic!()
+    };
+    assert_eq!(report.outcome, Some(LlmStepOutcome::ApiFailed(original)));
+    assert_eq!((report.calls, report.invalid), (2, 0));
+    assert_eq!(report.usage, [original.usage, probe.usage]);
+    let LearnStep::Knowledge(next) = knowledge_learner(&persona, Ok(PLAN)).step(&c).unwrap() else {
+        panic!()
+    };
+    assert_eq!(next.outcome, Some(LlmStepOutcome::Saved));
+}
+
+#[test]
+fn knowledge_cancellation_bounds_release_and_interrupts_lease_wait() {
+    assert_eq!(knowledge_commit_timeout(None), Duration::from_secs(5));
+    let (_dir, home, _held) = setup_persona();
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let cancel = Cancel::new();
+    let mut attempts = 0;
+    let result = retry_knowledge_lease(&cancel, || {
+        attempts += 1;
+        assert_eq!(attempts, 1, "retried a cancelled lease");
+        let error = persona.operate(Psynive::seed).unwrap_err();
+        assert!(error.is_in_use());
+        cancel.cancel();
+        Err::<(), _>(error)
+    });
+    assert!(matches!(
+        result,
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+}
+
+#[test]
+fn knowledge_cancellation_after_invalid_reply_commits_without_calling_again() {
+    let (_dir, home, sdk) = setup_persona();
+    let c = Cancel::new();
+    let persona = Persona::open(&home, "aoi").unwrap();
+    sdk.record_background(&crate::BeliefScope::Global, "Beacon shared", None, None, &c)
+        .unwrap();
+    drop(sdk);
+    let learner = knowledge_learner_with_options(&persona, Ok("?"), None, true);
+    assert!(matches!(
+        learner.step(&c),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+    // The first rejection counted. Only two calls remain before the failure mark.
+    let LearnStep::Knowledge(report) = knowledge_learner(&persona, Ok("?"))
+        .step(&Cancel::new())
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!((report.calls, report.invalid), (2, 2));
+    assert_eq!(
+        report.outcome,
+        Some(LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse))
+    );
+}

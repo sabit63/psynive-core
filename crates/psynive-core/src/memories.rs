@@ -18,6 +18,14 @@ pub struct MemoryTargets {
     pub background: bool,
 }
 
+impl MemoryTargets {
+    pub(super) const BACKGROUND: Self = Self {
+        conversation: false,
+        notes: false,
+        background: true,
+    };
+}
+
 impl Default for MemoryTargets {
     fn default() -> Self {
         Self {
@@ -127,6 +135,11 @@ pub(super) struct Scopes {
 }
 
 impl Scopes {
+    pub(super) fn supports(&self, embedding: &Embedding<'_>) -> bool {
+        (embedding.materials.conversation && self.conversation.is_some())
+            || (embedding.materials.background && !self.background.is_empty())
+    }
+
     fn ids(&self) -> Vec<ScopeId> {
         self.conversation
             .into_iter()
@@ -307,10 +320,7 @@ impl Psynive {
                 semantic: SemanticSearch::NotRequested,
             });
         }
-        let embedding = embedding.filter(|e| {
-            (e.materials.conversation && scopes.conversation.is_some())
-                || (e.materials.background && !scopes.background.is_empty())
-        });
+        let embedding = embedding.filter(|e| scopes.supports(e));
         let output = self.memory.search(
             &originals_search(
                 ids,
