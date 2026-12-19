@@ -1,0 +1,407 @@
+use super::consolidation::{pair, reply};
+use super::reflection::{EMPTY, Fake, USAGE};
+use super::*;
+use std::time::Duration;
+
+const TTL: Duration = Duration::from_secs(90);
+
+fn reflect(sdk: &Psynive, ttl: Duration) -> ReflectionLease {
+    let AcquireReflection::Acquired(lease) = sdk
+        .acquire_reflection_lease(u32::MAX, ttl, &Cancel::new())
+        .unwrap()
+    else {
+        panic!("expected reflection lease")
+    };
+    lease
+}
+
+fn consolidate(sdk: &Psynive, ttl: Duration) -> ConsolidationLease {
+    let AcquireConsolidation::Acquired(lease) = sdk
+        .acquire_consolidation_lease(u32::MAX, ttl, &Cancel::new())
+        .unwrap()
+    else {
+        panic!("expected consolidation lease")
+    };
+    lease
+}
+
+fn answer(text: &str) -> LeaseOutcome {
+    LeaseOutcome::Reply(ReflectionReply {
+        text: text.into(),
+        usage: USAGE,
+        stop_reason: None,
+    })
+}
+
+#[test]
+fn cross_worker_exclusion_after_reopening() {
+    let (dir, sdk) = setup();
+    let c = Cancel::new();
+    sdk.record_utterance(&utterance("alice"), &c).unwrap();
+    let before = version(&sdk);
+    let lease = reflect(&sdk, TTL);
+    drop(sdk);
+
+    let sdk = Psynive::open(dir.path()).unwrap();
+    let info = sdk.reflection_status().unwrap().lease.unwrap();
+    assert_eq!(info.kind, ModelCallKind::Reflection);
+    assert_eq!(info.partner_id.as_deref(), Some("alice"));
+    assert_eq!(info.session_id.as_deref(), Some("chat_1-2"));
+    assert_eq!(info.expires_at - info.acquired_at, 90_000);
+    assert_eq!(info.expires_at, lease.expires_at());
+    assert!(
+        matches!(sdk.acquire_reflection_lease(1, TTL, &c).unwrap(), AcquireReflection::Leased { kind: ModelCallKind::Reflection, expires_at } if expires_at == info.expires_at)
+    );
+    assert!(
+        matches!(sdk.acquire_consolidation_lease(1, TTL, &c).unwrap(), AcquireConsolidation::Leased { kind: ModelCallKind::Reflection, expires_at } if expires_at == info.expires_at)
+    );
+    let fake = Fake::new(&[]);
+    assert!(matches!(
+        sdk.run_reflection_step(&fake, &c),
+        Err(Error::Leased)
+    ));
+    assert!(matches!(
+        sdk.run_consolidation_step(&fake, &c),
+        Err(Error::Leased)
+    ));
+    assert_eq!(version(&sdk), before);
+    let run = sdk
+        .commit_reflection_lease(&lease, answer(EMPTY), "model")
+        .unwrap();
+    assert_eq!(run.result, ReflectionResult::NoProposal);
+    assert_eq!(run.targets, lease.material().targets());
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 0);
+    assert!(sdk.reflection_status().unwrap().lease.is_none());
+    assert_eq!(sdk.list_model_calls().unwrap()[0].outcome, "no_proposal");
+}
+
+#[test]
+fn expiry_and_clock_rollback_reclaim_tokens_without_counting_rejections() {
+    let (_dir, sdk) = setup();
+    let ids = pair(&sdk);
+    let merge = reply(&sdk, &ids);
+    sdk.record_utterance(&utterance("carol"), &Cancel::new())
+        .unwrap();
+    let before = version(&sdk);
+    let expired = reflect(&sdk, Duration::ZERO);
+    assert!(sdk.reflection_status().unwrap().lease.is_none());
+    let replaced = consolidate(&sdk, TTL);
+    let active = sdk.reflection_status().unwrap().lease.unwrap();
+    assert_eq!(active.kind, ModelCallKind::Consolidation);
+    assert_eq!(
+        (active.partner_id.clone(), active.session_id.clone()),
+        (None, None)
+    );
+    let run = sdk
+        .commit_reflection_lease(&expired, answer(EMPTY), "old")
+        .unwrap();
+    assert_eq!(run.result, ReflectionResult::Rejected(Rejection::LeaseLost));
+    let status = sdk.reflection_status().unwrap();
+    let acquired_at = active.acquired_at;
+    assert_eq!(status.lease, Some(active));
+    assert!(status.failures.is_empty());
+    assert_eq!(status.pending_traces, 1);
+
+    assert_eq!(
+        sdk.reclaim_lease_at(acquired_at - 5_000).unwrap(),
+        status.lease
+    );
+    assert!(matches!(
+        sdk.acquire_reflection_lease(u32::MAX, TTL, &Cancel::new())
+            .unwrap(),
+        AcquireReflection::Leased {
+            kind: ModelCallKind::Consolidation,
+            ..
+        }
+    ));
+    assert!(sdk.reclaim_lease_at(acquired_at - 5_001).unwrap().is_none());
+    assert!(sdk.reflection_status().unwrap().lease.is_none());
+    let current = consolidate(&sdk, TTL);
+    let run = sdk
+        .commit_consolidation_lease(&replaced, answer(&merge), "old")
+        .unwrap();
+    assert_eq!(
+        run.result,
+        ConsolidationResult::Rejected(Rejection::LeaseLost)
+    );
+    assert_eq!(version(&sdk), before);
+    let calls = sdk.list_model_calls().unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(call.outcome, "rejected");
+        assert_eq!(call.input_tokens, USAGE.input_tokens);
+        assert_eq!(call.output_tokens, USAGE.output_tokens);
+    }
+    assert!(sdk.reflection_status().unwrap().lease.is_some());
+    let run = sdk
+        .commit_consolidation_lease(&current, answer(&merge), "new")
+        .unwrap();
+    assert!(matches!(run.result, ConsolidationResult::Applied { .. }));
+    assert!(sdk.reflection_status().unwrap().lease.is_none());
+    assert_eq!(sdk.list_model_calls().unwrap()[2].outcome, "applied");
+}
+
+#[test]
+fn invalid_response_on_lost_lease_does_not_count_as_a_reflection_failure() {
+    let (_dir, sdk) = setup();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    let expired = reflect(&sdk, Duration::ZERO);
+    let _current = reflect(&sdk, TTL);
+    let active = sdk.reflection_status().unwrap().lease.unwrap();
+    let outcome = LeaseOutcome::Failed(ApiError {
+        kind: ApiErrorKind::InvalidResponse,
+        usage: TokenUsage {
+            output_tokens: Some(10),
+            ..TokenUsage::default()
+        },
+    });
+    sdk.commit_reflection_lease(&expired, outcome, "old")
+        .unwrap();
+
+    let status = sdk.reflection_status().unwrap();
+    assert!(status.failures.is_empty());
+    assert_eq!(status.lease, Some(active));
+    assert_eq!(sdk.list_model_calls().unwrap()[0].output_tokens, Some(10));
+}
+
+#[test]
+fn expired_but_unclaimed_reply_applies_and_commits_atomically() {
+    let (_dir, sdk) = setup();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    let before = version(&sdk);
+    let lease = reflect(&sdk, Duration::ZERO);
+    let text = r#"{"beliefs":[{"statement":"Likes tea","replaces":null,"evidence":[{"message":"m1","stance":"support"}]}],"values":[],"archive":[],"links":[]}"#;
+    sdk.db.execute_batch("CREATE TRIGGER fail_call BEFORE INSERT ON model_call BEGIN SELECT RAISE(ABORT, 'stop'); END;").unwrap();
+    assert!(matches!(
+        sdk.commit_reflection_lease(&lease, answer(text), "test"),
+        Err(Error::Sqlite(_))
+    ));
+    assert_eq!(version(&sdk), before);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 1);
+    sdk.db.execute_batch("DROP TRIGGER fail_call").unwrap();
+    let run = sdk
+        .commit_reflection_lease(&lease, answer(text), "test")
+        .unwrap();
+    assert!(matches!(run.result, ReflectionResult::Applied { .. }));
+    assert_eq!(sdk.list_model_calls().unwrap().len(), 1);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 0);
+}
+
+#[test]
+fn uncalled_and_failed_outcomes_release_without_advancing_state() {
+    let (_dir, sdk) = setup();
+    pair(&sdk);
+    sdk.record_utterance(&utterance("carol"), &Cancel::new())
+        .unwrap();
+    let before = version(&sdk);
+    let outcomes = || {
+        [
+            LeaseOutcome::Aborted,
+            LeaseOutcome::NotPermitted,
+            LeaseOutcome::Failed(ApiError {
+                kind: ApiErrorKind::Timeout,
+                usage: USAGE,
+            }),
+        ]
+    };
+    for outcome in outcomes() {
+        sdk.commit_reflection_lease(&reflect(&sdk, TTL), outcome, "test")
+            .unwrap();
+        assert!(sdk.reflection_status().unwrap().lease.is_none());
+    }
+    for outcome in outcomes() {
+        sdk.commit_consolidation_lease(&consolidate(&sdk, TTL), outcome, "test")
+            .unwrap();
+        assert!(sdk.reflection_status().unwrap().lease.is_none());
+    }
+    let calls = sdk.list_model_calls().unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(call.outcome, "failed");
+        assert_eq!(call.cached_input_tokens, USAGE.cached_input_tokens);
+    }
+    assert!(sdk.reflection_status().unwrap().failures.is_empty());
+    assert_eq!(version(&sdk), before);
+}
+
+#[test]
+fn only_ready_material_is_leased() {
+    let (_dir, sdk) = setup();
+    let c = Cancel::new();
+    assert!(matches!(
+        sdk.acquire_reflection_lease(1, TTL, &c).unwrap(),
+        AcquireReflection::Idle
+    ));
+    assert!(matches!(
+        sdk.acquire_consolidation_lease(1, TTL, &c).unwrap(),
+        AcquireConsolidation::Idle
+    ));
+    pair(&sdk);
+    assert!(matches!(
+        sdk.acquire_consolidation_lease(1, TTL, &c),
+        Err(Error::ConsolidationInputTooLarge { .. })
+    ));
+    sdk.record_utterance(&utterance("carol"), &c).unwrap();
+    assert!(matches!(
+        sdk.acquire_reflection_lease(1, TTL, &c).unwrap(),
+        AcquireReflection::InputTooLarge { .. }
+    ));
+    let status = sdk.reflection_status().unwrap();
+    assert_eq!(status.too_large.len(), 1);
+    assert!(status.lease.is_none());
+    let lease = reflect(&sdk, TTL);
+    assert!(sdk.reflection_status().unwrap().too_large.is_empty());
+    sdk.commit_reflection_lease(&lease, answer("invalid"), "test")
+        .unwrap();
+    assert_eq!(sdk.reflection_status().unwrap().failures[0].failures, 1);
+}
+
+fn checked(lease: &ReflectionLease) -> ReflectionAttempt<'_> {
+    let fake = Fake::new(&[EMPTY]);
+    fake.replies
+        .borrow_mut()
+        .push_front(Err(ApiError::new(ApiErrorKind::HttpStatus(413))));
+    lease.generate(&fake, std::num::NonZeroU32::MAX, &Cancel::new())
+}
+
+#[test]
+fn probe_checks_ownership_version_and_material_before_marking() {
+    for expected in [
+        Rejection::LeaseLost,
+        Rejection::StaleVersion {
+            expected: 0,
+            actual: 1,
+        },
+        Rejection::StaleMaterial,
+    ] {
+        let (_dir, sdk) = setup();
+        let c = Cancel::new();
+        let trace = sdk.record_utterance(&utterance("alice"), &c).unwrap();
+        let lease = reflect(&sdk, Duration::ZERO);
+        let attempt = checked(&lease);
+        match expected {
+            Rejection::LeaseLost => {
+                reflect(&sdk, TTL);
+            }
+            Rejection::StaleVersion { .. } => {
+                sdk.forget_execute("alice", &[trace.input_id], &c).unwrap();
+            }
+            Rejection::StaleMaterial => {
+                sdk.record_turn(&turn(), &c).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let run = sdk.commit_reflection_attempt(&attempt).unwrap();
+        assert_eq!(run.result, ReflectionResult::Rejected(expected));
+        let status = sdk.reflection_status().unwrap();
+        assert!(status.failures.is_empty() && status.input_rejected.is_empty());
+        assert_eq!(status.lease.is_some(), expected == Rejection::LeaseLost);
+        assert_eq!(sdk.list_model_calls().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn missing_original_during_probe_commits_both_calls_and_releases_lease() {
+    let (_dir, sdk) = setup();
+    let cancel = Cancel::new();
+    let trace = sdk.record_utterance(&utterance("alice"), &cancel).unwrap();
+    let lease = reflect(&sdk, TTL);
+    let attempt = checked(&lease);
+    super::forget::remove_original(&sdk, &trace);
+    assert!(matches!(
+        sdk.prepare_reflection("alice", u32::MAX, &cancel),
+        Err(Error::UtteranceMissing)
+    ));
+
+    let run = sdk.commit_reflection_attempt(&attempt).unwrap();
+    assert_eq!(
+        run.result,
+        ReflectionResult::Rejected(Rejection::StaleMaterial)
+    );
+    assert_eq!(
+        Rejection::StaleMaterial.to_string(),
+        "material changed or is no longer pending"
+    );
+    let status = sdk.reflection_status().unwrap();
+    assert!(status.lease.is_none());
+    assert!(status.failures.is_empty() && status.input_rejected.is_empty());
+    let calls = sdk.list_model_calls().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].outcome, "failed");
+    assert_eq!(calls[1].outcome, "rejected");
+    assert_eq!(
+        calls[1].probe,
+        Some(ReflectionProbe {
+            original_call_id: calls[0].call_id,
+            original_status: 413,
+        })
+    );
+}
+
+#[test]
+fn probe_logging_rolls_back_both_calls_and_keeps_unclaimed_expired_lease() {
+    let (_dir, sdk) = setup();
+    let c = Cancel::new();
+    let trace = sdk.record_utterance(&utterance("alice"), &c).unwrap();
+    let lease = reflect(&sdk, Duration::ZERO);
+    let attempt = checked(&lease);
+    sdk.db.execute_batch("CREATE TRIGGER fail_probe BEFORE INSERT ON model_call WHEN NEW.outcome='rejected' BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    assert!(matches!(
+        sdk.commit_reflection_attempt(&attempt),
+        Err(Error::Sqlite(_))
+    ));
+    assert_eq!(sdk.count_model_calls_since(0).unwrap(), 0);
+    assert!(sdk.reflection_status().unwrap().input_rejected.is_empty());
+    sdk.db.execute_batch("DROP TRIGGER fail_probe").unwrap();
+    assert_eq!(
+        sdk.commit_reflection_attempt(&attempt).unwrap().result,
+        ReflectionResult::InputRejected(413)
+    );
+    apply(&sdk, &[trace.trace_id], vec![]);
+    assert!(sdk.reflection_status().unwrap().input_rejected.is_empty());
+    assert_eq!(sdk.count_model_calls_since(0).unwrap(), 2);
+}
+
+#[test]
+fn cancellation_before_probe_releases_after_logging_original() {
+    let (_dir, sdk) = setup();
+    let c = Cancel::new();
+    sdk.record_utterance(&utterance("alice"), &c).unwrap();
+    let lease = reflect(&sdk, TTL);
+    let mut fake = Fake::new(&[]);
+    fake.replies
+        .borrow_mut()
+        .push_front(Err(ApiError::new(ApiErrorKind::HttpStatus(400))));
+    let stop = c.clone();
+    fake.during_generate = Some(Box::new(move || stop.cancel()));
+    let attempt = lease.generate(&fake, std::num::NonZeroU32::MAX, &c);
+    assert!(matches!(
+        sdk.commit_reflection_attempt(&attempt),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+    let state = sdk.reflection_status().unwrap();
+    assert!(state.lease.is_none() && state.input_rejected.is_empty());
+    assert_eq!(sdk.count_model_calls_since(0).unwrap(), 1);
+}
+
+#[test]
+fn committing_a_bare_http_failure_never_claims_a_probe_succeeded() {
+    let (_dir, sdk) = setup();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    let kind = ApiErrorKind::HttpStatus(400);
+    let run = sdk
+        .commit_reflection_lease(
+            &reflect(&sdk, TTL),
+            LeaseOutcome::Failed(ApiError::new(kind)),
+            "manual",
+        )
+        .unwrap();
+    assert_eq!(run.result, ReflectionResult::Failed(kind));
+    assert_eq!(run.calls(), 1);
+    assert!(run.probe.is_none());
+    assert!(sdk.reflection_status().unwrap().input_rejected.is_empty());
+    assert_eq!(sdk.list_model_calls().unwrap().len(), 1);
+}

@@ -1,0 +1,188 @@
+#![cfg(unix)]
+
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+
+const CLI: &str = env!("CARGO_BIN_EXE_psynive-ops");
+
+#[test]
+fn non_utf8_arguments_fail_cleanly() {
+    let output = Command::new(CLI)
+        .args(["ls", "--home"])
+        .arg(OsStr::from_bytes(b"bad\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stderr, b"Command arguments must be valid UTF-8.\n");
+}
+
+#[test]
+fn non_utf8_home_never_produces_a_lossy_apply_command() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join(OsStr::from_bytes(b"bad\xff"));
+    let output = Command::new(CLI)
+        .env("PSYNIVE_HOME", &home)
+        .args(["admin", "preview", "--persona", "aoi", "delete-belief", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("UTF-8"), "{error}");
+    assert!(!error.contains("admin apply") && !error.contains('\u{fffd}'));
+
+    let missing = Command::new(CLI)
+        .env("PSYNIVE_HOME", &home)
+        .args(["inspect", "calls", "--persona", "missing"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    let error = String::from_utf8(missing.stderr).unwrap();
+    assert!(error.contains("No persona 'missing' in "), "{error}");
+    assert!(!error.contains("psynive-ops ls") && !error.contains('\u{fffd}'));
+}
+
+#[test]
+fn closed_stderr_does_not_turn_usage_errors_into_panics() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(CLI)
+        .arg("unknown")
+        .stderr(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
+#[test]
+fn destructive_commands_require_explicit_confirmation_on_pipes() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("personas/aoi");
+    std::fs::create_dir_all(&dir).unwrap();
+    for action in ["delete", "reset"] {
+        let invoke = |args: &[&str]| {
+            Command::new(CLI)
+                .env("PSYNIVE_HOME", root.path())
+                .args([action, "--persona", "aoi"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let preview = invoke(&["--dry-run"]);
+        assert!(preview.status.success());
+        assert!(
+            String::from_utf8(preview.stdout)
+                .unwrap()
+                .contains("missing persona.db")
+        );
+        let missing = invoke(&[]);
+        assert_eq!(missing.status.code(), Some(1));
+        assert_eq!(
+            missing.stderr,
+            b"Confirmation required. Run it in a terminal or pass --confirm <persona_id>.\n"
+        );
+        let mismatch = invoke(&["--confirm", "wrong"]);
+        assert_eq!(mismatch.status.code(), Some(1));
+        assert_eq!(
+            mismatch.stderr,
+            b"The --confirm value does not match the persona ID.\n"
+        );
+        assert_eq!(dir.read_dir().unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn rejected_input_is_visible_while_pending_and_probe_history_survives_clear() {
+    use psynive_core::{
+        ApiError, ApiErrorKind, Cancel, Home, Persona, ReflectionGenerator, ReflectionReply,
+        ReflectionRequest, UtteranceInput,
+    };
+    struct Reject;
+    impl ReflectionGenerator for Reject {
+        fn model_id(&self) -> &str {
+            "model"
+        }
+        fn input_limit_bytes(&self) -> u32 {
+            64000
+        }
+        fn generate(
+            &self,
+            request: &ReflectionRequest,
+            _: &Cancel,
+        ) -> Result<ReflectionReply, ApiError> {
+            if request.input != "psynive" {
+                return Err(ApiError::new(ApiErrorKind::HttpStatus(413)));
+            }
+            Ok(ReflectionReply {
+                text: "discard".into(),
+                usage: Default::default(),
+                stop_reason: None,
+            })
+        }
+    }
+    let root = tempfile::tempdir().unwrap();
+    let home = Home::resolve(Some(root.path())).unwrap();
+    let seed =
+        serde_json::from_str(include_str!("../../psynive-verify/scripts/seed.json")).unwrap();
+    let c = Cancel::new();
+    let models = br#"{"reflection":{"enabled":true,"provider":"openai","model":"new-model","api_key_env":"TEST_KEY","base_url":"http://127.0.0.1:0","timeout_secs":1,"input_limit_bytes":128000}}"#;
+    let persona = Persona::create(&home, "aoi", &seed, &[], Some(models), &c).unwrap();
+    persona
+        .operate(|sdk| {
+            sdk.record_utterance(
+                &UtteranceInput {
+                    partner_id: "alice".into(),
+                    session_id: "one".into(),
+                    text: "Hello".into(),
+                    occurred_at: 1,
+                    dedupe_key: None,
+                },
+                &c,
+            )?;
+            sdk.run_reflection_step(&Reject, &c)?;
+            Ok(())
+        })
+        .unwrap();
+    let invoke = |args: &[&str], code| {
+        let output = Command::new(CLI)
+            .env("PSYNIVE_HOME", root.path())
+            .env("TEST_KEY", "dummy")
+            .args(args)
+            .args(["--persona", "aoi"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let status = invoke(&["reflection", "status"], 0);
+    assert!(status.contains(
+        "partner_id=alice session_id=one HTTP 413 model=model input_limit_bytes=64000 marked_at="
+    ));
+    for args in [
+        vec!["learn", "reflection"],
+        vec!["learn", "reflection", "--retry-api", "1"],
+    ] {
+        let idle = invoke(&args, 0);
+        assert!(idle.contains("idle") && idle.contains("Unreviewed traces: 1"));
+    }
+    assert!(invoke(&["reflection", "clear", "--partner", "alice"], 0).contains("Cleared"));
+    assert!(!invoke(&["reflection", "status"], 0).contains("HTTP 413"));
+    let calls = invoke(&["inspect", "calls"], 0);
+    assert!(calls.contains("outcome=rejected probe_of=1 original_status=413"));
+    assert!(calls.contains("model=model calls=2"));
+    assert!(invoke(&["learn", "reflection", "--max-calls-24h", "2"], 0).contains("limit 2"));
+    // No listener can be reached on port zero.
+    assert!(
+        invoke(
+            &[
+                "learn",
+                "reflection",
+                "--retry-api",
+                "1",
+                "--max-calls-24h",
+                "3"
+            ],
+            1
+        )
+        .contains("failed")
+    );
+}

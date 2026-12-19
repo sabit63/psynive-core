@@ -1,0 +1,331 @@
+# 運用の仕様
+
+この文書は、人格を用意し、育て、直し、点検する、運用の機能を記す。相手と話す AI の入口（[MCP の仕様](../mcp/spec.md)）とは分ける。
+
+- 2 節は、いまのコマンド（`psynive-ops` の `create`、`delete`、`reset`、`background`、`ls`、`learn`、`admin`、`reflection`、`inspect`、`finish-forgetting`。`crates/psynive-ops`）の動きである。一覧は Core の `Home` を使い、ほかは `Persona` を使う（[Core の仕様](../core/spec.md)の 4）。
+- 3 節は、SDK にあって運用の道具にないものと、使う場面で決めることである。
+- SDK の動きは[Core の仕様](../core/spec.md)に、運用と初期構築の理由は[運用の設計判断](decisions.md)に、SDK 本体の理由は[Core の設計判断](../core/decisions.md)にある。
+
+## 目次
+
+1. [線](#1-線)
+2. [いまあるもの](#2-いまあるもの) — [2.1 人格を作る](#21-人格を作る) / [2.2 学び](#22-学び) / [2.3 人の手で取り消す操作](#23-人の手で取り消す操作) / [2.4 内省の運用](#24-内省の運用) / [2.5 点検](#25-点検) / [2.6 忘却の後片付け](#26-忘却の後片付け) / [2.7 背景の追記](#27-背景の追記) / [2.8 人格の削除とリセット](#28-人格の削除とリセット)
+3. [まだないもの](#3-まだないもの)
+
+## 1. 線
+
+- 運用者は、信頼された人と、その人が回す道具である。人格を作るときに作者と話す AI も、運用者の側にいる（2.1.1）。運用の機能は、相手と話す AI に渡さない。MCP のツールにはしない。
+- 運用は、相手をまたぐ材料を扱う。そこで得た材料を、応答に使わない（[Core の仕様](../core/spec.md)の 4）。
+- 内省、まとめる手順、Vector、背景の知識のモデルは、運用の側で呼ぶ。MCP サーバーは、いまはモデルを呼ばない（[MCP の設計判断](../mcp/decisions.md)の 2）。MCP で意味の検索を使うなら、問いの埋め込みだけは MCP サーバーが呼ぶ（[MCP の残タスク](../mcp/tasks.md)の 1）。
+- 運用は、MCP サーバーとは別のプロセスで動く。同じ `memory.db` を排他で開けるのは 1 プロセスだけである。MCP サーバーは呼出しの合間にフォルダを閉じるので、MCP サーバーを止めずに運用を回せる。運用が `memory.db` を排他で開いている間、MCP のツールは `in_use` の失敗を返す。
+
+## 2. いまあるもの
+
+**出力と終了コード。** 結果と待機の案内は標準出力、警告とエラーは標準エラー出力に出す。正常終了は 0、引数の誤り、確認の不一致、SDK の操作の失敗などは 1 である。`learn` では各回の結果とコマンドの成否を分ける（2.2）。
+
+**家と人格の ID。** どのコマンドも、家を `--home`、環境変数 `PSYNIVE_HOME`、利用者のホームの `.psynive` の順で決める。相対パスは起動時の作業フォルダを基に絶対パスにする。選んだ値が空か、家が求められなければ失敗する。人格は `--persona` で指す。既定の人格はない。`admin preview` の適用の行と、`learn` の再開の案内には、家の絶対パスと人格の ID が入る。
+
+**引数の書き方。** `--名前=値` の形を使えるのは `--partner` と `--query` だけである。空の値は受け付けない。相手の ID や問いが `--` で始まるときは、`--partner=<id>`、`--query=<text>` の形で渡す。たとえば、`--partner=--alice`、`--query=--help` と書く。UTF-8 として読めないコマンドライン引数があれば、パニックを起こさず、標準エラー出力に理由を示して失敗する。
+
+環境変数 `PSYNIVE_HOME` などから決めた家のパスが UTF-8 で表せない場合、`admin preview` は文字を置き換えた `admin apply` の行を出さずに失敗する。`learn reflection` は、未処理の痕跡の数や入力が大きすぎた相手と必要なバイト数、入力拒否の相手と会話を示し、`reflection status` と `reflection clear` の実行例を省く。
+
+```
+psynive-ops ls [--home <家>]
+```
+
+- `<home>/personas/<id>/` のフォルダ名が人格の ID である。形は `[a-z0-9][a-z0-9_-]{0,39}` である。Seed の名前が同じでも、別の ID で作れる。
+- `ls` は ID の昇順に、ID と Seed の名前を 1 行ずつ示す。開けない候補には理由を示す。仮のフォルダは出さない。家や `personas/` がなければ、何も作らずに空と知らせる。
+- 既存の人格を移すときは、使うプロセスを全部止め、フォルダごと `<home>/personas/<id>/` に移す。持ち込むフォルダの名前にも ID の規則が当てはまる。
+- 使用中は人格のフォルダを動かさず、名前を変えず、差し替えない。同じ Seed から作った別の人格は、Seed の比較では見分けられない。
+- シンボリックリンクは使える。同じ実体に 2 つの ID を付けない。片方の忘却がもう片方にも及ぶ。
+
+### 2.1 人格を作る
+
+```
+psynive-ops create --seed <seed.json> --persona <人格の ID> [--home <家>] [--backgrounds <backgrounds.json>] [--models <models.json>]
+```
+
+人格を作るのは、このコマンドだけである。会話の入口（`Conversation`）、`learn`、`admin`、`reflection`、`inspect`、`finish-forgetting` は、作った人格のフォルダだけを開き、なければ何も作らずに失敗する。`persona.db` の Seed か `memory.db` が欠けたフォルダも、DB を作り直さずに失敗する。
+
+#### 2.1.1 手順
+
+作者が、作る側の AI と話しながら決める。既存のキャラクターから作るときも、新しく作るときも、同じ手順である。理由は[運用の設計判断](decisions.md)の 2 にある。
+
+| 作者の意図 | 置き場 |
+| --- | --- |
+| いつも持つ芯 | Seed の `profile`、`voice`、`beliefs` |
+| 経験で覆ってよい考え | Seed の `revisable_beliefs`（変わりうる初期の考え） |
+| 要るときに読む資料 | 背景の記憶 |
+| その相手について、毎回考えに入れる前提 | 覚え書き |
+| 経験として、学び直させたい会話 | 会話として保存し、内省させる |
+
+| だれ | すること |
+| --- | --- |
+| 作者 | 資料を渡す。置き場、文、共通にするか相手ごとにするか、相手の ID を決める。確かめた結果を見て、使い始めるかを決める |
+| 作る側の AI | 資料を読んで案を示す。入力を書き、作って確かめ、結果を作者に見せる |
+
+作る側の AI は、運用者の側で、このコマンドと 2.1.4 の確かめを回す。相手と話す AI と同じホストでもよいが、作るのは作者が呼んだときだけで、相手と話す会話とは別の会話でする。作る会話には、ほかの相手の資料が入るためである。MCP で使うときは、この手順をホストのスキルにする（[人格を作るスキル](../mcp/skill.md)）。
+
+1. 作者が資料を渡す。作る側の AI は、資料を読み、置き場ごとの案を示す。作者が決める。
+2. 作る側の AI が、決まった内容で `seed.json` と、要れば `backgrounds.json` と `models.json` を書き、作者に見せる（2.1.2）。
+3. 作る側の AI が、新しい ID で作る（2.1.3）。
+4. 作る側の AI が、取り込んだ中身と、応答に渡る材料を確かめ、作者に見せる（2.1.4）。
+5. 直すところがあれば、1 か 2 に戻り、別の新しい ID で作り直す。例えば、`aoi-trial-1` で確かめてから `aoi` を作る。不要になった試行用の人格は `delete` で消せ、経験だけを消して初期状態に戻すときは `reset` が使える（2.8）。
+
+確かめで発言を保存していなければ、確かめた人格をそのまま使い始めてよい。覚え書きと、経験として学び直させる過去の会話は、運用の道具からは入れられない（3.1）。
+
+#### 2.1.2 入力を書く
+
+```json
+{
+  "name": "アオイ",
+  "profile": "あなたはアオイ。相手の話し相手になる。",
+  "voice": { "first_person": "私", "style": ["です・ますの丁寧な言葉で話す。"] },
+  "beliefs": ["分からないことは、分からないと言う。"],
+  "revisable_beliefs": ["相談を受けたときは、まず事情を詳しく聞くのがよい。"]
+}
+```
+
+- `name`、`profile`、`beliefs` は必ず書く。固定の考えがなければ、`beliefs` は空の配列にする。`revisable_beliefs`、`traits`、`values`、`voice`、`value_shift_steps` は省ける。値の範囲と既定は、[Core の仕様](../core/spec.md)の 3 にある。
+- 型にない欄があれば、作らない。書き誤った欄が、省いた欄として読まれないためである。`traits` と `values` の各要素と、内容のある `voice` は、JSON のオブジェクトで書く。`voice` には、`first_person`（文字列）と `style`（文字列の配列）だけを書ける。
+- `profile` と `voice` は、毎回全文が渡る。長い来歴や台詞集は、背景に置く。
+- 固定の考えは、文字予算を超えても渡る。変わりうる考えは、反証や文字予算で渡らなくなることがある。どちらも、文は書き換わらない（[Core の仕様](../core/spec.md)の 5.4）。同じ文を両方に書いても、SDK は拒まない。
+- 背景の JSON は、配列である。要素ごとに、`text`、任意の `partner_id`（省くと共通の背景）、任意の `occurred_at`（RFC 3339）を持つ。`text` は 1〜1,048,576 字（Unicode スカラ値）で、NUL を含めない。任意の 2 欄は、書くなら文字列で、`null` は使えない。ほかの欄があれば、作らない。
+- 背景は、一度に読ませたいまとまりを 1 要素にする。SDK は、分けも要約もせず、当たった原文を全文渡す。共通と相手ごとを合わせて 5 件までで、両方が届く保証はない。毎回要る前提は、背景に置かない（[Core の仕様](../core/spec.md)の 5.8）。
+- 共通の背景は、どの相手にも渡りうる。だれに渡ってもよい文だけを、共通にする。作る側の AI は、共通にする文を作者に示す。元の資料や発言を忘却しても、Seed と背景に写した文は残る。
+- 内省とまとめる手順を使うなら、`models.json` を書く（[Core の仕様](../core/spec.md)の 5.8.1）。モデルを使わなくても、人格は作れる。
+
+#### 2.1.3 新しい ID で作る
+
+- 仮のフォルダに、Seed と背景を取り込み、`--models` のファイルを置き、全部成功してから公開する（`Persona::create`）。指定した ID のフォルダがあれば、空でも作らない。そのときは、ID と家を示し、新しい ID で作るよう案内して失敗する。失敗や取消しでは、その ID で公開しない。
+- 取り込んだ Seed は、あとから短くできない。そこで、作る前に、経験がない状態での内省とまとめる手順の入力のバイト数を数える（`seed_fit`）。
+- Seed、背景、モデル設定のファイルを読めないときや、書式や値に誤りがあるときは、ファイルのパスを示す。背景の要素に誤りがあれば、入力順に 0 から数えた位置も `background[0]` の形で示す。
+- `models.json`、Seed、背景の JSON は、どの階層でも同じオブジェクト内に重複するキーがあれば、ファイル全体を拒み、人格を作らない。
+- `--models` を渡すと、`models.json`（[Core の仕様](../core/spec.md)の 5.8.1 の形）を読み、有効な `reflection` と `consolidation` の節の `input_limit_bytes` と照らす。どちらかを超えれば、作らない。節がないか、`null` か、`enabled` が `false` なら、照らさない。読み方は `learn` と同じで、Core の `ModelsJson` が持つ。JSON のオブジェクトでないか、照らす 2 つの節のうち有効な節が読めなければ（型にない欄があるときを含む）、作らない。`create` では生成器を組み立てないので、キーの取得や接続先・タイムアウトの検査は `learn` のときになる。有効な `vector` の節と、そこに書いた `materials` は、JSON のオブジェクトであることを確かめる。`vector` と `knowledge` の設定を型に読むのは、`learn` が使うときである。
+- `--models` で渡したファイルは、そのまま人格のフォルダの `models.json` になる。Seed と背景と一緒に公開するので、設定だけが欠けた人格はできない。
+- 作れたら、まず取り込んだ数を 1 行で出す。固定の考え、変わりうる考え、気質、価値観、共通の背景、相手ごとの背景の数である。同じ範囲、同じ文、同じ時刻の背景がファイル内に複数あれば、1 件と数える。時刻はミリ秒に直して比べ、省略したもの同士も同じ時刻として扱う。
+- 続けて、2 つの入力のバイト数を出す。照らした節には、上限を添える。上限と同じでも作れる。経験が増えると、入力は大きくなる。
+
+#### 2.1.4 使い始める前に確かめる
+
+```
+psynive-ops admin ls --persona <人格の ID> [--home <家>] --partner <id>
+psynive-ops inspect context --persona <人格の ID> [--home <家>] --partner <id> --query <問い>
+```
+
+| 確かめること | 経験を入れる前に期待すること | 読むもの |
+| --- | --- | --- |
+| 考え | 書いた文がすべてあり、固定の Seed と変わりうる Seed に分かれ、どれも確立している | `admin ls` |
+| 価値観 | 現在と Seed の段階が同じで、上下の単位が 0 である | `admin ls` |
+| プロフィール、話し方、気質 | 書いたとおりの文と段階である | `inspect context` |
+| 背景の範囲 | 相手ごとの背景は、その相手にだけ届く。ほかの相手の背景は、どの問いでも届かない | `inspect context` を、相手を変えて |
+| 背景の当たり方 | 相手が言いそうな問いで、読ませたい資料が届く | `inspect context` を、問いを変えて |
+
+- `inspect context` は、相手も会話も登録しない（2.5）。初めて会う相手の ID でも試せる。
+- 背景は、語の一致で引く。資料にある語をそのまま問いにしても、当たらないことがある（[Core の仕様](../core/spec.md)の 7 の「背景の検索」）。いくつかの言い方で試し、当たらなければ、資料の分け方と書き方を直して作り直す。
+- 確かめられるのは、SDK が背景を返すところまでである。いまの MCP サーバーの仕様は、背景を文に入れない（[MCP の残タスク](../mcp/tasks.md)の 1）。
+
+### 2.2 学び
+
+```
+psynive-ops learn <reflection|consolidation|vector|knowledge> --persona <人格の ID> [--home <家>] [--partner <id>] [--max-steps <N>] [--wait-in-use <秒>] [--retry-api <N>] [--max-calls-24h <N>]
+```
+
+| 処理 | すること |
+| --- | --- |
+| `reflection` | 内省。未処理の発言のある会話を 1 つ選び、モデルに提案させ、検査して適用する（[Core の仕様](../core/spec.md)の 5.9） |
+| `consolidation` | まとめる手順。相手ごとの考えを、人格自身の経験則にまとめる（[Core の仕様](../core/spec.md)の 5.4） |
+| `vector` | 許した会話、背景と背景由来の知識を、1 回分だけ埋め込む（[Core の仕様](../core/spec.md)の 5.8.1） |
+| `knowledge` | 背景から知識グラフを作る（[Core の仕様](../core/spec.md)の 5.8.2）。`vector` の設定から背景の埋め込みを組む。組めなければ、Entity が同じかの判断を省き、組み立てに失敗したときは警告する |
+
+- `--max-steps`、`--retry-api`、`--max-calls-24h` は正の 32 ビット符号なし整数、`--wait-in-use` は正の 64 ビット符号なし整数である。重複指定はできない。
+- `--partner` は、`vector` と `knowledge` では要り、ほかでは渡せない。
+- Unix では、`learn` の実行中に 1 回目の Ctrl-C（`SIGINT`）で Core に取消しを伝え、失敗で終わる。フォルダの空きや API のやり直しを待っていれば待ちを打ち切る。結果の確定に入っていれば、確定を待って結果を出してから終わる。2 回目の Ctrl-C では、確定中でも直ちに終了する。起動時から `SIGINT` を無視する設定は引き継ぐ。
+- `--max-steps` は、1 回の起動で進める回数で、正の整数である。既定は 1 で、仕事がなくなれば早く終わる。1 回ごとに、結果を 1 行で出す。内省で入力が大きすぎた回や入力拒否の回に再開の案内を添えると、2 行になる（下）。`Failed`・`Invalid`・`Rejected`・`NotPermitted` でも結果を出して次の回へ進む（`--retry-api` を付けたときの `Failed` は下のとおり）。待ちとやり直しは、下の実行管理のオプションを付けたときだけ行う。
+- 仕事がなければ `{処理} idle` と出す。仕事があれば、`vector` は `VectorReport` のデバッグ表示、`knowledge` は `outcome` のデバッグ表示と `calls`、`invalid` の数を出す。これらの報告内の API 障害は、コマンドを失敗にしない。
+- 内省で仕事がなくなったとき、未処理の痕跡が残っていれば、その数を示す。家のパスを UTF-8 で表せれば、飛ばした相手を見る `reflection status` の行も出す（2.4）。
+- 内省で入力が大きすぎた相手があれば、その相手と必要なバイト数を示す。家のパスを UTF-8 で表せれば、上げる欄（`reflection.input_limit_bytes`）と、入力を減らしたときに外す `reflection clear` の行を出す（2.4）。ほかの相手の内省は続ける。
+- 内省で HTTP 400・413・422 を受けたら、同じ設定で入力だけを `psynive` に替えて 1 回確認する。`--max-calls-24h` で確認分が残らない場合は下記のとおり省く。確認したときは `--retry-api` の有無を問わず、確認を含めて `--max-steps` の 1 回、モデル呼出しは 2 回となる。確認が成功し、リース、版、材料が有効なら `reflection input rejected` と元の HTTP 状態、相手、会話、呼出し数を示す。家を UTF-8 で表せれば `reflection clear` の行も出す。やり直しを消費せず、残りの回でほかの相手へ進む。この結果で終われば成功（終了コード 0）である。
+- 確認が成功しても、確定時に材料が変わっていれば `reflection rejected (input changed during probe)`、版が変わっていれば `reflection rejected (version changed during probe)`、リースを失っていれば `reflection rejected (lease lost during probe)` と表示する。いずれも同じ行に `partner_id`、`session_id`、`calls=2` を添える。入力拒否の印は付けず、`--retry-api` の有無を問わず次の回へ進む。この結果で終われば成功（終了コード 0）である。
+- 確認も失敗した場合、印を付けず元の HTTP 障害を `Failed` として示す。確認の障害も併記する。`--retry-api` があれば、確認だけが一時障害でも元の状態に従って失敗で終わる（終了コード 1）。確認中の取消しは `Cancelled` とする。実行管理の指定がなければ通常の `Failed` と同様に次の回へ進み、最後が `Failed` でも成功で終わる。設定ミスが続くと同じ会話に毎回 2 回の呼出しがかかりうる。
+- まとめる手順の入力が上限を超えると、必要なバイト数と `consolidation.input_limit_bytes` の値を示して失敗する。モデルは呼ばない。入力を縮めないので、上限を上げるまで同じ失敗になる（[Core の仕様](../core/spec.md)の 5.4）。それより前に進めた回の結果は残る。
+- フォルダの `models.json` で、処理ごとのモデルと、有効か無効かを選ぶ。ファイルは、`create --models` で作るときに置くか、直接編集する。ファイルがなければ全節が未設定になる。Core が選んだ処理の節だけを読み、キーは環境変数から引く（[Core の仕様](../core/spec.md)の 5.8.1）。選んだ処理の節がないか無効なら、`{処理} is not configured or is disabled.` と出して成功で終わる。
+- 内省とまとめる手順では、モデルを呼ぶ前の許可と、呼んだ回の使用量の記録が、[Core の仕様](../core/spec.md)の 5.9 による。
+
+**実行管理。** 定時に回すハーネスのためのオプションである。付けなければ、動きは変わらない。いつ回すかは、決めない（3.2）。理由は[運用の設計判断](decisions.md)の 4 にある。
+
+| オプション | 処理 | すること |
+| --- | --- | --- |
+| `--wait-in-use <秒>` | 4 つ全部 | ほかのプロセスがフォルダを使っている（`in_use`）あいだ、合計でこの秒数まで待ってやり直す。間隔は 1 秒から倍にし、30 秒までにする。待ち切れば、いまと同じく失敗する |
+| `--retry-api <N>` | `reflection`、`consolidation` | 一時的な API 障害（接続、時間切れ、HTTP 408・429・5xx）なら、待って同じ回を、続けて N 回までやり直す。待ち時間は 30 秒から倍にし、5 分までにする。応答を受け取れた回で、数え直す。ほかの API 障害（認証、そのほかの HTTP の状態、応答の誤り、入力上限の食い違い、取消し）は、待っても直らないので、やり直さずに止まる。まとめる手順での出力の打ち切りや本文が空の応答も `Failed(InvalidResponse)` となり、やり直さずに止まる |
+| `--max-calls-24h <N>` | `reflection`、`consolidation` | 各回とやり直しの前に、モデルを呼んだ記録（`inspect calls` と同じもの）を読み直し、内省とまとめる手順を合わせた直近 24 時間の回数が N 以上なら、進めずに終わる |
+
+- やり直しは、`--max-steps` に数えない。
+- `--max-calls-24h` は確認分も数える。残り 1 回なら初回は呼ぶが、拒否されても確認せず、印を付けない。初回の障害と `24-hour call limit leaves no call for the probe (limit N).` を示して失敗で終わる。N は指定した上限で、確認を省いた時点の実測回数は表示しない。`--max-calls-24h 1` では確認が一度もできず、同じ会話が先頭に残りうる。
+- 待つときは、秒数と理由を 1 行で出す。各回の開始前や再試行前に呼出し回数を集計して上限に達していれば、実測回数と上限を 1 行で出して終わる。直前の回が `Failed` なら失敗、それ以外は成功で終わる。
+- `--retry-api` でやり直しを使い切ったときと、待っても直らない API 障害のときは、理由、処理、相手、会話を示して失敗で終わる（`consolidation` は相手と会話を持たないため `n/a` となる）。先頭の会話が同じ障害で止まり続けるときに、場所を知るためである。
+- `reflection` と `consolidation` でどれかのオプションを付けていて、最後の回が `Failed` なら、失敗で終わる。直後に仕事がなくなったときも、`idle` と必要な案内を出してから、直前の API 障害を `idle after API failure` として報告し、失敗で終わる。定時に回すハーネスが、障害に気づけるようにするためである。`vector` と `knowledge` の API 障害は対象外である（3.2）。
+- 回数の上限は、読んでから呼ぶまでのあいだにほかのプロセスが呼べば、超えうる。記録の漏れ（[Core の仕様](../core/spec.md)の 7）も、数えられない。
+- `reflection` と `consolidation` は、モデルを呼ぶあいだ DB のロックを解放し、人格単位のリース（[Core の仕様](../core/spec.md)の 5.9）で実行権を守る。モデルを呼ぶあいだは MCP サーバー等が対話できる。材料の準備中と結果の確定中は `in_use` になりうる。別のワーカーが有効なリースを保持していれば、`{処理} leased by {種別} until {期限}` を 1 行出して終了する（通常は成功で終わる。実行管理オプションを付けていて直前の回が `Failed` だった場合は失敗で終わる）。測定で使うライブラリの `Hooks` 経由では `models.json` を使わず、内省かまとめの生成器と観測用の関数を渡す。実行管理の 3 オプションとは併用できず、生成中も DB を保持する。有効なリースがあればエラーになる。
+- `vector` と `knowledge` は、モデルの呼出し中もロックを持つ。続けて回すほど、MCP のツールが `in_use` を返す時間が長くなる（1）。
+- リース喪失による却下（`LeaseLost`）は `{処理} rejected (lease lost)` と出す。確定時の `in_use` は Core 内で再試行し（モデルを二重には呼ばない）、待ち切れば失敗で終わる。
+
+```sh
+psynive-ops learn reflection --persona aoi
+psynive-ops learn consolidation --persona aoi
+psynive-ops learn vector --persona aoi --partner alice --max-steps 8
+psynive-ops learn knowledge --persona aoi --partner alice
+psynive-ops learn reflection --persona aoi --max-steps 20 --wait-in-use 60 --retry-api 3 --max-calls-24h 200
+```
+
+### 2.3 人の手で取り消す操作
+
+```
+psynive-ops admin ls --persona <人格の ID> [--home <家>] --partner <id>
+psynive-ops admin preview --persona <人格の ID> [--home <家>] <操作>
+psynive-ops admin apply --persona <人格の ID> [--home <家>] --version <N> <操作>
+```
+
+<操作> は、`delete-belief <belief_id>`、`remove-support <belief_id> <trace_id>`、`remove-counter <belief_id> <trace_id>`、`remove-replacement <belief_id>`、`remove-exception <belief_id>`、`remove-value-evidence <value_id> <trace_id>`、`reset-value <value_id>` のどれかである。
+
+- `belief_id` と `trace_id` は正の 64 ビット符号付き整数、`--version` は 0 を含む 64 ビット符号なし整数である。
+- `ls` は、価値観と、共通の考えと、指定した相手の考えを読む。考えには、固定の Seed か、変わりうる初期の考えか、それ以外かを示す。考えごとに、指定した相手の痕跡を発言順に並べ、痕跡の ID、支持か反証か、生成元かどうか、会話の ID、本文の抜粋を示す。ほかの相手の結びつきは件数だけを示す。まとめには、元の考えの ID も示す。例外の経験則には、元の経験則の ID を示す。
+- 価値観にも、指定した相手の痕跡を発言順に並べ、痕跡の ID、支持か反証か、会話の ID、本文の抜粋を示す。ほかの相手の結びつきは件数だけを示す。
+- `admin ls` と `inspect traces` の抜粋は先頭 80 字までで、続きがあれば `…` を付ける。
+- `admin ls` は、考えと価値観の文、発言の抜粋に含まれる改行や端末の制御文字、行区切り・段落区切り（U+2028・U+2029）をエスケープし、各項目を 1 行に収める。
+- `preview` で影響と版を確かめ、取り消すときは表示された `apply` の行をそのまま使う。`apply` は適用後の版と影響を示す。`preview` と `apply` は操作が却下されれば失敗する。版の不一致なら指定した版と現在の版を示すので、もう一度下見する。
+- `persona.db` のないフォルダは、開かずにエラーにする。打ち間違えた ID で、新しい人格を作らないためである。
+- 示す中身、版の照合、取り消しの規則は、[Core の仕様](../core/spec.md)の 5.11 にある。
+
+```sh
+psynive-ops admin ls --persona aoi --partner alice
+psynive-ops admin preview --persona aoi delete-belief 12
+psynive-ops admin apply --persona aoi --version 35 delete-belief 12
+psynive-ops admin preview --persona aoi remove-support 18 42
+psynive-ops admin apply --persona aoi --version 36 remove-support 18 42
+psynive-ops admin preview --persona aoi remove-counter 18 43
+psynive-ops admin preview --persona aoi remove-replacement 18
+psynive-ops admin preview --persona aoi remove-exception 15
+psynive-ops admin preview --persona aoi remove-value-evidence respect_autonomy 42
+psynive-ops admin preview --persona aoi reset-value respect_autonomy
+```
+
+### 2.4 内省の運用
+
+```
+psynive-ops reflection status --persona <人格の ID> [--home <家>]
+psynive-ops reflection clear --persona <人格の ID> [--home <家>] --partner <id>
+```
+
+- 内省は、失敗が 3 回に達した相手、入力が大きすぎた相手、入力拒否の印のある相手を飛ばす。入力が大きすぎた相手は、控えた必要なバイト数が `models.json` の `input_limit_bytes` を超えるあいだ飛ばす。飛ばした相手の痕跡は、未処理のまま残る（[Core の仕様](../core/spec.md)の 5.9）。
+- `status` は、未処理の痕跡の数、相手ごとの失敗の回数、入力が大きすぎた相手の必要なバイト数、入力拒否の印（相手、会話、HTTP 状態、モデル、入力上限、記録時刻）、現在有効なリース（種別、相手、会話、有効期限。なければ `none`）を示す（`reflection_status`）。
+- `clear` は、指定した相手の失敗の回数、必要なバイト数の控えと入力拒否の印を外す（`clear_reflection_failures`）。消すものがなくても、その旨を出して成功する。版は進まない。次の `learn reflection` から、その相手も選択の対象になる。
+- 入力拒否の印は相手の後続の会話にも効く。確認成功は一時的な不整合でも起こりうる。期限はなく、モデルや `input_limit_bytes` を直したあとは手動で `clear` する。SDK でその相手に空を含む提案を適用したときや、発言か人格の応答を新たに忘却したときも消える。覚え書きだけの忘却では消えない。
+- 入力が大きすぎた相手は、`input_limit_bytes` を控えの値まで上げれば、外さなくても再開する。入力を減らしたときは、外す。
+- `persona.db` のないフォルダは、開かない。
+
+### 2.5 点検
+
+```
+psynive-ops inspect state --persona <人格の ID> [--home <家>] --partner <id>
+psynive-ops inspect context --persona <人格の ID> [--home <家>] --partner <id> [--query <問い>]
+psynive-ops inspect calls --persona <人格の ID> [--home <家>]
+psynive-ops inspect history --persona <人格の ID> [--home <家>]
+psynive-ops inspect traces --persona <人格の ID> [--home <家>] --partner <id>
+```
+
+- `state` は、共通の考えと指定した相手に限る考え（`beliefs`）、状態の版（`state_version`）、人格全体の進化の出来事の数（`event_count`、`evolution_event_count` が数える提案の適用と忘却だけ）を JSON で出す。
+- 考えごとに、ID、置き換えた考えの ID、文、範囲、Seed かどうか、状態を示す。支持（`support`）と反証（`counter`）には痕跡と会話の数を、`links` には痕跡の ID と支持か反証かを示す。共通の考えでは、ほかの相手の痕跡の ID も含む。
+
+- `context` は、その相手が新しい会話の最初の発言で問いを言ったとき、SDK が返す応答の材料を示す（`prepare_turn_context`）。MCP サーバーと同じく、文字予算、類似度の下限、埋め込みを渡さず、モデルを呼ばない。
+- 節ごとに、プロフィール、話し方、気質、価値観、渡る考え、外した考えの ID、覚え書き、前の会話、問いに一致した発言、背景を出す。考えには、共通か相手に限るか、固定の Seed か変わりうる Seed かそれ以外か、係争か、文脈で効いている例外の元の ID、添えた発言を示す。外した ID は `Withheld`、`Replaced`、`Omitted` に分ける。背景には、範囲、原文の ID、時刻、全文を示す。
+- 発言も応答も保存せず、相手、会話、痕跡を作らず、状態の版を進めない。会話には、保存されていない ID を使う。フォルダを開くときの DB の形の更新と環境の記録は、ほかのコマンドと同じく行う。
+- 人格の名前と同じ相手の ID は、会話の入口と同じく拒む。
+- `--query` を省くか空白だけを渡すと、背景と一致する発言を検索しない。
+
+- `calls` は、内省とまとめる手順でモデルを呼んだ回を 1 回 1 行で示し、最後に処理とモデルごとの合計を出す（`list_model_calls`）。確認の行には `probe_of`（初回の呼出し ID）と `original_status` が付く。確認の `rejected` は返答を受け取って捨てたことを表す。`clear` 後も呼出しは残る。各回と合計の `model_id` は、`admin ls` と同じく制御文字などをエスケープして 1 行で示す。`vector` と `knowledge` の呼出しは、記録しない。
+- 使用量の分からない欄は `?` と出す。合計は分かる値を足し、一部の回に値がなければ `+?` を付ける。
+- `history` は、提案の適用、忘却、まとめる手順、人の手での取り消しを、版の順に示す（`list_evolution_events`、`list_consolidation_events`、`list_admin_events`）。考えと痕跡は ID で示す。いまある考えの文と証拠の原文は、`admin ls` で読む。
+- `traces` は、指定した相手の痕跡を、発言時刻、同時刻なら痕跡の ID の順に、1 件 1 行で示す（`list_traces`）。行には、会話の ID、内省した時刻（まだなら `no`）、いま結ばれている考えの ID と支持か反証か、発言の抜粋を出す。考えに結ばれていない痕跡も出る。
+- `traces` が示すのは、考えへの結びつきだけである。価値観への結びつきは `admin ls` で読む。内省したのに考えへの結びつきがない痕跡には、内省が結ばなかったものと、あとで人の取り消しや忘却で結びつきが外れたものがある。忘れた発言の痕跡は出ない。
+- `calls` と `history` は、記録を全部出す。相手や期間では絞らない。
+- `persona.db` のないフォルダは、開かない。
+
+### 2.6 忘却の後片付け
+
+```
+psynive-ops finish-forgetting --persona <人格の ID> [--home <家>]
+```
+
+- 忘却は、人格の側を確定してから原文を消す。その間で止まると、原文が記憶の側に残る。このコマンドは、すべての相手について、未処理の控えに対応する原文を消し、消した件数を出す（`finish_all_forgetting`）。残りがなければ 0 である。
+- 相手は指定しない。覚え書きしかない相手にも届く。
+- 残った原文は、止まった時点から、応答の材料、内省、記憶を引く入口のどれにも読まれない（[Core の仕様](../core/spec.md)の 5.10）。このコマンドは、原文を消し、人格側の忘却の控えに後片付け済みの印を付ける。
+- 版は進まず、操作の記録も残さない。何度回しても、同じ状態になる。
+- 会話の入口も、最初の操作と忘却の操作の前に、その相手の後片付けをする。`learn vector` も、埋め込みの前にする。
+- `persona.db` のないフォルダは、開かない。
+
+### 2.7 背景の追記
+
+```
+psynive-ops background add --persona <人格の ID> [--home <家>] --backgrounds <backgrounds.json>
+```
+
+- ファイルの形は、[2.1.2 の背景の JSON](#212-入力を書く)と同じである。共通の背景は、どの相手にも渡りうる（2.1.2）。
+- 作ったあとの人格に背景を足す。背景だけを個別に消すコマンドも、差し替えるコマンドもない（背景を含めて人格をリセットする `reset --drop-backgrounds` や、人格ごと消す `delete` は 2.8）。
+- 相手の ID をすべて確かめてから、要素の順に保存する。同じ範囲に同じ文と時刻の背景が、この道具（`create` を含む）ですでに取り込まれていれば、もう一度は保存しない。途中で失敗した場合も、直して同じファイルを流し直せる。
+- 表示する件数は、ファイル内の重複を除いて数える（2.1.3）。すでに保存してある背景も、そのファイルにあれば 1 件に数える。
+- 背景の追記では版は進まない。
+- `persona.db` のないフォルダは開かない。
+
+### 2.8 人格の削除とリセット
+
+```
+psynive-ops delete --persona <人格の ID> [--home <家>] [--dry-run] [--confirm <人格の ID>] [--force]
+psynive-ops reset --persona <人格の ID> [--home <家>] [--dry-run] [--confirm <人格の ID>] [--force] [--drop-backgrounds]
+```
+
+- `delete` は、`<home>/personas/<id>/` の人格データを丸ごと消す（`Persona::delete`）。消したあとは、同じ ID で `create` し直せる。`persona.db` や `memory.db` が欠けた・壊れた不完全なフォルダも消せる。
+- `reset` は、会話・覚え書き・痕跡・学んだ考え・価値観の証拠・履歴・モデル呼出し記録・リース・Vector・知識グラフをすべて消し、`state_version = 0` の初期状態に戻す（`Persona::reset`）。`Seed`、`models.json`（あれば）、既定では背景（共通・相手ごと）を残す。`--drop-backgrounds` を付けると背景も消す。
+- 確認の手順は `memnive` に揃える。
+  - `--dry-run` は、対象（人格 ID、パス、Seed 名または異常理由、シンボリックリンクか、有効なリースを読めた場合は種別と期限、`reset` で残す・消すもの）を読み取り専用で下見表示し、何も変更しない（`Persona::preview`）。
+  - `--confirm <人格の ID>` は、対象の人格 ID と完全一致したときだけ非対話で実行する。一致しなければ、対象に触れずに失敗する。
+  - `--confirm` を省いたとき、標準入力と標準出力の両方が端末（TTY）なら下見を出して ID の完全一致入力を求め、一致しなければ取りやめる。端末でなければ、`--confirm <persona_id>` を求めるエラーで止まる。
+  - `reset` が実行できない対象（シンボリックリンク、Seed 欠損、背景を残す指定で `memory.db` 欠損）では、対話入力を求める前に `Persona::preview_reset` で失敗する。`--dry-run` はこの検査をせず、`--confirm` を併用したときは ID の一致だけは先に確かめる。
+- 成功時は、`delete` は人格を消したかリンクだけを外したかを示し、`reset` は残した背景の数を共通と相手ごとに分けて示す。
+- **使用中・リース中と `--force`。** 既定では、`memory.db` が他プロセスで使用中（`in_use`）または `persona.db` に有効な `learning_lease` があれば拒む。`--force` を付けると、使用中・リース中の検査を飛ばして実行する（ただし、背景を残す `reset` では背景を読むために `memory.db` の排他取得が必要であり、`in_use` のままでは実行できない）。使用中のプロセスがある状態で強制実行すると、相手側プロセスがエラーや不整合になりうる。
+- **シンボリックリンク。** `<home>/personas/<id>` がシンボリックリンクのとき、`delete` はリンク自体だけを外し、リンク先の実体ディレクトリは消さない（リンク切れも外せる）。`reset` はシンボリックリンクに対しては `--force` を付けても拒む。
+- **中断と後片付け。** Unix では `reset` 実行中の Ctrl-C（`SIGINT`）で取消しを伝える。`delete` / `reset` で仮の退避フォルダ（`.deleting-*` / `.resetting-<id>-*`）の削除に失敗した場合は、残ったパスをエラーに含めて知らせる。
+- **背景の重複防止キー。** `reset` で背景を残したとき、`create` / `background add` で入れた背景は同じ文と時刻から再び重複防止キーが付くが、SDK から独自の `dedupe_key` を付けて保存した背景の独自キーは引き継がれない。
+
+```sh
+psynive-ops delete --persona aoi-trial-1 --dry-run
+psynive-ops delete --persona aoi-trial-1 --confirm aoi-trial-1
+psynive-ops reset --persona aoi --confirm aoi
+psynive-ops reset --persona aoi --drop-backgrounds --confirm aoi
+```
+
+## 3. まだないもの
+
+運用機能（`psynive-ops`）でまだないものと、使う場面で決めることである。
+
+### 3.1 初期構築の残り
+
+覚え書きと、経験として学び直させる過去の会話は、運用の道具から入れられない。背景を一覧するコマンドも、個別に消すコマンドもない（2.7）。応答の材料に当たった背景は、`inspect context` で読める（2.1.4）。
+
+- SDK にあるもの: `record_note`、`record_utterance` と `record_turn`、`find_memories`、`forget_background`。
+- 決めること: 運用の入口を作るか。使う例が出てから、その用途に要る範囲だけを決める。`create` には足さない。途中の失敗、重複、やり直しの扱いまで決めることになるためである。
+- 守ること: 過去の会話は、相手、会話の区切り、話し手、時刻を保つ。区切り方が、証拠の数え方を変える（[Core の仕様](../core/spec.md)の 7 の「相手と時間の数え方」）。覚え書きは、MCP では相手に頼まれたこととして示す（[MCP の仕様](../mcp/spec.md)の 5・6）。作者の前提がその読み方に合うかを、先に確かめる。
+
+### 3.2 学びを回す時機と待機
+
+いまは、人かハーネスが `learn` を回す。起動の時機と次の実行までの待機は、運用者かハーネスが決める。生成後の確定だけをやり直す待機は Core が担う（2.2）。MCP サーバーには持たせない（[MCP の設計判断](../mcp/decisions.md)の 2）。待ち、API 障害のやり直し、呼出し回数の上限は、`learn` のオプションにある（2.2）。
+
+- 決めること: いつ回すか（会話の終わり、決まった時刻、Hook など）。ホストのモデルで回す入口（材料を作り、返答を適用する）は SDK にある（[Core の仕様](../core/spec.md)の 5.4 と 5.9）。
+- 決めること: `vector` と `knowledge` の API 障害をやり直すか、および呼出し中の DB 解放・リースを入れるか。共通背景 Scope の競合があるため、使う例が出てから決める。
+- 複数ワーカー向けの実行権貸出し（リース）は、人格単位で Core に実装済みである（`reflection` / `consolidation` 共用。同一人格内の複数相手の同時生成は、要るとわかるまで作らない。[Core の設計判断](../core/decisions.md)の 4・6）。
+
+### 3.3 モデルの設定と、送る材料
+
+Core が `models.json` を読み、運用の道具が書く。いまは、`create` の `--models` で作るときに置くだけで、作ったあとは運用者が直接書く（[Core の仕様](../core/spec.md)の 5.8.1）。
+
+- 決めること: 作ったあとの、処理ごとのモデル、有効か無効か、埋め込みに送る材料（会話か背景か）の変更を、どの形で書けるようにするか。

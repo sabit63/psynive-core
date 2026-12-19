@@ -23,3 +23,6 @@ AGENTS.md
 # Local reports and reviews
 /reports/
 docs/reviews/
+
+# Python
+__pycache__/

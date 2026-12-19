@@ -1,0 +1,194 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1710" width="800" height="1710" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Yu Gothic',sans-serif">
+<defs><marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#59636e"/></marker><marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#59636e"/></marker></defs>
+<rect x="0" y="0" width="800" height="1710" fill="#ffffff"/>
+<text x="30.0" y="40.0" font-size="21" text-anchor="start" font-weight="bold" fill="#1f2328">psynive-core の構成（いまのコード）</text>
+<text x="30.0" y="64.0" font-size="13" text-anchor="start" font-weight="normal" fill="#59636e">入口、状態を変える道、2 つの DB と、モデルを呼ぶ場所。</text>
+<rect x="30.0" y="78.0" width="207.5" height="26.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="133.8" y="95.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">モデルを呼ばない（基本の機能）</text>
+<rect x="245.5" y="78.0" width="220.0" height="26.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="355.5" y="95.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">モデルを呼ぶ拡張（使う側が選ぶ）</text>
+<rect x="473.5" y="78.0" width="157.5" height="26.0" rx="8" fill="#dbe9fb" stroke="#2b6cb0" stroke-width="1.4"/>
+<text x="552.2" y="95.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">使う側（ホスト）が担う</text>
+<rect x="30.0" y="116.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="47.0" y="127.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+<text x="72.0" y="128.5" font-size="12.5" text-anchor="start" font-weight="normal" fill="#1f2328">文を作る LLM を呼ぶ部分。埋め込みのモデルには付けない。</text>
+<rect x="30.0" y="152.0" width="740.0" height="228.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="46.0" y="176.0" font-size="14" text-anchor="start" font-weight="bold" fill="#1f2328">ホスト（使う側のアプリと AI）</text>
+<text x="46.0" y="196.0" font-size="12.5" text-anchor="start" font-weight="normal" fill="#59636e">相手と話し、応答を作るのはホスト。SDK は応答を作らず、材料と規則を受け持つ。</text>
+<rect x="46.0" y="210.0" width="82.5" height="26.0" rx="8" fill="#dbe9fb" stroke="#2b6cb0" stroke-width="1.4"/>
+<text x="87.2" y="227.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">応答を作る</text>
+<rect x="88.5" y="199.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="105.5" y="210.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+<rect x="136.5" y="210.0" width="132.5" height="26.0" rx="8" fill="#dbe9fb" stroke="#2b6cb0" stroke-width="1.4"/>
+<text x="202.8" y="227.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">提案を組む（任意）</text>
+<rect x="277.0" y="210.0" width="182.5" height="26.0" rx="8" fill="#dbe9fb" stroke="#2b6cb0" stroke-width="1.4"/>
+<text x="368.2" y="227.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">材料から答えを作る（任意）</text>
+<rect x="419.5" y="199.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="436.5" y="210.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+<text x="46.0" y="258.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">Home で家と人格を探し、会話は Conversation、作成・削除・リセットは Persona で行う。</text>
+<text x="46.0" y="276.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">psynive-ops learn は Persona::learner で models.json を読み、指定の処理を進める。</text>
+<text x="46.0" y="294.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">psynive-ops admin で、人が会話の原文を残して学びを取り消す。</text>
+<rect x="46.0" y="318.0" width="248.2" height="26.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="170.1" y="335.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">ReflectionGenerator（内省・まとめ）</text>
+<rect x="254.2" y="307.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="271.2" y="318.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+<rect x="302.2" y="318.0" width="166.6" height="26.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="385.6" y="335.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">Generator（知識グラフ）</text>
+<rect x="428.9" y="307.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="445.9" y="318.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+<rect x="476.9" y="318.0" width="154.6" height="26.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="554.2" y="335.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">Embedding（埋め込み）</text>
+<text x="46.0" y="364.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">Embedding は、呼び手、材料の許可、1 回の件数、類似度の下限をまとめて渡す。</text>
+<line x1="250.0" y1="382.0" x2="250.0" y2="421.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="260.0" y="406.0" font-size="11.5" text-anchor="start" font-weight="normal" fill="#59636e">入口を呼ぶ</text>
+<line x1="550.0" y1="422.0" x2="550.0" y2="383.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)" stroke-dasharray="5 4"/>
+<text x="560.0" y="406.0" font-size="11.5" text-anchor="start" font-weight="normal" fill="#59636e">拡張では、渡されたモデルを呼ぶ</text>
+<rect x="30" y="424" width="740" height="1092" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="46.0" y="450.0" font-size="15" text-anchor="start" font-weight="bold" fill="#1f2328">psynive-core（以下は Psynive の主な入口）</text>
+<text x="46.0" y="470.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">守るのは、状態を変えてよい条件と、だれの材料をだれに渡すか。材料の解釈は、使う側の AI に委ねる。</text>
+<text x="46.0" y="488.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">1 つのフォルダに 1 つの人格。persona.db（人格の状態）と memory.db（原文と知識）を開き、Seed を一度だけ取り込む。</text>
+<text x="46.0" y="520.0" font-size="13" text-anchor="start" font-weight="bold" fill="#1f2328">会話の保存と、応答の材料</text>
+<text x="408.0" y="520.0" font-size="13" text-anchor="start" font-weight="bold" fill="#1f2328">人格の状態と、履歴を読む</text>
+<rect x="46.0" y="532.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="219.0" y="552.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">record_utterance</text>
+<text x="219.0" y="566.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">相手の発言を保存し、痕跡を 1 つ作る</text>
+<rect x="408.0" y="532.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="581.0" y="552.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">list_beliefs・list_values</text>
+<text x="581.0" y="566.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">考えと価値観の、いまの状態</text>
+<rect x="46.0" y="584.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="219.0" y="604.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">prepare_turn_context</text>
+<text x="219.0" y="618.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">応答の材料を返す。考え、会話、検索、覚え書き、背景</text>
+<rect x="408.0" y="584.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="581.0" y="604.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">list_traces</text>
+<text x="581.0" y="618.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">相手の痕跡を、発言の順に読む</text>
+<rect x="174.0" y="576.0" width="212.0" height="16" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.2"/>
+<text x="280.0" y="587.8" font-size="10" text-anchor="middle" font-weight="normal" fill="#1f2328">Embedding で、許した材料を意味でも探す</text>
+<rect x="46.0" y="636.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="219.0" y="656.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">record_turn</text>
+<text x="219.0" y="670.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">人格の応答を保存する。痕跡は作らない</text>
+<rect x="408.0" y="636.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="581.0" y="656.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">state_version・list_*_events</text>
+<text x="581.0" y="670.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">版と、操作の記録</text>
+<rect x="46.0" y="688.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="219.0" y="708.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">record_note・record_background</text>
+<text x="219.0" y="722.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">覚え書きと背景を足す。原文の記憶にだけ持つ</text>
+<rect x="408.0" y="688.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="581.0" y="708.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">reflection_status・list_model_calls</text>
+<text x="581.0" y="722.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">内省の進み具合、リース、内省・まとめの呼出しの記録</text>
+<text x="46.0" y="758.0" font-size="13" text-anchor="start" font-weight="bold" fill="#1f2328">記憶と知識を引く・忘却の候補を確かめる</text>
+<rect x="46.0" y="780.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="219.0" y="800.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">search_memories</text>
+<text x="219.0" y="814.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">相手に渡せる原文を、一致の順に、全文で引く</text>
+<rect x="408.0" y="780.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="581.0" y="800.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">search_knowledge</text>
+<text x="581.0" y="814.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">証拠をすべて読める、背景の公開済み Claim を引く</text>
+<rect x="234.0" y="772.0" width="152.0" height="16" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.2"/>
+<text x="310.0" y="783.8" font-size="10" text-anchor="middle" font-weight="normal" fill="#1f2328">Embedding で、意味でも探す</text>
+<rect x="530.2" y="772.0" width="217.8" height="16" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.2"/>
+<text x="639.1" y="783.8" font-size="10" text-anchor="middle" font-weight="normal" fill="#1f2328">背景を許した Embedding で、意味でも探す</text>
+<rect x="46.0" y="832.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="219.0" y="852.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">find_memories・memory_context</text>
+<text x="219.0" y="866.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">相手に渡せる原文を、新しい順か、会話の前後から、全文で引く</text>
+<rect x="408.0" y="832.0" width="346.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="581.0" y="852.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">find_forget_candidates</text>
+<text x="581.0" y="866.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">会話と覚え書きから、忘却の候補を探す</text>
+<text x="46.0" y="906.0" font-size="13" text-anchor="start" font-weight="bold" fill="#1f2328">状態を変える（会話の合間）。答えを作るのが SDK でもホストでも、同じ検査を通る</text>
+<rect x="46.0" y="918.0" width="330.0" height="44.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="211.0" y="940.0" font-size="11.5" text-anchor="middle" font-weight="normal" fill="#1f2328">apply_proposal</text>
+<text x="211.0" y="954.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">ホストが組んだ提案を、そのまま渡す</text>
+<line x1="378.0" y1="940.0" x2="421.0" y2="940.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="46.0" y="972.0" width="330.0" height="44.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="211.0" y="994.0" font-size="11.5" text-anchor="middle" font-weight="normal" fill="#1f2328">run_reflection_step</text>
+<text x="211.0" y="1008.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">内省。SDK が ReflectionGenerator を呼ぶ</text>
+<rect x="336.0" y="961.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="353.0" y="972.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+<line x1="378.0" y1="994.0" x2="421.0" y2="994.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="46.0" y="1026.0" width="330.0" height="44.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="211.0" y="1048.0" font-size="11.5" text-anchor="middle" font-weight="normal" fill="#1f2328">prepare_reflection</text>
+<text x="211.0" y="1062.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">材料を返す。答えは ReflectionMaterial::proposal で読む</text>
+<line x1="378.0" y1="1048.0" x2="421.0" y2="1048.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="424.0" y="918.0" width="176.0" height="152.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="512.0" y="940.0" font-size="12.5" text-anchor="middle" font-weight="bold" fill="#1f2328">提案の検査</text>
+<text x="512.0" y="968.6" font-size="11" text-anchor="middle" font-weight="normal" fill="#1f2328">版の照合</text>
+<text x="512.0" y="998.1" font-size="11" text-anchor="middle" font-weight="normal" fill="#1f2328">同じ提案 ID は前の結果</text>
+<text x="512.0" y="1027.7" font-size="11" text-anchor="middle" font-weight="normal" fill="#1f2328">痕跡・原文・読んだ発言</text>
+<text x="512.0" y="1057.2" font-size="11" text-anchor="middle" font-weight="normal" fill="#1f2328">考えと価値観の規則</text>
+<rect x="46.0" y="1086.0" width="330.0" height="44.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="211.0" y="1108.0" font-size="11.5" text-anchor="middle" font-weight="normal" fill="#1f2328">run_consolidation_step</text>
+<text x="211.0" y="1122.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">まとめる手順。SDK が ReflectionGenerator を呼ぶ</text>
+<rect x="336.0" y="1075.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="353.0" y="1086.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+<line x1="378.0" y1="1108.0" x2="421.0" y2="1108.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="46.0" y="1140.0" width="330.0" height="44.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="211.0" y="1162.0" font-size="11.5" text-anchor="middle" font-weight="normal" fill="#1f2328">prepare_consolidation</text>
+<text x="211.0" y="1176.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">材料を返す。答えは apply_consolidation_reply で戻す</text>
+<line x1="378.0" y1="1162.0" x2="421.0" y2="1162.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="424.0" y="1086.0" width="176.0" height="98.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="512.0" y="1108.0" font-size="12.5" text-anchor="middle" font-weight="bold" fill="#1f2328">まとめの検査</text>
+<text x="512.0" y="1130.9" font-size="11" text-anchor="middle" font-weight="normal" fill="#1f2328">版の照合</text>
+<text x="512.0" y="1152.3" font-size="11" text-anchor="middle" font-weight="normal" fill="#1f2328">まだ答えていない候補の組</text>
+<text x="512.0" y="1173.6" font-size="11" text-anchor="middle" font-weight="normal" fill="#1f2328">元と支えの規則</text>
+<rect x="630.0" y="918.0" width="124.0" height="266.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="692.0" y="1047.0" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">状態に反映</text>
+<text x="692.0" y="1065.0" font-size="10" text-anchor="middle" font-weight="normal" fill="#59636e">1 つのトランザクション</text>
+<line x1="602.0" y1="994.0" x2="627.0" y2="994.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<line x1="602.0" y1="1135.0" x2="627.0" y2="1135.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="46.0" y="1206.0" font-size="11" text-anchor="start" font-weight="normal" fill="#59636e">内省の提案は apply_proposal へ。Learner は内省とまとめでリースを共有し、生成中は DB を閉じる。</text>
+<rect x="46.0" y="1220.0" width="303.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="197.5" y="1240.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">forget_preview・forget_execute</text>
+<text x="197.5" y="1254.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">下見との照合には forget_execute_checked を使う</text>
+<rect x="365.0" y="1220.0" width="303.0" height="40.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="516.5" y="1240.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">preview_admin_change・apply_admin_change</text>
+<text x="516.5" y="1254.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">人の手で取り消す。版を照合する</text>
+<line x1="692.0" y1="1186.0" x2="692.0" y2="1291.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<rect x="46.0" y="1294.0" width="708.0" height="114.0" rx="8" fill="#ffffff" stroke="#c3c9d1" stroke-width="1.4"/>
+<text x="62.0" y="1318.0" font-size="13" text-anchor="start" font-weight="bold" fill="#1f2328">persona.db（人格の状態）</text>
+<text x="240.4" y="1318.0" font-size="11.5" text-anchor="start" font-weight="normal" fill="#59636e">発言と応答の出所、忘却の控え、内省とまとめのリースを記す</text>
+<rect x="62.0" y="1332.0" width="239.8" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="181.9" y="1349.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">Seed（気質・価値観・声・初めの考え）</text>
+<rect x="309.8" y="1332.0" width="116.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="367.8" y="1349.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">考えと証拠の台帳</text>
+<rect x="433.8" y="1332.0" width="44.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="455.8" y="1349.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">痕跡</text>
+<rect x="485.8" y="1332.0" width="116.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="543.8" y="1349.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">取って代わる関係</text>
+<rect x="609.8" y="1332.0" width="80.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="649.8" y="1349.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">例外の関係</text>
+<rect x="62.0" y="1366.0" width="164.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="144.0" y="1383.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">まとめの元と、見せたもの</text>
+<rect x="234.0" y="1366.0" width="116.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="292.0" y="1383.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">提案が読んだ発言</text>
+<rect x="358.0" y="1366.0" width="104.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="410.0" y="1383.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">版と操作の記録</text>
+<rect x="470.0" y="1366.0" width="104.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="522.0" y="1383.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">内省の進み具合</text>
+<rect x="582.0" y="1366.0" width="140.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="652.0" y="1383.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">内省・まとめの呼出し</text>
+<text x="46.0" y="1438.0" font-size="13" text-anchor="start" font-weight="bold" fill="#1f2328">記憶を育てる</text>
+<text x="150.0" y="1438.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">人格の提案やまとめの検査は通らず、memory.db に書く。</text>
+<rect x="46.0" y="1456.0" width="346.0" height="44.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="219.0" y="1478.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">run_vector_step</text>
+<text x="219.0" y="1492.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">許した会話、背景と、背景から作った知識を埋め込む</text>
+<rect x="408.0" y="1456.0" width="346.0" height="44.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="581.0" y="1478.0" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">run_knowledge_step</text>
+<text x="581.0" y="1492.0" font-size="10.5" text-anchor="middle" font-weight="normal" fill="#59636e">共通とその相手の背景から、知識グラフを作る</text>
+<rect x="714.0" y="1445.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="731.0" y="1456.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+<line x1="400.0" y1="1518.0" x2="400.0" y2="1547.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
+<text x="410.0" y="1538.0" font-size="11.5" text-anchor="start" font-weight="normal" fill="#59636e">内包。原文と、Vector・知識グラフの保存と検索</text>
+<rect x="30.0" y="1550.0" width="740.0" height="136.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
+<text x="46.0" y="1575.0" font-size="14" text-anchor="start" font-weight="bold" fill="#1f2328">memnive-core（memory.db。原文と知識の記憶）</text>
+<text x="46.0" y="1594.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">2 つの DB にまたがるトランザクションはない。発言と応答は、原文を先に保存し、人格側に出所を記す。</text>
+<rect x="46.0" y="1606.0" width="145.0" height="26.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="118.5" y="1623.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">原文の保存と字句検索</text>
+<rect x="199.0" y="1606.0" width="132.5" height="26.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="265.2" y="1623.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">相手ごとの覚え書き</text>
+<rect x="339.5" y="1606.0" width="157.5" height="26.0" rx="8" fill="#d9efe1" stroke="#2f855a" stroke-width="1.4"/>
+<text x="418.2" y="1623.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">背景（共通と相手ごと）</text>
+<rect x="46.0" y="1648.0" width="242.5" height="26.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="167.2" y="1665.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">意味検索（Embedding を渡したとき）</text>
+<rect x="296.5" y="1648.0" width="323.5" height="26.0" rx="8" fill="#eae1f8" stroke="#6b46c1" stroke-width="1.4"/>
+<text x="458.2" y="1665.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">背景の知識グラフを作る（Claim・Topic・Entity）</text>
+<rect x="580.0" y="1637.0" width="34" height="16" rx="8" fill="#1f2328"/>
+<text x="597.0" y="1648.6" font-size="10" text-anchor="middle" font-weight="bold" fill="#ffffff">LLM</text>
+</svg>

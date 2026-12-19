@@ -1,0 +1,9 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["narrower_conditions", "different_outcome"],
+  "properties": {
+    "narrower_conditions": { "type": "boolean" },
+    "different_outcome": { "type": "boolean" }
+  }
+}

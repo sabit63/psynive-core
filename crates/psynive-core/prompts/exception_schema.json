@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["statement"],
+  "properties": {
+    "statement": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+  }
+}

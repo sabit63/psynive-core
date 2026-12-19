@@ -1,0 +1,58 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["beliefs", "links", "archive", "values"],
+  "properties": {
+    "beliefs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["statement", "evidence", "replaces"],
+        "properties": {
+          "statement": { "type": "string" },
+          "replaces": { "anyOf": [{ "type": "string", "pattern": "^b[1-9][0-9]*$" }, { "type": "null" }] },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["message", "stance"],
+              "properties": {
+                "message": { "type": "string", "pattern": "^m[1-9][0-9]*$" },
+                "stance": { "type": "string", "enum": ["support", "counter"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["belief", "message", "stance"],
+        "properties": {
+          "belief": { "type": "string", "pattern": "^b[1-9][0-9]*$" },
+          "message": { "type": "string", "pattern": "^m[1-9][0-9]*$" },
+          "stance": { "type": "string", "enum": ["support", "counter"] }
+        }
+      }
+    },
+    "archive": { "type": "array", "items": { "type": "string", "pattern": "^b[1-9][0-9]*$" } },
+    "values": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["value", "message", "stance"],
+        "properties": {
+          "value": { "type": "string", "pattern": "^v[1-9][0-9]*$" },
+          "message": { "type": "string", "pattern": "^m[1-9][0-9]*$" },
+          "stance": { "type": "string", "enum": ["support", "counter"] }
+        }
+      }
+    }
+  }
+}

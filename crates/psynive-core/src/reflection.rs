@@ -1,0 +1,1766 @@
+use crate::markdown;
+use crate::{
+    ApiError, ApiErrorKind, ApplyOutcome, Belief, BeliefId, BeliefScope, BeliefStatus, Cancel,
+    Error, InputId, LeaseOutcome, Link, Message, Operation, Proposal, ProposalId, ProposedScope,
+    Psynive, Rejection, Result, Stance, TokenUsage, Trace, TraceId, read_trace,
+};
+use memnive_core::{ConversationContext, ConversationContextInput, Memory, ScopeId};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Deserializer};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+struct ReflectionWindow {
+    targets: Vec<TraceId>,
+    conversation: Vec<ConversationMessage>,
+    earlier: Vec<EarlierUtterance>,
+    read_inputs: Vec<InputId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct EarlierUtterance {
+    trace_id: TraceId,
+    utterance: Message,
+    preceding: Option<Message>,
+    following: Option<Message>,
+}
+
+/// Model-free reflection input for one partner's oldest pending session.
+/// It includes hypotheses, replaced beliefs and beliefs withheld from this partner.
+/// Keep it out of model calls that generate a reply.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReflectionMaterial {
+    partner_id: String,
+    session_id: String,
+    targets: Vec<TraceId>,
+    base_version: u64,
+    input_limit_bytes: u32,
+    request: ReflectionRequest,
+    read_inputs: Vec<InputId>,
+    linked: Vec<(BeliefId, TraceId, Stance)>,
+    handles: Box<Handles>,
+}
+
+impl ReflectionMaterial {
+    pub fn partner_id(&self) -> &str {
+        &self.partner_id
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Traces this material reviews, after shrinking.
+    pub fn targets(&self) -> &[TraceId] {
+        &self.targets
+    }
+
+    /// State version the input was built from.
+    pub fn base_version(&self) -> u64 {
+        self.base_version
+    }
+
+    /// The same request `run_reflection_step` would send.
+    pub fn request(&self) -> &ReflectionRequest {
+        &self.request
+    }
+
+    /// Inputs shown in `conversation` and `earlier`, including contextual replies.
+    pub fn read_inputs(&self) -> &[InputId] {
+        &self.read_inputs
+    }
+
+    /// Reads a reply in the request's response schema, under the same rules as reflection,
+    /// into a proposal with these targets, read inputs and base version.
+    pub fn proposal(&self, reply: &str) -> std::result::Result<Proposal, String> {
+        let mut proposal = parse_proposal(
+            reply,
+            &self.targets,
+            &self.linked,
+            &self.handles,
+            self.base_version,
+        )?;
+        proposal.read_inputs.clone_from(&self.read_inputs);
+        Ok(proposal)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreparedReflection {
+    Ready(ReflectionMaterial),
+    InputTooLarge {
+        partner_id: String,
+        session_id: String,
+        targets: Vec<TraceId>,
+        required_bytes: usize,
+    },
+}
+
+struct ConversationMessage {
+    trace: Option<TraceId>,
+    speaker: &'static str,
+    text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Handles {
+    messages: HashMap<String, TraceId>,
+    beliefs: HashMap<String, BeliefId>,
+    values: HashMap<String, String>,
+}
+
+struct ReflectionView<'a> {
+    seed: &'a crate::Seed,
+    beliefs: &'a [Belief],
+    earlier: &'a [EarlierUtterance],
+    conversation: &'a [ConversationMessage],
+    targets: &'a [TraceId],
+}
+
+impl ReflectionView<'_> {
+    fn render(&self) -> (String, Handles) {
+        let mut out = String::from(markdown::TITLE);
+        let mut handles = Handles::default();
+        out.push('\n');
+        markdown::fields(&mut out, &[("persona", Some(&self.seed.name))]);
+        out.push_str("\n## values\n");
+        for value in self
+            .seed
+            .values
+            .iter()
+            .filter(|v| v.rigidity != crate::Rigidity::HardBoundary)
+        {
+            let handle = format!("v{}", handles.values.len() + 1);
+            writeln!(out, "\n### {handle}\n").unwrap();
+            handles.values.insert(handle, value.id.clone());
+            markdown::text(&mut out, &value.statement);
+        }
+        out.push_str("\n## beliefs\n");
+        let names: HashMap<_, _> = self
+            .beliefs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, format!("b{}", i + 1)))
+            .collect();
+        for belief in self.beliefs {
+            let handle = &names[&belief.id];
+            handles.beliefs.insert(handle.clone(), belief.id);
+            writeln!(out, "\n### {handle}\n").unwrap();
+            let kind = if belief.is_seed {
+                "seed"
+            } else if belief.scope == BeliefScope::Global {
+                "rule"
+            } else if belief.status == BeliefStatus::Hypothesis {
+                "hypothesis"
+            } else {
+                "partner"
+            };
+            markdown::fields(&mut out, &[("kind", Some(kind))]);
+            if kind == "hypothesis" {
+                writeln!(out, "- support: {}", belief.evidence.support.traces).unwrap();
+            }
+            if let Some(name) = belief.replaces.and_then(|id| names.get(&id)) {
+                markdown::fields(&mut out, &[("replaces", Some(name))]);
+            }
+            out.push('\n');
+            markdown::text(&mut out, &belief.statement);
+        }
+        let mut message = |out: &mut String, trace: Option<TraceId>, speaker: &str, text: &str| {
+            if let Some(id) = trace {
+                let handle = format!("m{}", handles.messages.len() + 1);
+                writeln!(out, "\n### {handle}\n").unwrap();
+                handles.messages.insert(handle, id);
+            } else {
+                out.push_str("\n### context\n\n");
+            }
+            markdown::fields(out, &[("speaker", Some(speaker))]);
+            out.push('\n');
+            markdown::text(out, text);
+        };
+        out.push_str("\n## earlier\n");
+        for item in self.earlier {
+            if let Some(reply) = &item.preceding {
+                message(&mut out, None, "persona", &reply.text);
+            }
+            message(
+                &mut out,
+                Some(item.trace_id),
+                "partner",
+                &item.utterance.text,
+            );
+            if let Some(reply) = &item.following {
+                message(&mut out, None, "persona", &reply.text);
+            }
+        }
+        out.push_str("\n## conversation\n");
+        for item in self.conversation {
+            message(
+                &mut out,
+                item.trace.filter(|id| self.targets.contains(id)),
+                item.speaker,
+                &item.text,
+            );
+        }
+        (out, handles)
+    }
+}
+
+const EARLIER_SESSION_LIMIT: usize = 3;
+const EARLIER_UTTERANCE_LIMIT: usize = 20;
+
+pub(super) fn earlier_sql(bounded: bool, reviewed_only: bool, session_count: usize) -> String {
+    let mut select = String::from(
+        "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
+         FROM experience_trace t WHERE partner_id = ?1
+           AND EXISTS (SELECT 1 FROM recorded_input r
+                       WHERE r.input_id = t.input_id AND r.partner_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM forgotten_input f WHERE f.input_id = t.input_id)",
+    );
+    if bounded {
+        select.push_str(" AND (occurred_at, trace_id) < (?2, ?3)");
+    }
+    if reviewed_only {
+        select.push_str(" AND reviewed_at IS NOT NULL");
+    }
+    if session_count > 0 {
+        // Merge ordered index scans only for the selected sessions.
+        select = (0..session_count)
+            .map(|i| format!("{select} AND session_id = ?{}", i + 4))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+    }
+    select.push_str(" ORDER BY occurred_at DESC, trace_id DESC");
+    select
+}
+
+/// Reflection skips a partner whose failure count reaches this.
+pub const REFLECTION_FAILURE_LIMIT: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectionFailure {
+    pub partner_id: String,
+    pub failures: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectionStatus {
+    /// Includes unreviewed traces of skipped partners.
+    pub pending_traces: usize,
+    /// All nonzero counts, ordered by partner ID.
+    pub failures: Vec<ReflectionFailure>,
+    pub too_large: Vec<ReflectionTooLarge>,
+    pub input_rejected: Vec<ReflectionInputRejected>,
+    pub lease: Option<crate::LearningLeaseInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectionTooLarge {
+    pub partner_id: String,
+    pub required_bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectionInputRejected {
+    pub partner_id: String,
+    pub session_id: String,
+    pub http_status: u16,
+    pub model_id: String,
+    pub input_limit_bytes: u32,
+    /// Unix milliseconds.
+    pub marked_at: i64,
+}
+
+/// A synchronous sender. Keep the model and settings fixed across both
+/// calls when reflection checks a rejection with a short input.
+pub trait ReflectionGenerator {
+    fn model_id(&self) -> &str;
+    /// Combined UTF-8 byte limit for instructions, input and response schema.
+    /// Read once per reflection step.
+    fn input_limit_bytes(&self) -> u32;
+    /// Asked right before each model call. `false` skips the call without counting a failure.
+    fn permit(&self, _call: &CallRequest<'_>) -> bool {
+        true
+    }
+    fn generate(
+        &self,
+        request: &ReflectionRequest,
+        cancel: &Cancel,
+    ) -> std::result::Result<ReflectionReply, ApiError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelCallKind {
+    Reflection,
+    Consolidation,
+}
+
+impl ModelCallKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reflection => "reflection",
+            Self::Consolidation => "consolidation",
+        }
+    }
+}
+
+pub struct CallRequest<'a> {
+    pub kind: ModelCallKind,
+    pub partner_id: Option<&'a str>,
+    pub request: &'a ReflectionRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelCall {
+    pub call_id: i64,
+    pub probe: Option<ReflectionProbe>,
+    pub kind: ModelCallKind,
+    pub partner_id: Option<String>,
+    pub model_id: String,
+    pub called_at: i64,
+    pub outcome: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub reasoning_output_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReflectionProbe {
+    pub original_call_id: i64,
+    pub original_status: u16,
+}
+
+impl Psynive {
+    pub(crate) fn record_model_call(
+        &self,
+        kind: ModelCallKind,
+        partner: Option<&str>,
+        model: &str,
+        outcome: &str,
+        usage: TokenUsage,
+    ) -> Result<i64> {
+        self.db.execute("INSERT INTO model_call(kind, partner_id, model_id, called_at, outcome, input_tokens, output_tokens, cached_input_tokens, reasoning_output_tokens) VALUES (?, ?, ?, CAST(round(unixepoch('subsec') * 1000) AS INTEGER), ?, ?, ?, ?, ?)", rusqlite::params![kind.as_str(), partner, model, outcome, usage.input_tokens.map(|v| v as i64), usage.output_tokens.map(|v| v as i64), usage.cached_input_tokens.map(|v| v as i64), usage.reasoning_output_tokens.map(|v| v as i64)])?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    /// Counts calls from the given Unix millisecond onward, including future timestamps
+    /// if the clock has moved backward.
+    pub fn count_model_calls_since(&self, since_ms: i64) -> Result<usize> {
+        let count: i64 = self.db.query_row(
+            "SELECT count(*) FROM model_call WHERE called_at >= ?",
+            [since_ms],
+            |row| row.get(0),
+        )?;
+        usize::try_from(count).map_err(|_| Error::Invalid("model_call_count"))
+    }
+
+    pub fn list_model_calls(&self) -> Result<Vec<ModelCall>> {
+        let mut stmt = self.db.prepare(
+            "SELECT call_id, kind, partner_id, model_id, called_at, outcome, input_tokens,
+                    output_tokens, cached_input_tokens, reasoning_output_tokens,
+                    original_call_id, original_status
+             FROM model_call LEFT JOIN reflection_probe USING (call_id) ORDER BY call_id",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(ModelCall {
+                    call_id: r.get(0)?,
+                    probe: match r.get(10)? {
+                        Some(original_call_id) => Some(ReflectionProbe {
+                            original_call_id,
+                            original_status: r.get(11)?,
+                        }),
+                        None => None,
+                    },
+                    kind: match r.get_ref(1)?.as_str()? {
+                        "reflection" => ModelCallKind::Reflection,
+                        _ => ModelCallKind::Consolidation,
+                    },
+                    partner_id: r.get(2)?,
+                    model_id: r.get(3)?,
+                    called_at: r.get(4)?,
+                    outcome: r.get(5)?,
+                    input_tokens: r.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                    output_tokens: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+                    cached_input_tokens: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+                    reasoning_output_tokens: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectionRequest {
+    pub instructions: &'static str,
+    pub input: String,
+    pub response_schema: &'static str,
+    pub target_utterances: u32,
+    pub open_beliefs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectionReply {
+    pub text: String,
+    pub usage: TokenUsage,
+    pub stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectionRun {
+    pub partner_id: String,
+    pub session_id: String,
+    pub targets: Vec<TraceId>,
+    /// Usage of the original request only.
+    pub usage: TokenUsage,
+    pub probe: Option<Box<ProbeOutcome>>,
+    pub result: ReflectionResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Responded(TokenUsage),
+    Failed(ApiError),
+    NotPermitted,
+    BudgetExhausted,
+    Aborted,
+}
+
+impl ProbeOutcome {
+    /// Some even when every token count of a sent request was unknown.
+    pub fn usage(&self) -> Option<TokenUsage> {
+        match self {
+            Self::Responded(usage) => Some(*usage),
+            Self::Failed(error) => Some(error.usage),
+            _ => None,
+        }
+    }
+}
+
+impl ReflectionRun {
+    pub fn calls(&self) -> u32 {
+        match self.result {
+            ReflectionResult::NotPermitted | ReflectionResult::InputTooLarge { .. } => 0,
+            _ => {
+                1 + u32::from(
+                    self.probe
+                        .as_deref()
+                        .and_then(ProbeOutcome::usage)
+                        .is_some(),
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReflectionResult {
+    /// Short input accepted. This partner stays pending until cleared.
+    InputRejected(u16),
+    NotPermitted,
+    InputTooLarge {
+        required_bytes: usize,
+    },
+    Applied {
+        proposal: Proposal,
+        created: Vec<BeliefId>,
+    },
+    NoProposal,
+    Rejected(Rejection),
+    Invalid(String),
+    Failed(ApiErrorKind),
+}
+
+/// Opaque result of generating an original request and, when needed, its
+/// short check. Bound to the material and lease used for generation.
+pub struct ReflectionAttempt<'a> {
+    material: &'a ReflectionMaterial,
+    token: Option<&'a str>,
+    model_id: String,
+    pub(crate) primary: LeaseOutcome,
+    probe: Option<ProbeOutcome>,
+}
+
+impl<'a> ReflectionAttempt<'a> {
+    pub(crate) fn generate(
+        material: &'a ReflectionMaterial,
+        token: Option<&'a str>,
+        generator: &dyn ReflectionGenerator,
+        allow_probe: bool,
+        cancel: &Cancel,
+    ) -> Self {
+        let model_id = generator.model_id().to_owned();
+        let send = |request: &ReflectionRequest| {
+            LeaseOutcome::generate(
+                generator,
+                CallRequest {
+                    kind: ModelCallKind::Reflection,
+                    partner_id: Some(material.partner_id()),
+                    request,
+                },
+                cancel,
+            )
+        };
+        let primary = send(material.request());
+        let probe = if matches!(
+            primary,
+            LeaseOutcome::Failed(ApiError {
+                kind: ApiErrorKind::HttpStatus(400 | 413 | 422),
+                ..
+            })
+        ) {
+            Some(if cancel.is_cancelled() {
+                ProbeOutcome::Aborted
+            } else if !allow_probe {
+                ProbeOutcome::BudgetExhausted
+            } else {
+                let request = ReflectionRequest {
+                    input: "psynive".into(),
+                    ..material.request
+                };
+                match send(&request) {
+                    LeaseOutcome::Reply(reply) => ProbeOutcome::Responded(reply.usage),
+                    LeaseOutcome::Failed(error) => ProbeOutcome::Failed(error),
+                    LeaseOutcome::NotPermitted => ProbeOutcome::NotPermitted,
+                    LeaseOutcome::Aborted => ProbeOutcome::Aborted,
+                }
+            })
+        } else {
+            None
+        };
+        Self {
+            material,
+            token,
+            model_id,
+            primary,
+            probe,
+        }
+    }
+}
+
+impl ReflectionRequest {
+    pub(crate) fn reflection(input: String, target_utterances: u32, open_beliefs: u32) -> Self {
+        Self {
+            instructions: include_str!("../prompts/reflection_instructions.md"),
+            input,
+            response_schema: include_str!("../prompts/reflection_schema.json"),
+            target_utterances,
+            open_beliefs,
+        }
+    }
+
+    pub fn size(&self) -> usize {
+        self.instructions.len() + self.input.len() + self.response_schema.len()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeedFit {
+    pub reflection_bytes: usize,
+    pub consolidation_bytes: usize,
+}
+
+impl Psynive {
+    /// Returns all pending work, failure counts, input sizes and provider rejections.
+    pub fn reflection_status(&self) -> Result<ReflectionStatus> {
+        let tx = self.db.unchecked_transaction()?;
+        let pending_traces = tx.query_row(
+            "SELECT count(*) FROM experience_trace WHERE reviewed_at IS NULL",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as usize;
+        let failures = tx
+            .prepare("SELECT partner_id, failures FROM reflection_failure ORDER BY partner_id")?
+            .query_map([], |row| {
+                Ok(ReflectionFailure {
+                    partner_id: row.get(0)?,
+                    failures: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let too_large = tx
+            .prepare(
+                "SELECT partner_id, required_bytes FROM reflection_too_large ORDER BY partner_id",
+            )?
+            .query_map([], |row| {
+                Ok(ReflectionTooLarge {
+                    partner_id: row.get(0)?,
+                    required_bytes: row.get::<_, i64>(1)? as usize,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let input_rejected = tx
+            .prepare(
+                "SELECT partner_id, session_id, http_status, model_id, input_limit_bytes, marked_at
+                 FROM reflection_input_rejected ORDER BY partner_id",
+            )?
+            .query_map([], |row| {
+                Ok(ReflectionInputRejected {
+                    partner_id: row.get(0)?,
+                    session_id: row.get(1)?,
+                    http_status: row.get(2)?,
+                    model_id: row.get(3)?,
+                    input_limit_bytes: row.get(4)?,
+                    marked_at: row.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let lease = self.active_lease()?;
+        tx.commit()?;
+        Ok(ReflectionStatus {
+            lease,
+            pending_traces,
+            failures,
+            too_large,
+            input_rejected,
+        })
+    }
+
+    /// Returns whether any failure count, input size or input rejection was removed for this partner.
+    pub fn clear_reflection_failures(&self, partner_id: &str) -> Result<bool> {
+        crate::validate_id("partner_id", partner_id)?;
+        let tx = self.db.unchecked_transaction()?;
+        let removed = self.clear_reflection_records(partner_id)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Callers hold the transaction.
+    pub(crate) fn clear_reflection_records(&self, partner_id: &str) -> Result<bool> {
+        let failures = self.db.execute(
+            "DELETE FROM reflection_failure WHERE partner_id = ?",
+            [partner_id],
+        )?;
+        let too_large = self.db.execute(
+            "DELETE FROM reflection_too_large WHERE partner_id = ?",
+            [partner_id],
+        )?;
+        let rejected = self.clear_input_rejection(partner_id)?;
+        Ok(failures > 0 || too_large > 0 || rejected)
+    }
+
+    pub(crate) fn clear_input_rejection(&self, partner_id: &str) -> Result<bool> {
+        Ok(self.db.execute(
+            "DELETE FROM reflection_input_rejected WHERE partner_id = ?",
+            [partner_id],
+        )? > 0)
+    }
+
+    fn record_reflection_too_large(
+        &self,
+        partner_id: &str,
+        required_bytes: usize,
+        base_version: u64,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO reflection_too_large(partner_id, required_bytes)
+             SELECT ?, ? FROM persona WHERE id = 1 AND state_version = ?
+             ON CONFLICT(partner_id) DO UPDATE SET required_bytes = excluded.required_bytes",
+            rusqlite::params![partner_id, required_bytes as i64, base_version as i64],
+        )?;
+        Ok(())
+    }
+
+    fn record_reflection_failure(&self, partner_id: &str, base_version: u64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO reflection_failure(partner_id, failures)
+             SELECT ?, 1 FROM persona WHERE id = 1 AND state_version = ?
+             ON CONFLICT(partner_id) DO UPDATE SET failures = failures + 1",
+            rusqlite::params![partner_id, base_version as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Builds reflection input for the partner's oldest pending session without calling a model.
+    /// Ignores and never writes failure counts, input size or rejection marks and call records.
+    /// Returns `None` when the partner has no pending trace.
+    pub fn prepare_reflection(
+        &self,
+        partner_id: &str,
+        input_limit_bytes: u32,
+        cancel: &Cancel,
+    ) -> Result<Option<PreparedReflection>> {
+        crate::validate_id("partner_id", partner_id)?;
+        let base_version = self.state_version()?;
+        let Some(first) = self.pending_partner_first(partner_id)? else {
+            return Ok(None);
+        };
+        let seed = self.seed()?;
+        let batch = self.pending_partner_batch(&first)?;
+        self.build_reflection_material(
+            &first,
+            &batch,
+            input_limit_bytes,
+            base_version,
+            seed,
+            cancel,
+        )
+        .map(Some)
+    }
+
+    /// Reviews the oldest pending session, skipping partners blocked by failures, size or input rejection.
+    /// Returns `None` when no eligible traces remain.
+    /// Concurrent forgetting can cause a missing original or a stale proposal.
+    /// Neither failure applies any changes from this step.
+    /// Returns [`Error::Leased`] if this persona has an active learning lease.
+    pub fn run_reflection_step(
+        &self,
+        generator: &dyn ReflectionGenerator,
+        cancel: &Cancel,
+    ) -> Result<Option<ReflectionRun>> {
+        self.ensure_unleased()?;
+        let Some(prepared) =
+            self.prepare_reflection_step(|| generator.input_limit_bytes(), cancel)?
+        else {
+            return Ok(None);
+        };
+        let material = match prepared {
+            PreparedReflection::InputTooLarge {
+                partner_id,
+                session_id,
+                targets,
+                required_bytes,
+            } => {
+                return Ok(Some(ReflectionRun {
+                    partner_id,
+                    session_id,
+                    targets,
+                    usage: TokenUsage::default(),
+                    probe: None,
+                    result: ReflectionResult::InputTooLarge { required_bytes },
+                }));
+            }
+            PreparedReflection::Ready(material) => material,
+        };
+        let attempt = ReflectionAttempt::generate(&material, None, generator, true, cancel);
+        self.commit_reflection_attempt(&attempt).map(Some)
+    }
+
+    /// Commit once. On cancellation before a call, first release the lease
+    /// and persist any original call that already completed.
+    pub fn commit_reflection_attempt(
+        &self,
+        attempt: &ReflectionAttempt<'_>,
+    ) -> Result<ReflectionRun> {
+        let run = self.finish_reflection(
+            attempt.material,
+            attempt.token,
+            &attempt.primary,
+            &attempt.model_id,
+            attempt.probe.as_ref(),
+        )?;
+        if matches!(attempt.primary, LeaseOutcome::Aborted)
+            || matches!(attempt.probe, Some(ProbeOutcome::Aborted))
+        {
+            return Err(memnive_core::Error::Cancelled.into());
+        }
+        Ok(run)
+    }
+
+    pub(crate) fn prepare_reflection_step(
+        &self,
+        input_limit_bytes: impl FnOnce() -> u32,
+        cancel: &Cancel,
+    ) -> Result<Option<PreparedReflection>> {
+        let base_version = self.state_version()?;
+        let count_failure =
+            |partner_id: &str| self.record_reflection_failure(partner_id, base_version);
+        let seed = self.seed()?;
+        cancel.check()?;
+        let input_limit_bytes = input_limit_bytes();
+        let batch = self.pending_batch(input_limit_bytes)?;
+        let Some(first) = batch.first() else {
+            return Ok(None);
+        };
+        let prepared = match self.build_reflection_material(
+            first,
+            &batch,
+            input_limit_bytes,
+            base_version,
+            seed,
+            cancel,
+        ) {
+            Ok(prepared) => prepared,
+            Err(Error::ReflectionInputTooLarge) => {
+                count_failure(&first.partner_id)?;
+                return Err(Error::ReflectionInputTooLarge);
+            }
+            Err(error) => return Err(error),
+        };
+        match &prepared {
+            PreparedReflection::InputTooLarge { required_bytes, .. } => {
+                self.record_reflection_too_large(&first.partner_id, *required_bytes, base_version)?;
+            }
+            PreparedReflection::Ready(_) => {
+                self.db.execute(
+                    "DELETE FROM reflection_too_large WHERE partner_id = ?
+                     AND EXISTS(SELECT 1 FROM persona WHERE id = 1 AND state_version = ?)",
+                    rusqlite::params![first.partner_id, base_version as i64],
+                )?;
+                cancel.check()?;
+            }
+        }
+        Ok(Some(prepared))
+    }
+
+    // Called inside the same transaction as the original failed call.
+    fn finish_probe(
+        &self,
+        material: &ReflectionMaterial,
+        model: &str,
+        owned: bool,
+        link: ReflectionProbe,
+        probe: &ProbeOutcome,
+    ) -> Result<ReflectionResult> {
+        let original = ReflectionResult::Failed(ApiErrorKind::HttpStatus(link.original_status));
+        let (label, usage, result) = match probe {
+            ProbeOutcome::Responded(usage) => {
+                let result = if owned {
+                    self.mark_input_rejected(material, model, link.original_status)?
+                } else {
+                    ReflectionResult::Rejected(Rejection::LeaseLost)
+                };
+                ("rejected", *usage, result)
+            }
+            ProbeOutcome::Failed(error) => {
+                let result = if error.kind == ApiErrorKind::Cancelled {
+                    ReflectionResult::Failed(ApiErrorKind::Cancelled)
+                } else {
+                    original
+                };
+                ("failed", error.usage, result)
+            }
+            ProbeOutcome::NotPermitted | ProbeOutcome::BudgetExhausted | ProbeOutcome::Aborted => {
+                return Ok(original);
+            }
+        };
+        let call_id = self.record_model_call(
+            ModelCallKind::Reflection,
+            Some(material.partner_id()),
+            model,
+            label,
+            usage,
+        )?;
+        self.db.execute(
+            "INSERT INTO reflection_probe(call_id, original_call_id, original_status) VALUES (?, ?, ?)",
+            rusqlite::params![call_id, link.original_call_id, link.original_status],
+        )?;
+        Ok(result)
+    }
+
+    fn mark_input_rejected(
+        &self,
+        material: &ReflectionMaterial,
+        model: &str,
+        status: u16,
+    ) -> Result<ReflectionResult> {
+        let actual = self.state_version()?;
+        if actual != material.base_version {
+            return Ok(ReflectionResult::Rejected(Rejection::StaleVersion {
+                expected: material.base_version,
+                actual,
+            }));
+        }
+        // Saving a turn does not advance the version. Rebuild without changing
+        // selection records, even if cancellation raced a completed response.
+        match self.prepare_reflection(
+            material.partner_id(),
+            material.input_limit_bytes,
+            &Cancel::new(),
+        ) {
+            Ok(Some(PreparedReflection::Ready(ref fresh))) if fresh == material => {}
+            Ok(_) | Err(Error::UtteranceMissing) => {
+                return Ok(ReflectionResult::Rejected(Rejection::StaleMaterial));
+            }
+            Err(error) => return Err(error),
+        }
+        self.db.execute(
+            "INSERT INTO reflection_input_rejected(partner_id, session_id, http_status, model_id, input_limit_bytes, marked_at)
+             VALUES (?, ?, ?, ?, ?, CAST(round(unixepoch('subsec') * 1000) AS INTEGER))",
+            rusqlite::params![material.partner_id, material.session_id, status, model, material.input_limit_bytes],
+        )?;
+        Ok(ReflectionResult::InputRejected(status))
+    }
+
+    pub(crate) fn finish_reflection(
+        &self,
+        material: &ReflectionMaterial,
+        token: Option<&str>,
+        outcome: &LeaseOutcome,
+        model_id: &str,
+        probe: Option<&ProbeOutcome>,
+    ) -> Result<ReflectionRun> {
+        let (mut tx, owned) = self.begin_learning_commit(token)?;
+        let (usage, mut result) = match outcome {
+            LeaseOutcome::NotPermitted | LeaseOutcome::Aborted => {
+                (TokenUsage::default(), ReflectionResult::NotPermitted)
+            }
+            LeaseOutcome::Failed(error) => (error.usage, ReflectionResult::Failed(error.kind)),
+            LeaseOutcome::Reply(reply) if !owned => (
+                reply.usage,
+                ReflectionResult::Rejected(Rejection::LeaseLost),
+            ),
+            LeaseOutcome::Reply(reply) => {
+                let result = match material.proposal(&reply.text) {
+                    Err(reason) => ReflectionResult::Invalid(reason),
+                    Ok(proposal) => {
+                        // An operation can fail after earlier writes. Keep only the rejection record.
+                        let savepoint = tx.savepoint()?;
+                        match self.apply_in_transaction(&savepoint, &proposal)? {
+                            ApplyOutcome::Rejected(reason) => {
+                                savepoint.finish()?;
+                                ReflectionResult::Rejected(reason)
+                            }
+                            ApplyOutcome::Applied { created } => {
+                                savepoint.commit()?;
+                                if proposal.operations.is_empty() {
+                                    ReflectionResult::NoProposal
+                                } else {
+                                    ReflectionResult::Applied { proposal, created }
+                                }
+                            }
+                        }
+                    }
+                };
+                (reply.usage, result)
+            }
+        };
+        // Account for each send independently of whether its result can be applied.
+        let label = match &result {
+            ReflectionResult::Applied { .. } => Some("applied"),
+            ReflectionResult::NoProposal => Some("no_proposal"),
+            ReflectionResult::Rejected(_) => Some("rejected"),
+            ReflectionResult::Invalid(_) => Some("invalid"),
+            ReflectionResult::Failed(_) => Some("failed"),
+            ReflectionResult::NotPermitted => None,
+            ReflectionResult::InputTooLarge { .. } | ReflectionResult::InputRejected(_) => {
+                unreachable!()
+            }
+        };
+        if let Some(label) = label {
+            let original_call_id = self.record_model_call(
+                ModelCallKind::Reflection,
+                Some(material.partner_id()),
+                model_id,
+                label,
+                usage,
+            )?;
+            if let (ReflectionResult::Failed(ApiErrorKind::HttpStatus(status)), Some(probe)) =
+                (&result, probe)
+            {
+                let link = ReflectionProbe {
+                    original_call_id,
+                    original_status: *status,
+                };
+                result = self.finish_probe(material, model_id, owned, link, probe)?;
+            }
+        }
+        let count_failure = match &result {
+            ReflectionResult::Rejected(
+                Rejection::StaleVersion { .. } | Rejection::StaleMaterial | Rejection::LeaseLost,
+            ) => false,
+            ReflectionResult::Invalid(_) | ReflectionResult::Rejected(_) => true,
+            // An empty answer can still consume the entire output budget.
+            ReflectionResult::Failed(ApiErrorKind::InvalidResponse) => {
+                owned && usage.output_tokens.is_some()
+            }
+            _ => false,
+        };
+        if count_failure {
+            self.record_reflection_failure(material.partner_id(), material.base_version)?;
+        }
+        tx.commit()?;
+        Ok(ReflectionRun {
+            partner_id: material.partner_id.clone(),
+            session_id: material.session_id.clone(),
+            targets: material.targets.clone(),
+            usage,
+            probe: probe.cloned().map(Box::new),
+            result,
+        })
+    }
+
+    fn pending_partner_first(&self, partner_id: &str) -> Result<Option<Trace>> {
+        Ok(self.db.query_row(
+            "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
+             FROM experience_trace WHERE partner_id = ? AND reviewed_at IS NULL
+             ORDER BY occurred_at, trace_id LIMIT 1",
+            [partner_id],
+            read_trace,
+        ).optional()?)
+    }
+
+    fn pending_partner_batch(&self, first: &Trace) -> Result<Vec<Trace>> {
+        let mut stmt = self.db.prepare(
+            "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
+             FROM experience_trace WHERE partner_id = ? AND session_id = ? AND reviewed_at IS NULL
+             ORDER BY occurred_at, trace_id LIMIT 20",
+        )?;
+        Ok(stmt
+            .query_map(
+                rusqlite::params![first.partner_id, first.session_id],
+                read_trace,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn build_reflection_material(
+        &self,
+        first: &Trace,
+        batch: &[Trace],
+        input_limit_bytes: u32,
+        base_version: u64,
+        seed: crate::Seed,
+        cancel: &Cancel,
+    ) -> Result<PreparedReflection> {
+        let ReflectionWindow {
+            targets,
+            mut conversation,
+            mut earlier,
+            mut read_inputs,
+        } = self.reflection_window(first, batch, cancel)?;
+        let mut targets = targets;
+        let open = self.open_beliefs(&first.partner_id)?;
+        let mut beliefs: Vec<_> = open
+            .beliefs
+            .into_iter()
+            .filter(|b| {
+                b.status != BeliefStatus::Hypothesis || b.is_seed || b.scope != BeliefScope::Global
+            })
+            .collect();
+        let render = |beliefs: &[Belief],
+                      earlier: &[EarlierUtterance],
+                      conversation: &[ConversationMessage],
+                      targets: &[TraceId]| {
+            ReflectionView {
+                seed: &seed,
+                beliefs,
+                earlier,
+                conversation,
+                targets,
+            }
+            .render()
+        };
+        let (input, mut handles) = render(&beliefs, &earlier, &conversation, &targets);
+        let Ok(open_beliefs) = beliefs.len().try_into() else {
+            return Err(Error::ReflectionInputTooLarge);
+        };
+        let mut request = ReflectionRequest::reflection(input, targets.len() as u32, open_beliefs);
+        let mut fits = request.size() <= input_limit_bytes as usize;
+        while !fits && !earlier.is_empty() {
+            cancel.check()?;
+            earlier.remove(0);
+            (request.input, handles) = render(&beliefs, &earlier, &conversation, &targets);
+            fits = request.size() <= input_limit_bytes as usize;
+        }
+        while !fits && targets.len() > 1 {
+            cancel.check()?;
+            targets.pop();
+            // Equal timestamps can order targets differently in the conversation.
+            if let Some(last) = conversation
+                .iter()
+                .rposition(|message| message.trace.is_some_and(|id| targets.contains(&id)))
+            {
+                conversation.truncate((last + 2).min(conversation.len()));
+                read_inputs.truncate(conversation.len());
+            }
+            request.target_utterances = targets.len() as u32;
+            (request.input, handles) = render(&beliefs, &earlier, &conversation, &targets);
+            fits = request.size() <= input_limit_bytes as usize;
+        }
+        while !fits
+            && targets.len() == 1
+            && !conversation.is_empty()
+            && !conversation[0]
+                .trace
+                .is_some_and(|id| targets.contains(&id))
+        {
+            cancel.check()?;
+            conversation.remove(0);
+            read_inputs.remove(0);
+            (request.input, handles) = render(&beliefs, &earlier, &conversation, &targets);
+            fits = request.size() <= input_limit_bytes as usize;
+        }
+        for item in &earlier {
+            if let Some(reply) = &item.preceding {
+                read_inputs.push(reply.input_id);
+            }
+            read_inputs.push(item.utterance.input_id);
+            if let Some(reply) = &item.following {
+                read_inputs.push(reply.input_id);
+            }
+        }
+        if !fits {
+            let replaced: HashSet<_> = beliefs.iter().filter_map(|b| b.replaces).collect();
+            let mut candidates: Vec<_> = beliefs
+                .iter()
+                .filter(|b| {
+                    matches!(b.scope, BeliefScope::Partner(_))
+                        && !b.is_seed
+                        && b.status == BeliefStatus::Hypothesis
+                })
+                .map(|b| {
+                    let related = b.replaces.is_some()
+                        || replaced.contains(&b.id)
+                        || open.sources.contains_key(&b.id);
+                    (related, open.last_support.get(&b.id), b.id.0)
+                })
+                .collect();
+            candidates.sort_unstable();
+            for (_, _, id) in candidates {
+                cancel.check()?;
+                beliefs.retain(|b| b.id.0 != id);
+                (request.input, handles) = render(&beliefs, &earlier, &conversation, &targets);
+                request.open_beliefs -= 1;
+                fits = request.size() <= input_limit_bytes as usize;
+                if fits {
+                    break;
+                }
+            }
+        }
+        if !fits {
+            return Ok(PreparedReflection::InputTooLarge {
+                partner_id: first.partner_id.clone(),
+                session_id: first.session_id.clone(),
+                targets,
+                required_bytes: request.size(),
+            });
+        }
+        let linked = self.existing_reflection_links(&targets, &earlier)?;
+        Ok(PreparedReflection::Ready(ReflectionMaterial {
+            partner_id: first.partner_id.clone(),
+            session_id: first.session_id.clone(),
+            targets,
+            base_version,
+            input_limit_bytes,
+            request,
+            read_inputs,
+            linked,
+            handles: Box::new(handles),
+        }))
+    }
+
+    fn existing_reflection_links(
+        &self,
+        targets: &[TraceId],
+        earlier: &[EarlierUtterance],
+    ) -> Result<Vec<(BeliefId, TraceId, Stance)>> {
+        let traces = targets
+            .iter()
+            .copied()
+            .chain(earlier.iter().map(|item| item.trace_id));
+        let mut stmt = self
+            .db
+            .prepare("SELECT belief_id, stance FROM belief_trace WHERE trace_id = ?")?;
+        let mut linked = Vec::new();
+        for trace_id in traces {
+            linked.extend(
+                stmt.query_map([trace_id.0], |row| {
+                    Ok((
+                        BeliefId(row.get(0)?),
+                        if row.get::<_, String>(1)? == "support" {
+                            Stance::Support
+                        } else {
+                            Stance::Counter
+                        },
+                    ))
+                })?
+                .map(|row| row.map(|(belief_id, stance)| (belief_id, trace_id, stance)))
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+        }
+        Ok(linked)
+    }
+
+    fn pending_batch(&self, input_limit_bytes: u32) -> Result<Vec<Trace>> {
+        let mut stmt = self.db.prepare(
+            "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
+             FROM experience_trace
+             WHERE reviewed_at IS NULL AND (partner_id, session_id) = (
+                SELECT partner_id, session_id FROM experience_trace
+                WHERE reviewed_at IS NULL AND partner_id NOT IN (
+                    SELECT partner_id FROM reflection_input_rejected
+                ) AND partner_id NOT IN (
+                    SELECT partner_id FROM reflection_failure WHERE failures >= ?
+                ) AND partner_id NOT IN (
+                    SELECT partner_id FROM reflection_too_large WHERE required_bytes > ?
+                )
+                ORDER BY occurred_at, trace_id LIMIT 1
+             )
+             ORDER BY occurred_at, trace_id LIMIT 20",
+        )?;
+        Ok(stmt
+            .query_map(
+                rusqlite::params![REFLECTION_FAILURE_LIMIT, input_limit_bytes],
+                read_trace,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn reflection_window(
+        &self,
+        first: &Trace,
+        batch: &[Trace],
+        cancel: &Cancel,
+    ) -> Result<ReflectionWindow> {
+        let scope_id = self
+            .scope(&first.partner_id)?
+            .ok_or(Error::UtteranceMissing)?;
+        let context = self
+            .memory
+            .conversation_context(
+                &ConversationContextInput {
+                    scope_id,
+                    input_id: first.input_id,
+                    before: 10,
+                    after: 50,
+                    known_at: None,
+                },
+                cancel,
+            )?
+            .ok_or(Error::UtteranceMissing)?;
+        // Equal timestamps can be ordered differently by the two stores.
+        let mut last = context.anchor;
+        let mut targets = Vec::new();
+        let mut markers = vec![None; context.memories.len()];
+        for trace in batch {
+            if let Some(index) = context
+                .memories
+                .iter()
+                .position(|m| m.attributes.input_id == trace.input_id)
+            {
+                markers[index] = Some(trace.trace_id);
+                targets.push(trace.trace_id);
+                last = last.max(index);
+            }
+        }
+        let mut conversation = Vec::new();
+        let mut read_inputs = Vec::new();
+        for (memory, marker) in context.memories.into_iter().zip(markers).take(last + 2) {
+            if !self.can_read_conversation_input(&first.partner_id, memory.attributes.input_id)? {
+                continue;
+            }
+            conversation.push(ConversationMessage {
+                trace: marker,
+                speaker: if memory.attributes.speaker.as_deref() == Some(&first.partner_id) {
+                    "partner"
+                } else {
+                    "persona"
+                },
+                text: memory.body,
+            });
+            read_inputs.push(memory.attributes.input_id);
+        }
+        let earlier =
+            self.earlier_utterances(scope_id, &first.partner_id, &first.session_id, true, cancel)?;
+        Ok(ReflectionWindow {
+            targets,
+            conversation,
+            earlier,
+            read_inputs,
+        })
+    }
+
+    fn earlier_reply(&self, partner: &str, memory: Option<Memory>) -> Result<Option<Message>> {
+        let Some(memory) = memory else {
+            return Ok(None);
+        };
+        if memory
+            .attributes
+            .speaker
+            .as_deref()
+            .is_some_and(|s| s != partner)
+            && self.can_read_conversation_input(partner, memory.attributes.input_id)?
+        {
+            return crate::context::message(memory).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub(super) fn earlier_messages(
+        &self,
+        scope_id: ScopeId,
+        partner: &str,
+        session: &str,
+        cancel: &Cancel,
+    ) -> Result<Vec<Message>> {
+        let earlier = self.earlier_utterances(scope_id, partner, session, false, cancel)?;
+        let mut seen = HashSet::new();
+        let mut messages: Vec<_> = earlier
+            .into_iter()
+            .flat_map(|item| [item.preceding, Some(item.utterance), item.following])
+            .flatten()
+            .filter(|m| seen.insert(m.input_id))
+            .collect();
+        messages.sort_by_key(|m| m.occurred_at);
+        Ok(messages)
+    }
+
+    fn earlier_contexts(
+        &self,
+        scope_id: ScopeId,
+        partner: &str,
+        batch: &[Trace],
+        sessions: &HashMap<String, Option<usize>>,
+        cancel: &Cancel,
+    ) -> Result<Vec<Option<ConversationContext>>> {
+        let mut pending = HashSet::new();
+        let requests: Vec<_> = batch
+            .iter()
+            .map(|trace| {
+                let first = sessions[&trace.session_id].is_none()
+                    && pending.insert(trace.session_id.as_str());
+                ConversationContextInput {
+                    scope_id,
+                    input_id: trace.input_id,
+                    before: 1,
+                    after: u32::from(first),
+                    known_at: None,
+                }
+            })
+            .collect();
+        let mut contexts = self.memory.conversation_contexts(&requests, cancel)?;
+
+        // If the first candidate was unusable, the first usable one still
+        // needs its following reply. Recover those windows together.
+        let mut retry = Vec::new();
+        let mut positions = Vec::new();
+        for (index, (trace, context)) in batch.iter().zip(&contexts).enumerate() {
+            let Some(context) = context else { continue };
+            let anchor = context
+                .memories
+                .get(context.anchor)
+                .ok_or(Error::UtteranceMissing)?;
+            if anchor.attributes.speaker.as_deref() == Some(partner)
+                && pending.remove(trace.session_id.as_str())
+                && requests[index].after == 0
+                && context.more_after
+            {
+                positions.push(index);
+                retry.push(ConversationContextInput {
+                    after: 1,
+                    ..requests[index].clone()
+                });
+            }
+        }
+        if !retry.is_empty() {
+            let replacements = self.memory.conversation_contexts(&retry, cancel)?;
+            for (index, context) in positions.into_iter().zip(replacements) {
+                contexts[index] = context;
+            }
+        }
+        Ok(contexts)
+    }
+
+    fn earlier_utterances(
+        &self,
+        scope_id: ScopeId,
+        partner: &str,
+        session: &str,
+        reviewed_only: bool,
+        cancel: &Cancel,
+    ) -> Result<Vec<EarlierUtterance>> {
+        let start: Option<(i64, i64)> = self
+            .db
+            .query_row(
+                "SELECT occurred_at, trace_id FROM experience_trace
+                 WHERE partner_id = ? AND session_id = ?
+                 ORDER BY occurred_at, trace_id LIMIT 1",
+                [partner, session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let mut sessions: HashMap<String, Option<usize>> = HashMap::new();
+        let mut prefix = Vec::new();
+        {
+            // Before the session's first trace (or if it has none), every trace
+            // belongs to another session.
+            let mut stmt =
+                self.db
+                    .prepare_cached(&earlier_sql(start.is_some(), reviewed_only, 0))?;
+            let mut rows = match start {
+                Some((at, id)) => stmt.query((partner, at, id))?,
+                None => stmt.query([partner])?,
+            };
+            while let Some(row) = rows.next()? {
+                cancel.check()?;
+                let trace = read_trace(row)?;
+                sessions.entry(trace.session_id.clone()).or_default();
+                prefix.push(trace);
+                if sessions.len() == EARLIER_SESSION_LIMIT
+                    || prefix.len() == EARLIER_UTTERANCE_LIMIT
+                {
+                    break;
+                }
+            }
+        }
+        let Some(last) = prefix.last() else {
+            return Ok(Vec::new());
+        };
+
+        // Resume strictly before the prefix so no trace is validated twice.
+        // Keep reading if a selected trace has no usable memory.
+        let mut stmt = self
+            .db
+            .prepare_cached(&earlier_sql(true, reviewed_only, sessions.len()))?;
+        let params = rusqlite::params![partner, last.occurred_at, last.trace_id.0];
+        let ids = sessions.keys().map(|id| id as &dyn rusqlite::ToSql);
+        let remaining = stmt.query_map(
+            rusqlite::params_from_iter(params.iter().copied().chain(ids)),
+            read_trace,
+        )?;
+        let mut traces = prefix.into_iter().map(Ok).chain(remaining);
+        let mut earlier: Vec<EarlierUtterance> = Vec::new();
+        while earlier.len() < EARLIER_UTTERANCE_LIMIT {
+            let needed = EARLIER_UTTERANCE_LIMIT - earlier.len();
+            let mut batch = Vec::with_capacity(needed);
+            for trace in traces.by_ref().take(needed) {
+                cancel.check()?;
+                batch.push(trace?);
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let contexts = self.earlier_contexts(scope_id, partner, &batch, &sessions, cancel)?;
+            for (trace, context) in batch.into_iter().zip(contexts) {
+                let Some(context) = context else { continue };
+                let newest = sessions.entry(trace.session_id).or_default();
+                let mut memories = context.memories.into_iter();
+                let previous = if context.anchor == 1 {
+                    memories.next()
+                } else {
+                    None
+                };
+                let memory = memories.next().ok_or(Error::UtteranceMissing)?;
+                if memory.attributes.speaker.as_deref() != Some(partner) {
+                    continue;
+                }
+                let preceding = self.earlier_reply(partner, previous)?;
+                let following = self.earlier_reply(partner, memories.next())?;
+                // Equal timestamps can reverse trace order relative to memory order.
+                // Keep a shared reply in its usual position before the utterance.
+                if let (Some(index), Some(reply)) = (*newest, &preceding)
+                    && earlier[index]
+                        .following
+                        .as_ref()
+                        .is_some_and(|m| m.input_id == reply.input_id)
+                {
+                    earlier[index].following = None;
+                }
+                newest.get_or_insert(earlier.len());
+                earlier.push(EarlierUtterance {
+                    trace_id: trace.trace_id,
+                    utterance: crate::context::message(memory)?,
+                    preceding,
+                    following,
+                });
+            }
+        }
+        earlier.reverse();
+        Ok(earlier)
+    }
+}
+
+pub(crate) fn seed_reflection_input(seed: &crate::Seed) -> String {
+    let mut beliefs = Vec::new();
+    for (index, (statement, revisable)) in seed
+        .beliefs
+        .iter()
+        .map(|s| (s, false))
+        .chain(seed.revisable_beliefs.iter().map(|s| (s, true)))
+        .enumerate()
+    {
+        beliefs.push(Belief {
+            id: BeliefId((index + 1) as i64),
+            replaces: None,
+            statement: statement.clone(),
+            is_seed: true,
+            revisable,
+            scope: BeliefScope::Global,
+            created_at: 0,
+            status: BeliefStatus::Active,
+            evidence: Default::default(),
+        });
+    }
+    ReflectionView {
+        seed,
+        beliefs: &beliefs,
+        earlier: &[],
+        conversation: &[],
+        targets: &[],
+    }
+    .render()
+    .0
+}
+
+// Derived structs also accept positional arrays. The reply schema requires objects.
+pub(crate) struct Object<T>(pub(crate) T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = Object<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        deserializer.deserialize_map(Visitor(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Response {
+    beliefs: Vec<Object<NewBelief>>,
+    links: Vec<Object<ExistingLink>>,
+    archive: Vec<String>,
+    values: Vec<Object<ValueLink>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewBelief {
+    statement: String,
+    evidence: Vec<Object<Evidence>>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    replaces: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Evidence {
+    message: String,
+    stance: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValueLink {
+    value: String,
+    message: String,
+    stance: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingLink {
+    belief: String,
+    message: String,
+    stance: String,
+}
+
+/// An earlier utterance is linked only with a current one of the same stance on the same belief,
+/// so a correction alone cannot establish a belief from earlier support.
+fn recalled_alongside(links: &[Link], targets: &[TraceId]) -> std::result::Result<(), String> {
+    for stance in [Stance::Support, Stance::Counter] {
+        let (current, earlier): (Vec<&Link>, Vec<&Link>) = links
+            .iter()
+            .filter(|link| link.stance == stance)
+            .partition(|link| targets.contains(&link.trace_id));
+        if current.is_empty() && !earlier.is_empty() {
+            return Err(format!(
+                "earlier {stance:?} needs one from this conversation"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn proposal_json(text: &str) -> &str {
+    let text = text.trim();
+    text.strip_prefix("```json")
+        .and_then(|s| s.strip_suffix("```"))
+        .unwrap_or(text)
+        .trim()
+}
+
+fn parse_proposal(
+    text: &str,
+    targets: &[TraceId],
+    linked: &[(BeliefId, TraceId, Stance)],
+    handles: &Handles,
+    base_version: u64,
+) -> std::result::Result<Proposal, String> {
+    let json = proposal_json(text);
+    let Object(response) =
+        serde_json::from_str::<Object<Response>>(json).map_err(|e| e.to_string())?;
+    let belief = |name: &str| {
+        handles
+            .beliefs
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("unknown belief handle {name}"))
+    };
+    let link = |message: &str, stance: &str| {
+        let trace_id = *handles
+            .messages
+            .get(message)
+            .ok_or_else(|| format!("unknown message handle {message}"))?;
+        let stance = match stance {
+            "support" => Stance::Support,
+            "counter" => Stance::Counter,
+            _ => return Err(format!("unknown stance {stance}")),
+        };
+        Ok(Link { trace_id, stance })
+    };
+    let mut operations = Vec::new();
+    for Object(item) in response.beliefs {
+        let replaces = item.replaces.as_deref().map(belief).transpose()?;
+        let evidence: Vec<Link> = item
+            .evidence
+            .into_iter()
+            .map(|Object(e)| link(&e.message, &e.stance))
+            .collect::<std::result::Result<_, _>>()?;
+        if !evidence
+            .iter()
+            .any(|item: &Link| targets.contains(&item.trace_id) && item.stance == Stance::Support)
+        {
+            return Err("new belief needs support from this conversation".into());
+        }
+        recalled_alongside(&evidence, targets)?;
+        operations.push(Operation::CreateBelief {
+            scope: ProposedScope::Partner,
+            statement: item.statement,
+            replaces,
+            links: evidence,
+        });
+    }
+
+    let mut groups: Vec<(BeliefId, Vec<Link>, Vec<Link>)> = Vec::new();
+    let mut positions = HashMap::new();
+    for Object(item) in response.links {
+        let id = belief(&item.belief)?;
+        let link = link(&item.message, &item.stance)?;
+        // A trace already counted for this belief is not counted again.
+        if let Some((_, _, saved_stance)) = linked
+            .iter()
+            .find(|(belief_id, trace_id, _)| *belief_id == id && *trace_id == link.trace_id)
+        {
+            if targets.contains(&link.trace_id) && *saved_stance == link.stance {
+                let index = *positions.entry(id).or_insert_with(|| {
+                    groups.push((id, Vec::new(), Vec::new()));
+                    groups.len() - 1
+                });
+                groups[index].2.push(link);
+            }
+            continue;
+        }
+        let index = *positions.entry(id).or_insert_with(|| {
+            groups.push((id, Vec::new(), Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(link);
+    }
+    for (_, links, dropped_targets) in &groups {
+        let recalled_links: Vec<_> = links.iter().chain(dropped_targets).copied().collect();
+        recalled_alongside(&recalled_links, targets)?;
+    }
+    operations.extend(
+        groups
+            .into_iter()
+            .filter(|(_, links, _)| !links.is_empty())
+            .map(|(belief_id, links, _)| Operation::LinkBelief { belief_id, links }),
+    );
+    let mut archived = HashSet::new();
+    for id in response.archive {
+        let belief_id = belief(&id)?;
+        if !archived.insert(belief_id) {
+            return Err(format!("belief {id} is repeated in archive"));
+        }
+        operations.push(Operation::ArchiveBelief { belief_id });
+    }
+    let mut value_groups: Vec<(String, Vec<Link>)> = Vec::new();
+    for Object(item) in response.values {
+        let value = handles
+            .values
+            .get(&item.value)
+            .ok_or_else(|| format!("unknown value handle {}", item.value))?;
+        let evidence = link(&item.message, &item.stance)?;
+        if !targets.contains(&evidence.trace_id) {
+            return Err(format!("message {} is not a target", item.message));
+        }
+        if let Some((_, links)) = value_groups.iter_mut().find(|(id, _)| id == value) {
+            links.push(evidence);
+        } else {
+            value_groups.push((value.clone(), vec![evidence]));
+        }
+    }
+    operations.extend(
+        value_groups
+            .into_iter()
+            .map(|(value_id, links)| Operation::LinkValue { value_id, links }),
+    );
+    Ok(Proposal {
+        id: ProposalId::new(),
+        base_version,
+        reviewed_trace_ids: targets.to_vec(),
+        read_inputs: Vec::new(),
+        operations,
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/reflection/examples.rs"]
+mod examples;
+
+#[test]
+fn earlier_refills_skipped_anchors_and_keeps_the_newest_valid_reply() {
+    let (_root, _home, sdk) = crate::tests::setup_persona();
+    let cancel = Cancel::new();
+    let mut input = crate::tests::utterance("alice");
+    input.dedupe_key = None;
+    for at in 1..=21 {
+        input.occurred_at = at;
+        sdk.record_utterance(&input, &cancel).unwrap();
+    }
+    let reply = sdk
+        .record_turn(
+            &crate::TurnInput {
+                partner_id: input.partner_id.clone(),
+                session_id: input.session_id.clone(),
+                text: "reply".into(),
+                occurred_at: 22,
+                dedupe_key: None,
+            },
+            &cancel,
+        )
+        .unwrap();
+    // The two newest traces point to a missing input and a persona reply.
+    sdk.db
+        .execute(
+            "INSERT INTO experience_trace(partner_id, session_id, input_id, occurred_at, weight)
+         VALUES ('alice', ?, ?, 22, 1)",
+            (&input.session_id, reply),
+        )
+        .unwrap();
+    input.occurred_at = 23;
+    let missing = sdk.record_utterance(&input, &cancel).unwrap();
+    let scope = sdk.scope("alice").unwrap().unwrap();
+    sdk.memory
+        .forget(scope, &[missing.input_id], &cancel)
+        .unwrap();
+
+    let earlier = sdk
+        .earlier_utterances(scope, "alice", "now", false, &cancel)
+        .unwrap();
+    assert_eq!(
+        earlier
+            .iter()
+            .map(|item| item.utterance.occurred_at)
+            .collect::<Vec<_>>(),
+        (2..=21).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        earlier.last().unwrap().following.as_ref().unwrap().input_id,
+        reply
+    );
+}

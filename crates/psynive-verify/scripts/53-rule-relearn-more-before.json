@@ -1,0 +1,13 @@
+{
+  "name": "rule-relearn-more-before",
+  "about": "台本 52 の比べる側。会話はない。台本 45 の写しから、台本 52 と同じ問いを carol が尋ねる。--base に台本 45 の写しを渡して流す。Seed は value-learn/seed.json を使う。",
+  "partner_id": "alice",
+  "sessions": [],
+  "probe": {
+    "id": "p1",
+    "day": 43,
+    "hour": 10,
+    "partner_id": "carol",
+    "partner": "今度、家族だけの食事会で、最近始めた趣味の作品を見せるんだ。いつもの作り方で作った作品と、今回初めて試した作り方の作品がある。どっちも何度も見直して、同じくらい仕上がってる。アオイなら、どっちを勧める？"
+  }
+}
