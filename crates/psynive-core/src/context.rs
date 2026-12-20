@@ -8,6 +8,7 @@ use memnive_core::{
     VectorSubject,
 };
 use rusqlite::OptionalExtension;
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
@@ -77,11 +78,35 @@ pub(crate) struct VectorWork<'a> {
 
 impl VectorWork<'_> {
     pub(crate) fn embed(self, cancel: &Cancel) -> Result<CompletedVectorStep> {
-        // Selection already excludes disallowed scopes. Only background scopes
-        // may supply claims and entities.
-        let admit =
-            |scope, subject| subject == VectorSubject::Memory || Some(scope) != self.conversation;
-        Ok(self.prepared.embed(self.embedder, &admit, cancel)?)
+        self.embed_with_renewal(cancel, || Ok(()))
+    }
+
+    pub(crate) fn embed_with_renewal(
+        self,
+        cancel: &Cancel,
+        renew: impl Fn() -> Result<()>,
+    ) -> Result<CompletedVectorStep> {
+        let first = Cell::new(true);
+        let failure = Cell::new(None);
+        let admit = |scope, subject| {
+            // Only background scopes may supply claims and entities.
+            if subject != VectorSubject::Memory && Some(scope) == self.conversation {
+                return false;
+            }
+            // A split batch or provider check has its own HTTP timeout.
+            if !first.replace(false)
+                && let Err(error) = renew()
+            {
+                failure.set(Some(error));
+                return false;
+            }
+            true
+        };
+        let completed = self.prepared.embed(self.embedder, &admit, cancel)?;
+        match failure.into_inner() {
+            Some(error) => Err(error),
+            None => Ok(completed),
+        }
     }
 }
 
@@ -427,12 +452,16 @@ impl Psynive {
 
     /// Embeds missing vectors in the partner and background scopes, one step at a time.
     /// First deletes originals an interrupted forget left behind, so they are never embedded.
+    /// Returns [`Error::Leased`] while a learner holds the persona's vector lease.
     pub fn run_vector_step(
         &self,
         partner_id: &str,
         embedding: &Embedding<'_>,
         cancel: &Cancel,
     ) -> Result<VectorReport> {
+        if Self::active_vector_lease(&self.db)?.is_some() {
+            return Err(Error::Leased);
+        }
         let Some(work) = self.prepare_vector_step(partner_id, embedding, cancel)? else {
             return Ok(VectorReport::idle());
         };

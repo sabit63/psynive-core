@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
-clap = { version = "4", features = ["derive"] }
+clap = "4"
 cliclack = "0.5.8"
 psynive-core.workspace = true
 serde = { version = "1", features = ["derive"] }

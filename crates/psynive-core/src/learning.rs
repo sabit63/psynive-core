@@ -3,7 +3,7 @@ use crate::{
     Error, Generator, GeneratorSettings, HttpEmbedding, HttpReflectionGenerator, KnowledgeReport,
     KnowledgeSettings, LeaseOutcome, LlmMarkReason, LlmStepOutcome, ModelCallKind, Persona,
     Psynive, ReflectionGenerator, ReflectionResult, ReflectionRun, Result, VectorReport,
-    VectorSettings, knowledge::KnowledgeAttempt,
+    VectorSettings, knowledge::KnowledgeAttempt, lease::AcquireVector,
 };
 use serde::de::{
     self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
@@ -273,11 +273,31 @@ impl Learner {
     /// Limit persona model calls in this step. A budget of one suppresses
     /// the optional reflection check. Vector and knowledge use separate accounting.
     pub fn step_with_call_budget(&self, cancel: &Cancel, budget: NonZeroU32) -> Result<LearnStep> {
+        self.step_excluding_partners(cancel, budget, &[])
+    }
+
+    /// Runs a budgeted step, skipping these partners during reflection selection.
+    /// Exclusions apply only to this step and leave failure marks unchanged.
+    /// Other learning stages ignore the list.
+    ///
+    /// # Errors
+    /// Returns the same storage, configuration and cancellation errors as [`Self::step`].
+    pub fn step_excluding_partners(
+        &self,
+        cancel: &Cancel,
+        budget: NonZeroU32,
+        excluded_partners: &[&str],
+    ) -> Result<LearnStep> {
         match &self.job {
             Job::Reflection(g) => {
                 let ttl = lease_ttl(2 * g.timeout_secs());
                 let lease = match self.persona.operate(|sdk| {
-                    sdk.acquire_reflection_lease(g.input_limit_bytes(), ttl, cancel)
+                    sdk.acquire_reflection_excluding(
+                        g.input_limit_bytes(),
+                        ttl,
+                        cancel,
+                        excluded_partners,
+                    )
                 })? {
                     AcquireReflection::Leased { kind, expires_at } => {
                         return Ok(LearnStep::Leased { kind, expires_at });
@@ -335,20 +355,32 @@ impl Learner {
                     embedder: self.test_embedder.as_deref().unwrap_or(embedding.embedder),
                     ..embedding
                 };
-                let Some(work) = self
+                let ttl = lease_ttl(v.timeout_secs);
+                let (lease, work) = match self
                     .persona
-                    .operate(|sdk| sdk.prepare_vector_step(partner, &embedding, cancel))?
-                else {
-                    return Ok(LearnStep::Idle);
+                    .operate(|sdk| sdk.acquire_vector_lease(partner, &embedding, ttl, cancel))?
+                {
+                    AcquireVector::Leased(info) => {
+                        return Ok(LearnStep::Leased {
+                            kind: info.kind,
+                            expires_at: info.expires_at,
+                        });
+                    }
+                    AcquireVector::Idle => return Ok(LearnStep::Idle),
+                    AcquireVector::Acquired { lease, work } => (lease, work),
                 };
-                let completed = work.embed(cancel)?;
-                let report = match completed.finished_report() {
-                    Some(report) => report,
-                    None => retry_commit(Duration::from_secs(COMMIT_WAIT_SECS), || {
-                        self.persona
-                            .operate(|sdk| sdk.commit_vector_step(&completed))
-                    })?,
-                };
+                let result = work
+                    .embed_with_renewal(cancel, || lease.renew(&self.persona))
+                    .and_then(|completed| {
+                        if let Some(report) = completed.finished_report() {
+                            return Ok(report);
+                        }
+                        retry_commit(Duration::from_secs(COMMIT_WAIT_SECS), || {
+                            self.persona.operate(|sdk| lease.commit(sdk, &completed))
+                        })
+                    });
+                let _ = lease.release(&self.persona);
+                let report = result?;
                 Ok(LearnStep::Vector(VectorReport::from_report(report)))
             }
             Job::Knowledge(partner, g, v) => {

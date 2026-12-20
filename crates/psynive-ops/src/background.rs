@@ -3,7 +3,45 @@ use psynive_core::{
     BeliefScope, Cancel, FindMemoriesInput, InputId, MemorySource, MemoryTargets, Psynive,
 };
 use serde_json::{Value, json};
-use std::io::Write;
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+// The import is already durable. Keep this optional notification quiet and bounded.
+fn wake_worker(target: &Target) {
+    let bin = match std::env::var_os("PSYNIVE_MCP_BIN") {
+        Some(path) if path.is_empty() => return,
+        Some(path) => path,
+        None if cfg!(test) => return,
+        None => "psynive-mcp".into(),
+    };
+    let Ok(mut child) = Command::new(bin)
+        .args(["worker", "wake", "--persona", &target.id, "--home"])
+        .arg(target.home.dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if start.elapsed() < Duration::from_millis(500) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
 
 pub(super) fn command(
     matches: &clap::ArgMatches,
@@ -24,6 +62,7 @@ pub(super) fn command(
                 out,
                 "Recorded: {counts}. Backgrounds already present are not saved twice."
             )?;
+            wake_worker(&target);
         }
         "ls" => {
             let partner = args.get_one::<String>("partner").cloned();

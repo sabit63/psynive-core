@@ -5,6 +5,12 @@ use clap::{
 };
 use std::fmt::Write;
 
+pub(super) fn required<'a>(args: &'a clap::ArgMatches, name: &str) -> super::Result<&'a str> {
+    args.get_one::<String>(name)
+        .map(String::as_str)
+        .ok_or_else(|| super::USAGE.into())
+}
+
 fn grouped_help(command: Command) -> Command {
     let mut template = String::from("{about}\n\n{usage-heading} {usage}\n\n");
     for (heading, names) in [

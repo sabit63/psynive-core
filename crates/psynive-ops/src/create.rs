@@ -1,4 +1,4 @@
-use crate::{Result, USAGE};
+use crate::Result;
 use psynive_core::{
     BeliefScope, Cancel, GeneratorSettings, Learning, ModelsJson, NewBackground, Persona, Psynive,
     Seed,
@@ -174,35 +174,22 @@ pub(crate) fn background_counts(docs: &[NewBackground]) -> String {
     format!("{global} global backgrounds, {partner} partner backgrounds")
 }
 
-pub fn command(mut args: impl Iterator<Item = String>) -> Result<String> {
-    let mut seed = None;
-    let mut home = None;
-    let mut id = None;
-    let mut docs = None;
-    let mut models = None;
-    while let Some(arg) = args.next() {
-        let value = args
-            .next()
-            .filter(|s| !s.is_empty() && !s.starts_with("--"))
-            .ok_or(USAGE)?;
-        match arg.as_str() {
-            "--seed" if seed.is_none() => seed = Some(value),
-            "--home" if home.is_none() => home = Some(value),
-            "--persona" if id.is_none() => id = Some(value),
-            "--backgrounds" if docs.is_none() => docs = Some(value),
-            "--models" if models.is_none() => models = Some(value),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let target = crate::Target::resolve(home, id)?;
-    let seed_path = seed.ok_or(USAGE)?;
-    let seed = read_seed(&seed_path)?;
-    let docs = docs
-        .as_deref()
+#[cfg(test)]
+pub(super) fn command(args: impl Iterator<Item = String>) -> Result<String> {
+    run(&crate::test_args("create", args)?)
+}
+
+pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
+    let target = crate::Target::from_args(matches)?;
+    let seed_path = crate::cli::required(matches, "seed")?;
+    let seed = read_seed(seed_path)?;
+    let docs = matches
+        .get_one::<String>("backgrounds")
+        .map(String::as_str)
         .map(backgrounds)
         .transpose()?
         .unwrap_or_default();
-    let models_path = models.as_deref();
+    let models_path = matches.get_one::<String>("models").map(String::as_str);
     let models = models_path
         .map(|path| {
             read_input(path, |bytes| {
@@ -221,7 +208,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<String> {
         })
         .transpose()?;
     let limits = models.as_ref().map_or([None, None], |(_, limits)| *limits);
-    let sizes = check_seed_fit(&seed, &seed_path, models_path, limits)?;
+    let sizes = check_seed_fit(&seed, seed_path, models_path, limits)?;
     Persona::create(
         &target.home,
         &target.id,

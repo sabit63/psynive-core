@@ -1,57 +1,33 @@
 use crate::{
     Result, Target, USAGE,
     create::{Object, present_string, read_input},
-    option,
 };
 use psynive_core::{Cancel, Error, Psynive, TurnInput, UtteranceInput};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-pub(super) fn command(
-    kind: &str,
-    mut args: impl Iterator<Item = String>,
-    cancel: &Cancel,
-) -> Result<String> {
-    let note = match (kind, args.next().as_deref()) {
-        ("note", Some("add")) => true,
-        ("conversation", Some("import")) => false,
-        _ => return Err(USAGE.into()),
-    };
-    let (mut home, mut id, mut partner, mut text, mut at, mut file) =
-        (None, None, None, None, None, None);
-    while let Some(arg) = args.next() {
-        let (name, value) = option(&arg, &mut args)?;
-        match name {
-            "--home" if home.is_none() => home = Some(value),
-            "--persona" if id.is_none() => id = Some(value),
-            "--partner" if note && partner.is_none() => partner = Some(value),
-            "--text" if note && text.is_none() => text = Some(value),
-            "--at" if note && at.is_none() => at = Some(value),
-            "--file" if !note && file.is_none() => file = Some(value),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let target = Target::resolve(home, id)?;
-    if note {
-        let partner = partner.ok_or(USAGE)?;
-        let text = text.ok_or(USAGE)?;
-        validate_text(&text)?;
-        let at = at
-            .as_deref()
+pub(super) fn command(matches: &clap::ArgMatches, cancel: &Cancel) -> Result<String> {
+    let (action, args) = matches.subcommand().ok_or(USAGE)?;
+    let target = Target::from_args(args)?;
+    if action == "add" {
+        let partner = crate::cli::required(args, "partner")?;
+        let text = crate::cli::required(args, "text")?;
+        validate_text(text)?;
+        let at = args
+            .get_one::<String>("at")
             .map(|value| timestamp(value, "--at"))
             .transpose()?
             .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
         let input = target.open()?.operate(|sdk| {
-            validate_partner(&partner, &sdk.seed()?.name)?;
-            sdk.record_note(&partner, &text, at, None, cancel)
+            validate_partner(partner, &sdk.seed()?.name)?;
+            sdk.record_note(partner, text, at, None, cancel)
         })?;
         return Ok(format!("Recorded note input_id={input}."));
     }
 
-    let path = file.ok_or(USAGE)?;
+    let path = crate::cli::required(args, "file")?;
     let persona = target.open()?;
-    let rows: Vec<Object<Message>> =
-        read_input(&path, |bytes| Ok(serde_json::from_slice(&bytes)?))?;
+    let rows: Vec<Object<Message>> = read_input(path, |bytes| Ok(serde_json::from_slice(&bytes)?))?;
     let count = rows.len();
     persona
         .operate(|sdk| {

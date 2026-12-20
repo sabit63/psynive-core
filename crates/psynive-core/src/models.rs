@@ -88,6 +88,7 @@ pub struct Embedding<'a> {
 }
 
 pub struct HttpEmbedding {
+    pub(crate) timeout_secs: u32,
     embedder: HttpEmbedder,
     materials: VectorMaterials,
     texts_per_call: u32,
@@ -135,6 +136,7 @@ impl VectorSettings {
             .transpose()?;
         let endpoint = HttpEndpoint::new(&self.url, &self.model, auth, self.timeout_secs)?;
         Ok(Some(HttpEmbedding {
+            timeout_secs: self.timeout_secs,
             embedder: HttpEmbedder::new(endpoint, self.dimensions, self.max_chars)?,
             materials: self.materials,
             texts_per_call: self.texts_per_call,

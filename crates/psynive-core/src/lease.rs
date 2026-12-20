@@ -1,12 +1,16 @@
 use crate::{
     ApiError, CallRequest, Cancel, ConsolidationMaterial, ConsolidationRun, Error, ModelCallKind,
-    PreparedReflection, Psynive, ReflectionAttempt, ReflectionGenerator, ReflectionMaterial,
-    ReflectionReply, ReflectionRun, Result, TraceId,
+    Persona, PreparedReflection, Psynive, ReflectionAttempt, ReflectionGenerator,
+    ReflectionMaterial, ReflectionReply, ReflectionRun, Result, TraceId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::time::Duration;
 
 const CLOCK_SKEW_TOLERANCE_MS: i64 = 5_000;
+
+fn lease_expiry(now: i64, ttl: Duration) -> i64 {
+    now.saturating_add(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX))
+}
 
 fn lease_bounds(now: i64) -> [i64; 2] {
     [now, now.saturating_add(CLOCK_SKEW_TOLERANCE_MS)]
@@ -39,6 +43,59 @@ impl<M> LearningLease<M> {
     pub fn expires_at(&self) -> i64 {
         self.expires_at
     }
+}
+
+pub(crate) struct VectorLease {
+    token: String,
+    ttl: Duration,
+}
+
+impl VectorLease {
+    pub(crate) fn renew(&self, persona: &Persona) -> Result<()> {
+        persona.with_lease_db(|db| {
+            let expires_at = lease_expiry(Psynive::lease_time(db)?, self.ttl);
+            if db.execute(
+                "UPDATE vector_lease SET expires_at = ? WHERE token = ?",
+                params![expires_at, self.token],
+            )? == 0
+            {
+                return Err(Error::Leased);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn commit(
+        &self,
+        sdk: &Psynive,
+        completed: &memnive_core::CompletedVectorStep,
+    ) -> Result<memnive_core::VectorStepReport> {
+        // The memory lock prevents a takeover between this check and persistence.
+        if !sdk
+            .db
+            .prepare("SELECT 1 FROM vector_lease WHERE token = ?")?
+            .exists([&self.token])?
+        {
+            return Err(Error::Leased);
+        }
+        sdk.commit_vector_step(completed)
+    }
+
+    pub(crate) fn release(self, persona: &Persona) -> Result<()> {
+        persona.with_lease_db(|db| {
+            db.execute("DELETE FROM vector_lease WHERE token = ?", [&self.token])?;
+            Ok(())
+        })
+    }
+}
+
+pub(crate) enum AcquireVector<'a> {
+    Acquired {
+        lease: VectorLease,
+        work: crate::context::VectorWork<'a>,
+    },
+    Leased(LearningLeaseInfo),
+    Idle,
 }
 
 pub type ReflectionLease = LearningLease<ReflectionMaterial>;
@@ -181,6 +238,64 @@ impl Psynive {
         Ok(())
     }
 
+    pub(crate) fn active_vector_lease(db: &Connection) -> Result<Option<LearningLeaseInfo>> {
+        Self::active_vector_lease_at(db, Self::lease_time(db)?)
+    }
+
+    fn active_vector_lease_at(db: &Connection, now: i64) -> Result<Option<LearningLeaseInfo>> {
+        Ok(db
+            .query_row(
+                "SELECT partner_id, acquired_at, expires_at FROM vector_lease
+                 WHERE acquired_at <= ?2 AND ?1 < expires_at",
+                lease_bounds(now),
+                |row| {
+                    Ok(LearningLeaseInfo {
+                        kind: ModelCallKind::Vector,
+                        partner_id: row.get(0)?,
+                        session_id: None,
+                        acquired_at: row.get(1)?,
+                        expires_at: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    // All partners can select the same global background. Serialize selection
+    // and reservation under the memory lock, independently of generation.
+    pub(crate) fn acquire_vector_lease<'a>(
+        &self,
+        partner: &str,
+        embedding: &crate::Embedding<'a>,
+        ttl: Duration,
+        cancel: &Cancel,
+    ) -> Result<AcquireVector<'a>> {
+        // Retire an expired token before selection, even when the queue is idle.
+        let now = Self::lease_time(&self.db)?;
+        self.db.execute(
+            "DELETE FROM vector_lease WHERE acquired_at > ?2 OR expires_at <= ?1",
+            lease_bounds(now),
+        )?;
+        if let Some(info) = Self::active_vector_lease_at(&self.db, now)? {
+            return Ok(AcquireVector::Leased(info));
+        }
+        let Some(work) = self.prepare_vector_step(partner, embedding, cancel)? else {
+            return Ok(AcquireVector::Idle);
+        };
+        let token = uuid::Uuid::new_v4().to_string();
+        let now = Self::lease_time(&self.db)?;
+        let expires_at = lease_expiry(now, ttl);
+        self.db.execute(
+            "INSERT INTO vector_lease(id, token, partner_id, acquired_at, expires_at)
+             VALUES (1, ?, ?, ?, ?)",
+            params![token, partner, now, expires_at],
+        )?;
+        Ok(AcquireVector::Acquired {
+            lease: VectorLease { token, ttl },
+            work,
+        })
+    }
+
     fn insert_lease(
         &self,
         kind: ModelCallKind,
@@ -190,7 +305,7 @@ impl Psynive {
     ) -> Result<(String, i64)> {
         let token = uuid::Uuid::new_v4().to_string();
         let now = Self::lease_time(&self.db)?;
-        let expires_at = now.saturating_add(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX));
+        let expires_at = lease_expiry(now, ttl);
         self.db.execute(
             "INSERT INTO learning_lease(id, kind, token, partner_id, session_id, acquired_at, expires_at)
              VALUES (1, ?, ?, ?, ?, ?, ?)",
@@ -206,13 +321,23 @@ impl Psynive {
         ttl: Duration,
         cancel: &Cancel,
     ) -> Result<AcquireReflection> {
+        self.acquire_reflection_excluding(input_limit_bytes, ttl, cancel, &[])
+    }
+
+    pub(crate) fn acquire_reflection_excluding(
+        &self,
+        input_limit_bytes: u32,
+        ttl: Duration,
+        cancel: &Cancel,
+        excluded_partners: &[&str],
+    ) -> Result<AcquireReflection> {
         if let Some(info) = self.reclaim_lease()? {
             return Ok(AcquireReflection::Leased {
                 kind: info.kind,
                 expires_at: info.expires_at,
             });
         }
-        match self.prepare_reflection_step(|| input_limit_bytes, cancel)? {
+        match self.prepare_reflection_step(|| input_limit_bytes, cancel, excluded_partners)? {
             None => Ok(AcquireReflection::Idle),
             Some(PreparedReflection::InputTooLarge {
                 partner_id,

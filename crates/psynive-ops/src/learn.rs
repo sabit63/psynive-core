@@ -31,56 +31,40 @@ struct Limits {
     max_calls_24h: Option<NonZeroU32>,
 }
 
-pub fn command(
-    mut args: impl Iterator<Item = String>,
+#[cfg(test)]
+pub(super) fn command(
+    args: impl Iterator<Item = String>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    hooks: Option<Hooks<'_>>,
+    cancel: &Cancel,
+) -> Result<()> {
+    run(&crate::test_args("learn", args)?, out, err, hooks, cancel)
+}
+
+fn limit<T: std::str::FromStr>(args: &clap::ArgMatches, name: &str) -> Result<Option<T>> {
+    args.get_one::<String>(name)
+        .map(|value| value.parse().map_err(|_| USAGE.into()))
+        .transpose()
+}
+
+pub(super) fn run(
+    args: &clap::ArgMatches,
     out: &mut dyn Write,
     err: &mut dyn Write,
     hooks: Option<Hooks<'_>>,
     cancel: &Cancel,
 ) -> Result<()> {
     let start = Instant::now();
-    let mut deadline_secs = None;
-    let mut stage = None;
-    let mut home = None;
-    let mut id = None;
-    let mut partner = None;
-    let mut max_steps = None;
-    let mut limits = Limits::default();
-    while let Some(arg) = args.next() {
-        if stage.is_none()
-            && matches!(
-                arg.as_str(),
-                "run" | "reflection" | "consolidation" | "knowledge" | "vector"
-            )
-        {
-            stage = Some(arg);
-            continue;
-        }
-        let (name, value) = crate::option(&arg, &mut args)?;
-        match name {
-            "--home" if home.is_none() => home = Some(value),
-            "--persona" if id.is_none() => id = Some(value),
-            "--partner" if partner.is_none() => partner = Some(value),
-            "--max-steps" if max_steps.is_none() => {
-                max_steps = Some(value.parse::<NonZeroU32>().map_err(|_| USAGE)?.get());
-            }
-            "--deadline-secs" if deadline_secs.is_none() => {
-                deadline_secs = Some(value.parse::<NonZeroU64>().map_err(|_| USAGE)?);
-            }
-            "--wait-in-use" if limits.wait_in_use.is_none() => {
-                limits.wait_in_use = Some(value.parse().map_err(|_| USAGE)?);
-            }
-            "--retry-api" if limits.retry_api.is_none() => {
-                limits.retry_api = Some(value.parse().map_err(|_| USAGE)?);
-            }
-            "--max-calls-24h" if limits.max_calls_24h.is_none() => {
-                limits.max_calls_24h = Some(value.parse().map_err(|_| USAGE)?);
-            }
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let stage = stage.as_deref().ok_or(USAGE)?;
-    let max_steps = max_steps.unwrap_or(1);
+    let stage = crate::cli::required(args, "stage")?;
+    let partner = args.get_one::<String>("partner").cloned();
+    let deadline_secs = limit::<NonZeroU64>(args, "deadline-secs")?;
+    let max_steps = limit::<NonZeroU32>(args, "max-steps")?.map_or(1, NonZeroU32::get);
+    let limits = Limits {
+        wait_in_use: limit(args, "wait-in-use")?,
+        retry_api: limit(args, "retry-api")?,
+        max_calls_24h: limit(args, "max-calls-24h")?,
+    };
     let mut sleep = |duration| sleep_until_cancelled(duration, cancel);
     let time_left = || {
         deadline_secs.map_or(Duration::MAX, |secs| {
@@ -96,7 +80,7 @@ pub fn command(
         if let Some(id) = &partner {
             psynive_core::Psynive::validate_partner_id(id)?;
         }
-        let target = crate::Target::resolve(home, id)?;
+        let target = crate::Target::from_args(args)?;
         let persona = target.open()?;
         return Cycle {
             cancel,
@@ -127,7 +111,7 @@ pub fn command(
         return Err(USAGE.into());
     }
     cancel.check()?;
-    let target = crate::Target::resolve(home, id)?;
+    let target = crate::Target::from_args(args)?;
     let persona = target.open()?;
     if let Some(mut hooks) = hooks {
         for _ in 0..max_steps {

@@ -232,7 +232,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
- "clap_derive",
 ]
 
 [[package]]
@@ -245,18 +244,6 @@ dependencies = [
  "anstyle",
  "clap_lex",
  "strsim",
-]
-
-[[package]]
-name = "clap_derive"
-version = "4.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -1184,7 +1171,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "memnive-core"
 version = "0.1.2"
-source = "git+https://github.com/sabit63/memnive-core?rev=b7a73687b7c2afd053ab0472e651813fa1667e30#b7a73687b7c2afd053ab0472e651813fa1667e30"
+source = "git+https://github.com/sabit63/memnive-core?rev=fbe821597c1f3cd8a06df9f584ef9ae9efe3d19b#fbe821597c1f3cd8a06df9f584ef9ae9efe3d19b"
 dependencies = [
  "base64",
  "chrono",
@@ -1209,7 +1196,7 @@ dependencies = [
 [[package]]
 name = "memnive-ipadic"
 version = "0.1.2"
-source = "git+https://github.com/sabit63/memnive-core?rev=b7a73687b7c2afd053ab0472e651813fa1667e30#b7a73687b7c2afd053ab0472e651813fa1667e30"
+source = "git+https://github.com/sabit63/memnive-core?rev=fbe821597c1f3cd8a06df9f584ef9ae9efe3d19b#fbe821597c1f3cd8a06df9f584ef9ae9efe3d19b"
 dependencies = [
  "flate2",
  "lindera-dictionary",

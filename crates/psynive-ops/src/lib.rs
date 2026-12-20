@@ -77,22 +77,6 @@ impl Target {
     }
 }
 
-// Only an explicit '=' disambiguates a value beginning with '--' from a missing value.
-fn option<'a>(arg: &'a str, args: &mut impl Iterator<Item = String>) -> Result<(&'a str, String)> {
-    let (name, value) = match arg.split_once('=') {
-        Some((name @ ("--partner" | "--text" | "--query"), value)) => (name, value.to_owned()),
-        Some(_) => return Err(USAGE.into()),
-        None => (
-            arg,
-            args.next().filter(|v| !v.starts_with("--")).ok_or(USAGE)?,
-        ),
-    };
-    if value.is_empty() {
-        return Err(USAGE.into());
-    }
-    Ok((name, value))
-}
-
 fn list(args: &clap::ArgMatches) -> Result<String> {
     let home = Home::resolve(args.get_one::<String>("home").map(Path::new))?;
     let entries = home.list()?;
@@ -228,9 +212,8 @@ fn run(
     let Some((command, matches)) = cli::parse(&args, out, diagnostics)? else {
         return Ok(());
     };
-    let args = args.into_iter().skip(1);
     if command == "learn" {
-        let result = learn::command(args, out, err, hooks, cancel);
+        let result = learn::run(&matches, out, err, hooks, cancel);
         if result.is_err() && cancel.is_cancelled() && matches!(prompt, ui::Prompt::Terminal) {
             let _ = cliclack::outro_cancel(ui::CANCELLED_PARTIAL);
         }
@@ -241,17 +224,17 @@ fn run(
     }
     let output = match command.as_str() {
         "ls" => list(&matches)?,
-        "create" => create::command(args)?,
+        "create" => create::run(&matches)?,
         "delete" | "reset" => {
             return manage::command(&command, &matches, out, prompt, cancel);
         }
         "background" => return background::command(&matches, out, prompt, cancel),
-        kind @ ("note" | "conversation") => record::command(kind, args, cancel)?,
+        "note" | "conversation" => record::command(&matches, cancel)?,
         "models" => models::command(&matches)?,
-        "admin" => admin::command(args)?,
+        "admin" => admin::run(&matches)?,
         "reflection" => reflection::run(&matches)?,
-        "inspect" => inspect::command(args)?,
-        "finish-forgetting" => forgetting::command(args)?,
+        "inspect" => inspect::run(&matches)?,
+        "finish-forgetting" => forgetting::run(&matches)?,
         _ => return Err(USAGE.into()),
     };
     writeln!(out, "{output}")?;

@@ -2,50 +2,36 @@ use crate::{Result, USAGE};
 use chrono::{DateTime, SecondsFormat, Utc};
 use psynive_core::{
     AdminChange, AdminEvent, BeliefScope, BeliefStatus, Cancel, Change, ConsolidationEvent,
-    EventKind, EvolutionEvent, Link, Message, ModelCall, ModelCallKind, ProposedScope, Psynive,
-    Rigidity, Stance, TurnContextInput,
+    EventKind, EvolutionEvent, Link, Message, ModelCall, ProposedScope, Psynive, Rigidity, Stance,
+    TurnContextInput,
 };
 use std::collections::BTreeMap;
 
-pub fn command(mut args: impl Iterator<Item = String>) -> Result<String> {
-    let action = args.next().ok_or(USAGE)?;
-    let mut home = None;
-    let mut id = None;
-    let mut partner = None;
-    let mut query = None;
-    while let Some(arg) = args.next() {
-        let (name, value) = crate::option(&arg, &mut args)?;
-        match name {
-            "--home" if home.is_none() => home = Some(value),
-            "--persona" if id.is_none() => id = Some(value),
-            "--query" if action == "context" && query.is_none() => query = Some(value),
-            "--partner"
-                if matches!(action.as_str(), "traces" | "context" | "state")
-                    && partner.is_none() =>
-            {
-                partner = Some(value)
-            }
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let target = crate::Target::resolve(home, id)?;
-    match action.as_str() {
+#[cfg(test)]
+pub(super) fn command(args: impl Iterator<Item = String>) -> Result<String> {
+    run(&crate::test_args("inspect", args)?)
+}
+
+pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
+    let (action, args) = matches.subcommand().ok_or(USAGE)?;
+    let target = crate::Target::from_args(args)?;
+    let partner = || crate::cli::required(args, "partner");
+    match action {
         "state" => {
-            let partner = partner.ok_or(USAGE)?;
-            Ok(target.open()?.operate(|sdk| state(sdk, &partner))?)
+            let partner = partner()?;
+            Ok(target.open()?.operate(|sdk| state(sdk, partner))?)
         }
         "calls" => Ok(render_calls(
             &target.open()?.operate(Psynive::list_model_calls)?,
         )),
         "context" => {
-            let partner = partner.ok_or(USAGE)?;
-            Ok(target
-                .open()?
-                .operate(|sdk| context(sdk, partner, query.unwrap_or_default()))?)
+            let partner = partner()?.to_owned();
+            let query = args.get_one::<String>("query").cloned().unwrap_or_default();
+            Ok(target.open()?.operate(|sdk| context(sdk, partner, query))?)
         }
         "traces" => {
-            let partner = partner.ok_or(USAGE)?;
-            Ok(target.open()?.operate(|sdk| traces(sdk, &partner))?)
+            let partner = partner()?;
+            Ok(target.open()?.operate(|sdk| traces(sdk, partner))?)
         }
         "history" => {
             let (evolution, consolidation, admin) = target.open()?.operate(|sdk| {
@@ -320,7 +306,7 @@ fn render_calls(calls: &[ModelCall]) -> String {
             "  {} {} {} partner={} model={} outcome={}{probe} input={} output={} cached_input={} reasoning_output={}",
             call.call_id,
             time(call.called_at),
-            kind(call.kind),
+            call.kind.as_str(),
             call.partner_id.as_deref().unwrap_or("-"),
             crate::single_line(&call.model_id),
             call.outcome,
@@ -330,7 +316,7 @@ fn render_calls(calls: &[ModelCall]) -> String {
             token(tokens[3]),
         ));
         let (count, sums) = totals
-            .entry((kind(call.kind), call.model_id.as_str()))
+            .entry((call.kind.as_str(), call.model_id.as_str()))
             .or_default();
         *count += 1;
         for (sum, value) in sums.iter_mut().zip(tokens) {
@@ -355,13 +341,6 @@ fn render_calls(calls: &[ModelCall]) -> String {
         lines.push("  none".into());
     }
     lines.join("\n")
-}
-
-fn kind(kind: ModelCallKind) -> &'static str {
-    match kind {
-        ModelCallKind::Reflection => "reflection",
-        ModelCallKind::Consolidation => "consolidation",
-    }
 }
 
 fn token(value: Option<u64>) -> String {

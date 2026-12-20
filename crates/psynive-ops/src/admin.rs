@@ -12,117 +12,74 @@ fn positive_id(id: &str) -> Result<i64> {
         .ok_or_else(|| USAGE.into())
 }
 
-pub fn command(mut args: impl Iterator<Item = String>) -> Result<String> {
-    let action = args.next().ok_or(USAGE)?;
-    let mut home = None;
-    let mut id = None;
-    let mut partner = None;
-    let mut version = None;
-    let mut operation = None;
-    while let Some(arg) = args.next() {
-        let mut next = |allow_flag: bool| {
-            args.next()
-                .filter(|s| !s.is_empty() && (allow_flag || !s.starts_with("--")))
-                .ok_or(USAGE)
+#[cfg(test)]
+pub(super) fn command(args: impl Iterator<Item = String>) -> Result<String> {
+    run(&crate::test_args("admin", args)?)
+}
+
+pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
+    let (action, args) = matches.subcommand().ok_or(USAGE)?;
+    if action == "ls" {
+        let partner = crate::cli::required(args, "partner")?;
+        let target = crate::Target::from_args(args)?;
+        return match target.open()?.operate(|sdk| ls(sdk, partner)) {
+            Err(psynive_core::Error::Invalid("partner_id")) => Err(USAGE.into()),
+            result => Ok(result?),
         };
-        match arg.as_str() {
-            flag if flag.starts_with("--") => {
-                let (name, value) = crate::option(flag, &mut args)?;
-                match name {
-                    "--home" if home.is_none() => home = Some(value),
-                    "--persona" if id.is_none() => id = Some(value),
-                    "--partner" if partner.is_none() => partner = Some(value),
-                    "--version" if version.is_none() => {
-                        version = Some(value.parse::<u64>().map_err(|_| USAGE)?)
-                    }
-                    _ => return Err(USAGE.into()),
-                }
-            }
-            _ if operation.is_none() => {
-                let (change, command_args) = match arg.as_str() {
-                    "delete-belief" => {
-                        let id = next(false)?;
-                        (
-                            AdminChange::DeleteBelief {
-                                belief_id: BeliefId(positive_id(&id)?),
-                            },
-                            format!("{arg} {}", shell_arg(&id)),
-                        )
-                    }
-                    "remove-support" => {
-                        let id = next(false)?;
-                        let trace = next(false)?;
-                        (
-                            AdminChange::RemoveSupport {
-                                belief_id: BeliefId(positive_id(&id)?),
-                                trace_id: TraceId(positive_id(&trace)?),
-                            },
-                            format!("{arg} {} {}", shell_arg(&id), shell_arg(&trace)),
-                        )
-                    }
-                    "remove-counter" => {
-                        let id = next(false)?;
-                        let trace = next(false)?;
-                        (
-                            AdminChange::RemoveCounter {
-                                belief_id: BeliefId(positive_id(&id)?),
-                                trace_id: TraceId(positive_id(&trace)?),
-                            },
-                            format!("{arg} {} {}", shell_arg(&id), shell_arg(&trace)),
-                        )
-                    }
-                    "remove-replacement" => {
-                        let id = next(false)?;
-                        (
-                            AdminChange::RemoveReplacement {
-                                belief_id: BeliefId(positive_id(&id)?),
-                            },
-                            format!("{arg} {}", shell_arg(&id)),
-                        )
-                    }
-                    "remove-exception" => {
-                        let id = next(false)?;
-                        (
-                            AdminChange::RemoveException {
-                                belief_id: BeliefId(positive_id(&id)?),
-                            },
-                            format!("{arg} {}", shell_arg(&id)),
-                        )
-                    }
-                    "remove-value-evidence" => {
-                        let id = next(true)?;
-                        let trace = next(false)?;
-                        (
-                            AdminChange::RemoveValueEvidence {
-                                value_id: id.clone(),
-                                trace_id: TraceId(positive_id(&trace)?),
-                            },
-                            format!("{arg} {} {}", shell_arg(&id), shell_arg(&trace)),
-                        )
-                    }
-                    "reset-value" => {
-                        let id = next(true)?;
-                        let cmd = format!("{arg} {}", shell_arg(&id));
-                        (AdminChange::ResetValue { value_id: id }, cmd)
-                    }
-                    _ => return Err(USAGE.into()),
-                };
-                operation = Some((change, command_args));
-            }
-            _ => return Err(USAGE.into()),
-        }
     }
-    let target = crate::Target::resolve(home, id)?;
-    let (change, operation) = match (action.as_str(), partner, version, operation) {
-        ("ls", Some(partner), None, None) => {
-            return match target.open()?.operate(|sdk| ls(sdk, &partner)) {
-                Err(psynive_core::Error::Invalid("partner_id")) => Err(USAGE.into()),
-                result => Ok(result?),
-            };
-        }
-        ("preview", None, None, Some(op)) | ("apply", None, Some(_), Some(op)) => op,
+    let version = if action == "apply" {
+        Some(
+            crate::cli::required(args, "version")?
+                .parse::<u64>()
+                .map_err(|_| USAGE)?,
+        )
+    } else {
+        None
+    };
+    let name = crate::cli::required(args, "operation")?;
+    let id = crate::cli::required(args, "id")?;
+    let trace = args.get_one::<String>("trace_id");
+    // Keep the operation and its positional arguments contiguous.
+    let index = args.index_of("operation").ok_or(USAGE)?;
+    if id.is_empty()
+        || args.index_of("id") != Some(index + 1)
+        || args.index_of("trace_id").is_some_and(|i| i != index + 2)
+    {
+        return Err(USAGE.into());
+    }
+    let belief = || positive_id(id).map(BeliefId);
+    let change = match (name, trace) {
+        ("delete-belief", None) => AdminChange::DeleteBelief {
+            belief_id: belief()?,
+        },
+        ("remove-support", Some(trace)) => AdminChange::RemoveSupport {
+            belief_id: belief()?,
+            trace_id: TraceId(positive_id(trace)?),
+        },
+        ("remove-counter", Some(trace)) => AdminChange::RemoveCounter {
+            belief_id: belief()?,
+            trace_id: TraceId(positive_id(trace)?),
+        },
+        ("remove-replacement", None) => AdminChange::RemoveReplacement {
+            belief_id: belief()?,
+        },
+        ("remove-exception", None) => AdminChange::RemoveException {
+            belief_id: belief()?,
+        },
+        ("remove-value-evidence", Some(trace)) => AdminChange::RemoveValueEvidence {
+            value_id: id.to_owned(),
+            trace_id: TraceId(positive_id(trace)?),
+        },
+        ("reset-value", None) => AdminChange::ResetValue {
+            value_id: id.to_owned(),
+        },
         _ => return Err(USAGE.into()),
     };
+    let operation = match trace {
+        Some(trace) => format!("{name} {} {}", shell_arg(id), shell_arg(trace)),
+        None => format!("{name} {}", shell_arg(id)),
+    };
+    let target = crate::Target::from_args(args)?;
     let preview_args = version.is_none().then(|| target.args()).transpose()?;
     let outcome = target.open()?.operate(|sdk| match version {
         Some(v) => sdk.apply_admin_change(&change, v),

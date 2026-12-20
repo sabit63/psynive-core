@@ -408,3 +408,63 @@ fn argument_errors_only_name_known_commands_and_options() {
         );
     }
 }
+
+#[test]
+fn background_add_wakes_only_after_success_and_ignores_wake_errors() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home with spaces");
+    let bin = root.path().join("fake mcp");
+    let log = root.path().join("args");
+    let docs = root.path().join("backgrounds.json");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+printf '%s\n' "$@" >> "$WAKE_LOG"
+echo ignored
+echo ignored >&2
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(CLI)
+            .env("PSYNIVE_HOME", &home)
+            .env("PSYNIVE_MCP_BIN", &bin)
+            .env("WAKE_LOG", &log)
+            .args(args)
+            .args(["--persona", "aoi"])
+            .output()
+            .unwrap()
+    };
+    let seed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../psynive-verify/scripts/seed.json"
+    );
+    assert!(invoke(&["create", "--seed", seed]).status.success());
+    let add = || invoke(&["background", "add", "--backgrounds", docs.to_str().unwrap()]);
+    assert!(!add().status.success());
+    assert!(!log.exists());
+    fs::write(&docs, r#"[{"text":"background"}]"#).unwrap();
+    let output = add();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty());
+    assert!(
+        !String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("ignored")
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        format!("worker\nwake\n--persona\naoi\n--home\n{}\n", home.display())
+    );
+
+    fs::write(&bin, "#!/bin/sh\nexec sleep 15\n").unwrap();
+    let start = std::time::Instant::now();
+    assert!(add().status.success());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    fs::remove_file(&bin).unwrap();
+    assert!(add().status.success());
+}

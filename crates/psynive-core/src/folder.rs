@@ -72,6 +72,14 @@ impl Persona {
         &self.dir
     }
 
+    // Vector lease maintenance must work while a conversation holds memory.db.
+    pub(crate) fn with_lease_db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let _guard = shared_lock(&self.dir)?;
+        let db =
+            Connection::open_with_flags(database(&self.dir)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        f(&db)
+    }
+
     /// Holds the memory store lock only for this operation.
     pub fn operate<T>(&self, f: impl FnOnce(&Psynive) -> Result<T>) -> Result<T> {
         f(&open_existing(&self.dir)?)
@@ -315,10 +323,15 @@ fn inspect_database<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) 
 }
 
 fn lease(db: &Connection) -> Result<Option<LearningLeaseInfo>> {
-    if !db.table_exists(None, "learning_lease")? {
-        return Ok(None);
+    if db.table_exists(None, "learning_lease")?
+        && let Some(info) = Psynive::read_active_lease(db)?
+    {
+        return Ok(Some(info));
     }
-    Psynive::read_active_lease(db)
+    if db.table_exists(None, "vector_lease")? {
+        return Psynive::active_vector_lease(db);
+    }
+    Ok(None)
 }
 
 fn corrupt(code: Option<ErrorCode>) -> bool {
@@ -502,7 +515,7 @@ impl Persona {
             let sdk = Psynive::open_existing(&dir)?;
             // Recheck after acquiring memory.db in case a worker just finished preparation.
             if !options.force {
-                if sdk.active_lease()?.is_some() {
+                if lease(&sdk.db)?.is_some() {
                     return Err(Error::Leased);
                 }
                 check_knowledge_leases(&sdk.memory, cancel)?;

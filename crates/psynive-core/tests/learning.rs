@@ -87,6 +87,7 @@ impl ReflectionGenerator for ContendedGenerator {
         held.recv().unwrap();
         assert!(matches!(Psynive::open(self.persona.dir()), Err(e) if e.is_in_use()));
         let text = match self.kind {
+            ModelCallKind::Vector => unreachable!(),
             ModelCallKind::Reflection => {
                 // Cancellation after a reply is available must not interrupt commit retries.
                 cancel.cancel();
@@ -111,6 +112,7 @@ fn learner_for(persona: &Persona, kind: ModelCallKind) -> (Learner, Arc<AtomicUs
     });
     fs::write(persona.dir().join("models.json"), settings.to_string()).unwrap();
     let job = match kind {
+        ModelCallKind::Vector => unreachable!(),
         ModelCallKind::Reflection => Learning::Reflection,
         ModelCallKind::Consolidation => Learning::Consolidation,
     };
@@ -320,7 +322,12 @@ impl Embedder for BlockingEmbedder {
     }
 }
 
-fn blocked_vector_step(persona: &Persona) -> (EmbedReply, mpsc::Receiver<Result<LearnStep>>) {
+fn start_vector_step(
+    persona: &Persona,
+) -> (
+    mpsc::Receiver<EmbedReply>,
+    mpsc::Receiver<Result<LearnStep>>,
+) {
     let settings = serde_json::json!({
         "vector": {
             "enabled": true, "url": "http://127.0.0.1/v1", "model": "test",
@@ -342,6 +349,11 @@ fn blocked_vector_step(persona: &Persona) -> (EmbedReply, mpsc::Receiver<Result<
     learner.test_embedder = Some(Box::new(BlockingEmbedder(started)));
     let (done, result) = mpsc::channel();
     thread::spawn(move || done.send(learner.step(&Cancel::new())).unwrap());
+    (call, result)
+}
+
+fn blocked_vector_step(persona: &Persona) -> (EmbedReply, mpsc::Receiver<Result<LearnStep>>) {
+    let (call, result) = start_vector_step(persona);
     // Dropping the receiver after the first call makes any re-embedding fail.
     (call.recv_timeout(Duration::from_secs(5)).unwrap(), result)
 }
@@ -396,6 +408,12 @@ fn vector_api_failure_returns_while_another_handle_holds_memory() {
     reply.send(Err(error)).unwrap();
     let report = vector_report(result);
     assert_eq!(report.api_error, Some(error));
+    assert!(
+        Persona::preview(&home, "aoi")
+            .unwrap()
+            .active_lease
+            .is_none()
+    );
     assert_eq!(report.saved, 0);
     drop(held);
 }
@@ -899,5 +917,196 @@ fn knowledge_cancellation_after_invalid_reply_commits_without_calling_again() {
     assert_eq!(
         report.outcome,
         Some(LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse))
+    );
+}
+
+#[test]
+fn reflection_exclusions_skip_the_oldest_partner_without_marking_it() {
+    let (_root, home, sdk) = setup_persona();
+    let cancel = Cancel::new();
+    let alice = sdk.record_utterance(&utterance("alice"), &cancel).unwrap();
+    let bob = sdk.record_utterance(&utterance("bob"), &cancel).unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (learner, calls) = learner_for(&persona, ModelCallKind::Reflection);
+    let LearnStep::Reflection(run) = learner
+        .step_excluding_partners(&cancel, NonZeroU32::MIN, &["alice"])
+        .unwrap()
+    else {
+        panic!("expected Bob's reflection")
+    };
+    assert_eq!(run.partner_id, "bob");
+    assert_eq!(run.targets, [bob.trace_id]);
+    assert!(matches!(
+        learner
+            .step_excluding_partners(&Cancel::new(), NonZeroU32::MIN, &["alice"])
+            .unwrap(),
+        LearnStep::Idle
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let sdk = Psynive::open(persona.dir()).unwrap();
+    assert_eq!(sdk.list_traces("alice").unwrap(), [alice]);
+    assert!(sdk.list_traces("bob").unwrap()[0].reviewed_at.is_some());
+    let status = sdk.reflection_status().unwrap();
+    assert_eq!(status.pending_traces, 1);
+    assert!(
+        status.failures.is_empty()
+            && status.too_large.is_empty()
+            && status.input_rejected.is_empty()
+    );
+    assert!(status.lease.is_none());
+}
+
+#[test]
+fn vector_lease_blocks_other_embeddings_and_removal_but_allows_reflection() {
+    let (_root, home, sdk) = setup_persona();
+    let cancel = Cancel::new();
+    sdk.record_utterance(&utterance("alice"), &cancel).unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (reply, result) = blocked_vector_step(&persona);
+    let info = Persona::preview(&home, "aoi")
+        .unwrap()
+        .active_lease
+        .unwrap();
+    assert_eq!(info.kind, ModelCallKind::Vector);
+    for partner_id in ["alice", "bob"] {
+        let mut other = persona
+            .learner(Learning::Vector { partner_id }, &|_| None)
+            .unwrap()
+            .unwrap();
+        let (started, receiver) = mpsc::sync_channel(0);
+        drop(receiver);
+        other.test_embedder = Some(Box::new(BlockingEmbedder(started)));
+        assert!(matches!(other.step(&cancel).unwrap(),
+            LearnStep::Leased { kind: ModelCallKind::Vector, expires_at } if expires_at == info.expires_at));
+    }
+    assert!(matches!(
+        Persona::delete(&home, "aoi", false),
+        Err(Error::Leased)
+    ));
+    for drop_backgrounds in [false, true] {
+        let options = crate::ResetOptions {
+            drop_backgrounds,
+            force: false,
+        };
+        assert!(matches!(
+            Persona::reset(&home, "aoi", options, &cancel),
+            Err(Error::Leased)
+        ));
+    }
+    let AcquireReflection::Acquired(lease) = persona
+        .operate(|sdk| sdk.acquire_reflection_lease(u32::MAX, Duration::from_secs(60), &cancel))
+        .unwrap()
+    else {
+        panic!("reflection should be independent")
+    };
+    persona
+        .operate(|sdk| sdk.commit_reflection_lease(&lease, LeaseOutcome::Aborted, ""))
+        .unwrap();
+    reply.send(Ok(())).unwrap();
+    assert_eq!(vector_report(result).saved, 1);
+    assert!(
+        Persona::preview(&home, "aoi")
+            .unwrap()
+            .active_lease
+            .is_none()
+    );
+}
+
+#[test]
+fn cancelled_embedding_releases_its_lease() {
+    let (_root, home, sdk) = setup_persona();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (reply, result) = blocked_vector_step(&persona);
+    reply
+        .send(Err(ApiError::new(ApiErrorKind::Cancelled)))
+        .unwrap();
+    assert!(matches!(
+        result.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+    assert!(
+        Persona::preview(&home, "aoi")
+            .unwrap()
+            .active_lease
+            .is_none()
+    );
+}
+
+#[test]
+fn expired_vector_worker_cannot_commit_or_release_a_replacement_lease() {
+    let (_root, home, sdk) = setup_persona();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (old_reply, old_result) = blocked_vector_step(&persona);
+    persona
+        .with_lease_db(|db| {
+            db.execute("UPDATE vector_lease SET expires_at = 0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let (new_reply, new_result) = blocked_vector_step(&persona);
+    old_reply.send(Ok(())).unwrap();
+    assert!(matches!(
+        old_result.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Err(Error::Leased)
+    ));
+    assert_eq!(
+        Persona::preview(&home, "aoi")
+            .unwrap()
+            .active_lease
+            .unwrap()
+            .kind,
+        ModelCallKind::Vector
+    );
+    new_reply.send(Ok(())).unwrap();
+    assert_eq!(vector_report(new_result).saved, 1);
+}
+
+#[test]
+fn vector_probe_renews_the_lease_without_opening_memory() {
+    let (_root, home, sdk) = setup_persona();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (calls, result) = start_vector_step(&persona);
+    let first = calls.recv_timeout(Duration::from_secs(5)).unwrap();
+    let held = Psynive::open(persona.dir()).unwrap();
+    held.db
+        .execute(
+            "UPDATE vector_lease SET expires_at = acquired_at + 30000",
+            [],
+        )
+        .unwrap();
+    first.send(Err(rejection(413))).unwrap();
+    let probe = calls.recv_timeout(Duration::from_secs(5)).unwrap();
+    let lease = Persona::preview(&home, "aoi")
+        .unwrap()
+        .active_lease
+        .unwrap();
+    assert!(lease.expires_at - lease.acquired_at >= 750_000);
+    drop(held);
+    probe.send(Ok(())).unwrap();
+    let LearnStep::Vector(report) = result
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected a probe report")
+    };
+    assert_eq!(report.calls, 2);
+    assert_eq!(report.failed, 1);
+    assert!(
+        Persona::preview(&home, "aoi")
+            .unwrap()
+            .active_lease
+            .is_none()
     );
 }

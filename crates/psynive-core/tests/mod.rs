@@ -860,7 +860,11 @@ fn blocks(items: &[&str]) -> String {
 #[test]
 fn opening_current_v1_with_only_a_probe_table_missing_repairs_it() {
     let (dir, mut sdk) = setup();
-    for table in ["reflection_input_rejected", "reflection_probe"] {
+    for table in [
+        "reflection_input_rejected",
+        "reflection_probe",
+        "vector_lease",
+    ] {
         sdk.db.execute(&format!("DROP TABLE {table}"), []).unwrap();
         drop(sdk);
         sdk = Psynive::open(dir.path()).unwrap();

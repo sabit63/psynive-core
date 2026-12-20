@@ -245,6 +245,7 @@ impl Psynive {
             || !db.column_exists(None, "forgotten_input", "memory_cleaned")?
             || !db.table_exists(None, "reflection_input_rejected")?
             || !db.table_exists(None, "reflection_probe")?
+            || !db.table_exists(None, "vector_lease")?
             || !has_required_indexes(&db)?
         {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

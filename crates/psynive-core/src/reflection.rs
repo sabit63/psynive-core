@@ -292,6 +292,8 @@ pub trait ReflectionGenerator {
 pub enum ModelCallKind {
     Reflection,
     Consolidation,
+    /// Vector leases only. Embeddings are accounted for in VectorReport.
+    Vector,
 }
 
 impl ModelCallKind {
@@ -299,6 +301,7 @@ impl ModelCallKind {
         match self {
             Self::Reflection => "reflection",
             Self::Consolidation => "consolidation",
+            Self::Vector => "vector",
         }
     }
 }
@@ -710,7 +713,7 @@ impl Psynive {
     ) -> Result<Option<ReflectionRun>> {
         self.ensure_unleased()?;
         let Some(prepared) =
-            self.prepare_reflection_step(|| generator.input_limit_bytes(), cancel)?
+            self.prepare_reflection_step(|| generator.input_limit_bytes(), cancel, &[])?
         else {
             return Ok(None);
         };
@@ -761,6 +764,7 @@ impl Psynive {
         &self,
         input_limit_bytes: impl FnOnce() -> u32,
         cancel: &Cancel,
+        excluded_partners: &[&str],
     ) -> Result<Option<PreparedReflection>> {
         let base_version = self.state_version()?;
         let count_failure =
@@ -768,7 +772,7 @@ impl Psynive {
         let seed = self.seed()?;
         cancel.check()?;
         let input_limit_bytes = input_limit_bytes();
-        let batch = self.pending_batch(input_limit_bytes)?;
+        let batch = self.pending_batch(input_limit_bytes, excluded_partners)?;
         let Some(first) = batch.first() else {
             return Ok(None);
         };
@@ -1172,7 +1176,11 @@ impl Psynive {
         Ok(linked)
     }
 
-    fn pending_batch(&self, input_limit_bytes: u32) -> Result<Vec<Trace>> {
+    fn pending_batch(
+        &self,
+        input_limit_bytes: u32,
+        excluded_partners: &[&str],
+    ) -> Result<Vec<Trace>> {
         let mut stmt = self.db.prepare(
             "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
              FROM experience_trace
@@ -1184,14 +1192,18 @@ impl Psynive {
                     SELECT partner_id FROM reflection_failure WHERE failures >= ?
                 ) AND partner_id NOT IN (
                     SELECT partner_id FROM reflection_too_large WHERE required_bytes > ?
-                )
+                ) AND partner_id NOT IN (SELECT value FROM json_each(?))
                 ORDER BY occurred_at, trace_id LIMIT 1
              )
              ORDER BY occurred_at, trace_id LIMIT 20",
         )?;
         Ok(stmt
             .query_map(
-                rusqlite::params![REFLECTION_FAILURE_LIMIT, input_limit_bytes],
+                rusqlite::params![
+                    REFLECTION_FAILURE_LIMIT,
+                    input_limit_bytes,
+                    serde_json::to_string(excluded_partners)?
+                ],
                 read_trace,
             )?
             .collect::<rusqlite::Result<_>>()?)
