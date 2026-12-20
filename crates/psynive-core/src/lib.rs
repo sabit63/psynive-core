@@ -37,7 +37,8 @@ pub use consolidation::{
     ConsolidationResult, ConsolidationRun,
 };
 pub use context::{
-    Background, ContextBelief, Message, TurnContext, TurnContextInput, VectorReport,
+    Background, ContextBelief, EarlierSelection, Message, TurnContext, TurnContextInput,
+    VectorReport,
 };
 pub use conversation::{
     Confirmation, Conversation, KnowledgeSearch, MemoryFind, MemorySearch, Turn, TurnMessage, fence,

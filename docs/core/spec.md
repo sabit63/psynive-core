@@ -147,11 +147,13 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 |---|---|
 | `seed` | 開いたときの `Seed` を参照する |
 | `load_embedding` | Seed を照合し、`models.json` の `vector` 節から任意の `HttpEmbedding` を組み立てる（`memory.db` の排他は取らない。ファイル不在、`null`、`enabled: false` は `None`） |
-| `set_belief_budget` | `turn` 系と `prepare_context` で渡す文字予算を設定する（既定は `None`） |
+| `set_belief_budget` | `turn` 系と `prepare_context` 系で渡す文字予算を設定する（既定は `None`） |
 | `turn` | 相手の発言を保存し、`Turn` にそれを問いにした `context`（`TurnContext`）と保存したか（`saved`）を返す。文字予算は設定値を使い、類似度の下限と `Embedding` は渡さない |
 | `turn_with_dedupe_key` | `turn` と同じ処理に、任意の重複防止のキーを渡せる。発言の保存後に文脈の取得に失敗しても、同じキー（`dedupe_key`）、発言（`message`）、時刻（`now`）で再試行すれば発言と痕跡は重複しない。同じキーで発言か時刻を変えると、記憶の側が `Conflict` を返す |
 | `turn_with_options` | `turn_with_dedupe_key` に、任意の `Embedding` も渡せる |
+| `turn_with_selection` | `turn_with_options` に、前の会話から原文を選ぶ `select` も渡せる。`Turn` と `select` の出力を返す（5.6） |
 | `prepare_context` | 新しいターンを始め、相手の発言を保存せずに、設定した文字予算と任意の `Embedding` で `TurnContext` だけを返す |
+| `prepare_context_with_selection` | `prepare_context` にも同じ `select` を渡せる。`TurnContext` と `select` の出力を返す（5.6） |
 | `commit_turn` | 発言と応答をそれぞれ `TurnMessage`（本文、時刻、任意の `dedupe_key`）で受ける。両方を検証し、各 DB を 1 回だけ開いて保存する。保存停止中は書き込まずに偽を返す |
 | `record_utterance` | 保存の停止を解除せず、相手の発言だけを任意の `dedupe_key` 付きで保存し、保存したかを返す |
 | `reply`、`reply_with_dedupe_key` | 人格の応答を任意の `dedupe_key` 付きで保存し、保存したかを返す。発言と応答は同じ相手の Scope を共有するため、別のキーを渡す。同じキーで本文か時刻を変えると `Conflict` を返す |
@@ -177,12 +179,12 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 **確認札。** 札は、原文の ID の集合と、下見の照合用の `check` に結ぶ。発行から 0 ミリ秒以上 3,600,000 ミリ秒未満に 1 回限り使える。札と対象と期限が合えば、消す前に使い切る。次の下見と取りやめでも失効する。札が無効なら `InvalidConfirmation`、消える範囲が変われば何も消さずに `ForgetChanged` を返す。途中で失敗したら、後片付けを試みてから `ForgetFailed` を返す。札は同意の証明ではない。相手に確かめるのは、ホストである。
 
-**保存を止める範囲。** 候補を探すか下見をしてから、実行の成功か取りやめのあとの次の `turn` 系または `prepare_context` までは、次のとおりにする。保存してから消すと、中断したときに、忘却の頼みの文が残るためである。
+**保存を止める範囲。** 候補を探すか下見をしてから、実行の成功か取りやめのあとの次の `turn` 系または `prepare_context` 系までは、次のとおりにする。保存してから消すと、中断したときに、忘却の頼みの文が残るためである。`select` は保存を止めている間も呼ぶ。
 
 | 入口 | 忘却の途中 | 実行の成功か取りやめのあと |
 |---|---|---|
-| `turn`、`turn_with_dedupe_key`、`turn_with_options` | 文脈だけを返し、発言を保存しない | 保存を戻し、発言を保存する |
-| `prepare_context` | 文脈だけを返す | 保存を戻し、文脈だけを返す |
+| `turn` 系 | 発言を保存せずに文脈を返す | 保存を戻し、発言を保存する |
+| `prepare_context` 系 | 文脈を返す | 保存を戻し、文脈を返す |
 | `commit_turn`、`record_utterance`、`reply`、`reply_with_dedupe_key` | 保存しない | 同じ |
 | `remember` | `ForgetActive` | `ForgetEnding` |
 | `search_memories`、`find_memories`、`find_memories_more`、`memory_context`、`search_knowledge` | 読取りのみ（保存の状態や忘却候補を変えない） | 同じ |
@@ -202,6 +204,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 相手の発言 | `record_utterance` | `UtteranceInput` の原文を保存し、対応する `Trace` を返す |
 | 人格の応答 | `record_turn` | `TurnInput` の原文を保存し、`InputId` を返す。痕跡は作らない |
 | 応答の材料 | `prepare_turn_context` | 相手、会話、問い、任意の文字予算と類似度の下限、任意の `Embedding` を受け、`TurnContext` を返す |
+| 応答の材料 | `prepare_turn_context_with_selection` | `prepare_turn_context` に、前の会話から原文を選ぶ `select` も渡せる。`TurnContext` と `select` の出力を返す（5.6） |
 | 相手の ID の検査 | `Psynive::validate_partner_id` | DB を開かずに、ID が英小文字・数字・`_`・`-` の 1〜40 文字かを調べる。登録の有無は問わない |
 | 相手の一覧 | `Psynive::list_partners` | `persona.db` の登録と `memory.db` の `partner-X`、`notes-X`、`background-X` から相手の ID を集め、重複を除いて昇順で返す。共通の背景や内部用の Scope は除く。会話のない相手も含み、相手・会話・Scope を新たに作らない |
 | 会話の有無 | `session_exists` | 相手と会話の ID の会話が保存されているかを、相手と会話を登録せずに返す |
@@ -438,6 +441,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 **直近の会話と検索。** 直近の会話、語の一致と意味の検索結果、考えに添える発言には、その相手の出所の記録があり、忘却されていない原文だけを使う。指定の会話で、相手の発言のうち、痕跡の発言時刻が最新のものを起点とする。同時刻なら、痕跡の ID が大きい方を取る。起点と、その前 20 件、後ろ 50 件までを読む。起点がなければ、`recent` は空である。
 
 `earlier` は、5.9 の「会話を選ぶ」の手順 4 と同じ規則で選ぶ。ただし、処理済みかを問わず、指定の会話の最初の痕跡より前から選ぶ。まだ痕跡がなければ、その相手の全痕跡から選ぶ。指定の会話は除く。選んだ発言と添える応答は、同じ原文をまとめ、発言時刻の古い順に並べる。同時刻なら内省の並びを保つ。文字予算で `recent` と `earlier` は縮めない。
+
+`prepare_turn_context_with_selection`、`Conversation::prepare_context_with_selection`、`Conversation::turn_with_selection` は、`earlier` の候補を古い順に `select` に渡す。`EarlierSelection.included` に ID がある候補だけを `earlier` に残し、`output` を結果と一緒に返す。`memories` と `said` からは、`recent` と選択後の `earlier` にある原文を除く。外した原文が `said` に入れば、その本文も文字予算に含める。
 
 会話用の Scope があり、問いに空白以外の文字があれば、その相手の会話用の Scope 全体から、原文を最大 20 件検索する。上の条件に合わないものと、`recent` か `earlier` にあるものを除き、検索の順に 5 件まで返す。検索しなければ、`semantic` は `NotRequested` である。会話の埋め込みを許した `Embedding` を渡すと意味でも検索し、それ以外は語の一致だけで検索する。原文の Vector は `run_vector_step` で作る。会話と背景の検索では、問いの Vector を使い回せるときは使い回す。類似度の下限は 5.8.1 による。
 

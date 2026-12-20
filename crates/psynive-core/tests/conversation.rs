@@ -55,6 +55,88 @@ fn turns_share_context_and_suppress_only_the_latest_duplicate_note() {
 }
 
 #[test]
+fn selection_returns_caller_output_for_prepared_and_saved_turns() {
+    let (dir, mut previous, c) = start();
+    previous.turn("darjeeling", 1, &c).unwrap();
+    let home = Home::resolve(Some(dir.path())).unwrap();
+    let mut chat = Conversation::open(&home, "aoi", "alice", "next").unwrap();
+
+    let (ctx, text) = chat
+        .prepare_context_with_selection("darjeeling", None, &c, |candidates| EarlierSelection {
+            included: [candidates[0].input_id].into(),
+            output: candidates[0].text.clone(),
+        })
+        .unwrap();
+    assert_eq!(text, "darjeeling");
+    assert_eq!(ctx.earlier[0].text, text);
+    assert!(ctx.recent.is_empty() && ctx.memories.is_empty());
+
+    let (turn, id) = chat
+        .turn_with_selection("darjeeling", 2, Some("key"), None, &c, |candidates| {
+            EarlierSelection {
+                included: Default::default(),
+                output: candidates[0].input_id,
+            }
+        })
+        .unwrap();
+    assert!(turn.saved);
+    assert_eq!(turn.context.recent.len(), 1);
+    assert!(turn.context.earlier.is_empty());
+    assert_eq!(id, ctx.earlier[0].input_id);
+    assert_eq!(turn.context.memories[0].input_id, id);
+
+    assert!(matches!(
+        chat.turn_with_selection::<()>("changed", 2, Some("key"), None, &c, |_| {
+            panic!("selection ran after a save conflict")
+        }),
+        Err(Error::Memory(memnive_core::Error::Conflict))
+    ));
+}
+
+#[test]
+fn selection_during_forgetting_sees_only_surviving_earlier_messages() {
+    let (dir, mut previous, c) = start();
+    let forgotten = previous.turn("remove", 1, &c).unwrap().context.recent[0].input_id;
+    previous.turn("keep", 2, &c).unwrap();
+    let home = Home::resolve(Some(dir.path())).unwrap();
+    let mut chat = Conversation::open(&home, "aoi", "alice", "next").unwrap();
+    assert!(search(&mut chat, &c).contains(&forgotten));
+    let token = chat.forget_preview(&[forgotten], 3, &c).unwrap().token;
+    chat.forget_execute(&[forgotten], &token, 4, &c).unwrap();
+
+    chat.begin_search();
+    let (turn, candidates) = chat
+        .turn_with_selection("forget", 5, None, None, &c, |messages| EarlierSelection {
+            included: Default::default(),
+            output: messages.iter().map(|m| m.text.clone()).collect::<Vec<_>>(),
+        })
+        .unwrap();
+    assert!(!turn.saved);
+    assert_eq!(candidates, ["keep"]);
+}
+
+#[test]
+fn selection_honors_cancellation_without_a_query_or_conversation() {
+    let (_dir, _home, sdk) = setup_persona();
+    let c = Cancel::new();
+    let input = TurnContextInput {
+        partner_id: "alice".into(),
+        session_id: "session".into(),
+        query: String::new(),
+        belief_budget: None,
+        min_similarity: None,
+    };
+    let result = sdk.prepare_turn_context_with_selection(&input, None, &c, |candidates| {
+        c.cancel();
+        EarlierSelection::all(candidates)
+    });
+    assert!(matches!(
+        result,
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+}
+
+#[test]
 fn keyed_retry_after_context_failure_reuses_utterance_and_trace() {
     let (_dir, mut chat, c) = start();
     // Make the belief unreadable during context preparation, after the trace commits.

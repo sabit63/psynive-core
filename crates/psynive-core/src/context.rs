@@ -122,6 +122,24 @@ pub struct TurnContextInput {
     pub min_similarity: Option<f64>,
 }
 
+/// Selected earlier messages to keep in reply context, paired with caller-defined output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlierSelection<T> {
+    /// IDs outside the supplied candidates are ignored.
+    pub included: HashSet<InputId>,
+    /// Returned alongside the prepared context.
+    pub output: T,
+}
+
+impl EarlierSelection<()> {
+    pub(crate) fn all(candidates: &[Message]) -> Self {
+        Self {
+            included: candidates.iter().map(|m| m.input_id).collect(),
+            output: (),
+        }
+    }
+}
+
 /// Materials for the host to use when composing a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnContext {
@@ -272,6 +290,28 @@ impl Psynive {
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<TurnContext> {
+        self.prepare_turn_context_with_selection(input, embedding, cancel, EarlierSelection::all)
+            .map(|(context, ())| context)
+    }
+
+    /// Prepares reply context and returns the caller's output alongside it.
+    ///
+    /// `select` receives earlier messages in chronological order, or an empty
+    /// slice if there is no conversation scope. Messages omitted from `earlier`
+    /// remain eligible for `memories` and belief evidence (`said`). The text of
+    /// any additional `said` messages counts toward `belief_budget`.
+    ///
+    /// `select` runs at most once per call while the persona database is open.
+    /// Keep it fast and avoid external I/O or reopening the same persona.
+    /// If an earlier step fails, `select` is skipped. Avoid side effects because
+    /// retrying the call may run `select` again.
+    pub fn prepare_turn_context_with_selection<T>(
+        &self,
+        input: &TurnContextInput,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+        select: impl FnOnce(&[Message]) -> EarlierSelection<T>,
+    ) -> Result<(TurnContext, T)> {
         let persona = self.seed()?.into_persona(self, |v| ContextValue {
             statement: v.statement,
             rigidity: v.rigidity,
@@ -348,10 +388,14 @@ impl Psynive {
                 cancel,
             )?;
         }
-        if let Some(scope_id) = scopes.conversation {
+        let output = if let Some(scope_id) = scopes.conversation {
             context.recent = self.recent_messages(scope_id, input, cancel)?;
             context.earlier =
                 self.earlier_messages(scope_id, &input.partner_id, &input.session_id, cancel)?;
+            let selection = select(&context.earlier);
+            context
+                .earlier
+                .retain(|m| selection.included.contains(&m.input_id));
             let included: HashSet<_> = context
                 .recent
                 .iter()
@@ -374,7 +418,11 @@ impl Psynive {
                     cancel,
                 )?;
             }
-        }
+            selection.output
+        } else {
+            select(&[]).output
+        };
+        cancel.check()?;
         if let Some(budget) = input.belief_budget {
             context.apply_belief_budget(
                 budget,
@@ -393,7 +441,7 @@ impl Psynive {
                     .filter(|rule| visible.contains(rule));
             }
         }
-        Ok(context)
+        Ok((context, output))
     }
 
     pub(super) fn background_scopes(

@@ -127,3 +127,96 @@ fn search_and_belief_evidence_skip_both_conversation_windows() {
     assert_eq!(said.len(), 1);
     assert_eq!(said[0].occurred_at, 0);
 }
+
+#[test]
+fn selection_leaves_omitted_messages_available_for_search_and_belief_evidence() {
+    let (_dir, sdk) = setup();
+    let id = shared_belief(&sdk);
+    let omitted = record(&sdk, "alice", "previous", "darjeeling", 90_000_000);
+    let kept = record(&sdk, "alice", "previous", "darjeeling", 90_000_001);
+    let recent = record(&sdk, "alice", "now", "darjeeling", 91_000_000);
+    let ids = [omitted.trace_id, kept.trace_id, recent.trace_id];
+    apply(&sdk, &ids, vec![link(id, &ids, Stance::Support)]);
+
+    let (ctx, output) = sdk
+        .prepare_turn_context_with_selection(
+            &input("alice", "darjeeling"),
+            None,
+            &Cancel::new(),
+            |candidates| {
+                assert!(candidates.iter().any(|m| m.input_id == omitted.input_id));
+                EarlierSelection {
+                    included: candidates
+                        .iter()
+                        .filter(|m| m.input_id != omitted.input_id)
+                        .map(|m| m.input_id)
+                        .collect(),
+                    output: candidates.len(),
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(ctx.earlier.len(), output - 1);
+    assert_eq!(ctx.earlier.last().unwrap().input_id, kept.input_id);
+    assert_eq!(ctx.recent[0].input_id, recent.input_id);
+    assert_eq!(ctx.memories.len(), 1);
+    assert_eq!(ctx.memories[0].input_id, omitted.input_id);
+    let belief = ctx.beliefs.iter().find(|b| b.id == id).unwrap();
+    assert_eq!(belief.said.last().unwrap().input_id, omitted.input_id);
+}
+
+#[test]
+fn selection_ignores_ids_outside_the_candidate_window() {
+    let (_dir, sdk) = setup();
+    let outside = record(&sdk, "alice", "a", "darjeeling", 1);
+    let first = record(&sdk, "alice", "b", "first", 2);
+    let middle = record(&sdk, "alice", "c", "middle", 3);
+    let last = record(&sdk, "alice", "d", "last", 4);
+    let (ctx, ()) = sdk
+        .prepare_turn_context_with_selection(
+            &input("alice", "darjeeling"),
+            None,
+            &Cancel::new(),
+            |candidates| {
+                assert_eq!(
+                    candidates.iter().map(|m| m.input_id).collect::<Vec<_>>(),
+                    [first.input_id, middle.input_id, last.input_id]
+                );
+                EarlierSelection {
+                    included: [last.input_id, outside.input_id, first.input_id].into(),
+                    output: (),
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        ctx.earlier.iter().map(|m| m.input_id).collect::<Vec<_>>(),
+        [first.input_id, last.input_id]
+    );
+    assert_eq!(ctx.memories[0].input_id, outside.input_id);
+}
+
+#[test]
+fn selection_runs_once_without_a_conversation_scope() {
+    let (_dir, sdk) = setup();
+    let mut calls = 0;
+    let (ctx, output) = sdk
+        .prepare_turn_context_with_selection(
+            &input("unknown", "hello"),
+            None,
+            &Cancel::new(),
+            |candidates| {
+                calls += 1;
+                assert!(candidates.is_empty());
+                EarlierSelection {
+                    included: Default::default(),
+                    output: "empty",
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(output, "empty");
+    assert!(ctx.earlier.is_empty());
+    assert_eq!(sdk.scope("unknown").unwrap(), None);
+}

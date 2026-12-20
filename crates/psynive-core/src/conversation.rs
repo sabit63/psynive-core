@@ -1,9 +1,10 @@
 use crate::{
-    ApiError, Cancel, Embedder, Embedding, Error, FindMemoriesInput, ForgetCandidate,
-    ForgetCandidateInput, ForgetCandidates, ForgetCheck, ForgetPreview, ForgetReport, Home,
-    HttpEmbedding, InputId, KnowledgeItem, MemoryItem, MemoryPage, MemoryTargets, ModelsJson,
-    Psynive, Result, SearchKnowledgeInput, SearchMemoriesInput, SearchMemoriesOutput, Seed,
-    TurnContext, TurnContextInput, TurnInput, UtteranceInput, VectorTarget, folder, validate_ids,
+    ApiError, Cancel, EarlierSelection, Embedder, Embedding, Error, FindMemoriesInput,
+    ForgetCandidate, ForgetCandidateInput, ForgetCandidates, ForgetCheck, ForgetPreview,
+    ForgetReport, Home, HttpEmbedding, InputId, KnowledgeItem, MemoryItem, MemoryPage,
+    MemoryTargets, Message, ModelsJson, Psynive, Result, SearchKnowledgeInput, SearchMemoriesInput,
+    SearchMemoriesOutput, Seed, TurnContext, TurnContextInput, TurnInput, UtteranceInput,
+    VectorTarget, folder, validate_ids,
 };
 use memnive_core::{ConversationId, SaveInput, SaveManyOutcome, ScopeId};
 use std::{
@@ -231,6 +232,34 @@ impl Conversation {
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<Turn> {
+        self.turn_with_selection(
+            message,
+            now,
+            dedupe_key,
+            embedding,
+            cancel,
+            EarlierSelection::all,
+        )
+        .map(|(turn, ())| turn)
+    }
+
+    /// Starts a turn like [`Self::turn_with_options`] and returns the selector's output.
+    /// Selection runs during [`Psynive::prepare_turn_context_with_selection`] after
+    /// the utterance is saved or writes are skipped.
+    ///
+    /// `select` runs at most once per call while the persona database is open.
+    /// Keep it fast and avoid external I/O or reopening the same persona.
+    /// If an earlier step fails, `select` is skipped. Avoid side effects because
+    /// retrying the call may run `select` again.
+    pub fn turn_with_selection<T>(
+        &mut self,
+        message: &str,
+        now: i64,
+        dedupe_key: Option<&str>,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+        select: impl FnOnce(&[Message]) -> EarlierSelection<T>,
+    ) -> Result<(Turn, T)> {
         let sdk = self.start_turn(message, cancel)?;
         if self.mode == Mode::Normal && embedding.is_some() {
             crate::validate_distinct_partner(&self.partner, &self.seed.name)?;
@@ -249,8 +278,8 @@ impl Conversation {
             cancel,
             |chat, sdk, embedding| {
                 let saved = chat.save_utterance(sdk, message, now, dedupe_key, cancel)?;
-                let context = chat.context(sdk, message, embedding, cancel)?;
-                Ok(Turn { context, saved })
+                let (context, output) = chat.context(sdk, message, embedding, cancel, select)?;
+                Ok((Turn { context, saved }, output))
             },
         )
     }
@@ -265,6 +294,24 @@ impl Conversation {
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<TurnContext> {
+        self.prepare_context_with_selection(message, embedding, cancel, EarlierSelection::all)
+            .map(|(context, ())| context)
+    }
+
+    /// Starts a turn without saving, selecting earlier messages as in
+    /// [`Psynive::prepare_turn_context_with_selection`] and returning the selector's output.
+    ///
+    /// `select` runs at most once per call while the persona database is open.
+    /// Keep it fast and avoid external I/O or reopening the same persona.
+    /// If an earlier step fails, `select` is skipped. Avoid side effects because
+    /// retrying the call may run `select` again.
+    pub fn prepare_context_with_selection<T>(
+        &mut self,
+        message: &str,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+        select: impl FnOnce(&[Message]) -> EarlierSelection<T>,
+    ) -> Result<(TurnContext, T)> {
         let sdk = self.start_turn(message, cancel)?;
         self.with_embedding(
             sdk,
@@ -272,7 +319,7 @@ impl Conversation {
             MemoryTargets::default(),
             embedding,
             cancel,
-            |chat, sdk, embedding| chat.context(sdk, message, embedding, cancel),
+            |chat, sdk, embedding| chat.context(sdk, message, embedding, cancel, select),
         )
     }
 
@@ -285,13 +332,14 @@ impl Conversation {
         Ok(sdk)
     }
 
-    fn context(
+    fn context<T>(
         &self,
         sdk: &Psynive,
         message: &str,
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
-    ) -> Result<TurnContext> {
+        select: impl FnOnce(&[Message]) -> EarlierSelection<T>,
+    ) -> Result<(TurnContext, T)> {
         let input = TurnContextInput {
             partner_id: self.partner.clone(),
             session_id: self.session.clone(),
@@ -299,7 +347,7 @@ impl Conversation {
             belief_budget: self.belief_budget,
             min_similarity: None,
         };
-        sdk.prepare_turn_context(&input, embedding, cancel)
+        sdk.prepare_turn_context_with_selection(&input, embedding, cancel, select)
     }
 
     // Retry only the open. Repeating the callback could duplicate an unkeyed turn.
