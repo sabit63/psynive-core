@@ -16,16 +16,17 @@
 
 Core では Phase 1 として、`Conversation` の問いの埋め込みと `Learner` の知識抽出中に両 DB を閉じるようにした。発言と応答を 1 回のオープンで保存する `Conversation::commit_turn` も追加した。既存の Hook が使う個別の保存 API も引き続き使える。
 
-Phase 3 では、運用者が外部のスケジューラから `psynive-ops learn run` を起動し、有効な学びの処理を一巡できるようにした（[運用の仕様](../operation/spec.md#22-学び)の 2.2・3.2）。MCP サーバーは学びを起動しない。
+Phase 2 では、`psynive-mcp` に標準入力の専用スレッド化と EOF / キュー上限超過時のキャンセル伝播（`forget` の `execute` / `cancel` は保護）、`memory_read` の `char_budget`（1000〜32000）、および `install` / `doctor` サブコマンドを追加した。
+
+Phase 3 では、運用者が外部のスケジューラから `psynive-ops learn run` を起動して有効な学びを一巡できるようにし（[運用の仕様](../operation/spec.md#22-学び)の 2.2・3.2）、`psynive-mcp hook flush` と `mcp.log` のメタデータ限定競合・遅延メトリクスを追加した。
+
+さらに `psynive` 側へ `crates/psynive-worker` を追加し、人格ごとに 1 プロセスで自動起動・30 秒アイドルで自動終了するオンデマンド一時常駐 Worker を実装した。MCP / Hook の会話サーフェスとは制御専用 IPC で分離したまま、Hook 未送信分の自動再送と設定済み学習（`knowledge` / `vector` / `reflection` / `consolidation`）を自動実行し、前面の対話開始時は実行中の `vector` をキャンセルして DB を譲る。
 
 ## 2. 残タスク
 
 | 項目 | 残っていること |
 | --- | --- |
 | `learn vector` | `memnive-core` で Vector の予約と結果の確定を分け、保存用の埋め込み呼出し中も DB を閉じる |
-| `install` / `doctor` | 現在は手動の MCP・Hook 設定について、導入と設定の診断を支援する |
-| EOF でのキャンセル | 標準入力が閉じたら、処理中の呼出しにもキャンセルを伝える |
-| `charBudget` | 考えの文字数を制限する `--belief-budget` に加え、返す文の文字数を制御する |
-| Worker（条件付き） | 短い DB 操作と `learn run` で運用した結果、常駐処理が必要と分かった場合に検討する |
+| Windows Named Pipe | `crates/psynive-worker` のローカル IPC を Windows の名前付きパイプにも対応させる（現在は Unix のみ） |
 
 将来のチャット基盤で複数ユーザーを受け持つ場合は、通信・認証層で相手ごとの `Conversation` と `Embedding` を解決して `Dispatcher` へ渡す。stdio MCP は引き続き 1 起動 1 人とする。
