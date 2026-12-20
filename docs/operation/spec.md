@@ -192,7 +192,7 @@ psynive-ops learn run --persona aoi --max-steps 4 --deadline-secs 600 --wait-in-
 - 回数の上限は、読んでから呼ぶまでのあいだにほかのプロセスが呼べば、超えうる。記録の漏れ（[Core の仕様](../core/spec.md)の 7）も、数えられない。
 - `reflection` と `consolidation` は、モデルを呼ぶあいだ DB のロックを解放し、人格単位のリース（[Core の仕様](../core/spec.md)の 5.9）で実行権を守る。モデルを呼ぶあいだは MCP サーバー等が対話できる。材料の準備中と結果の確定中は `in_use` になりうる。別のワーカーが有効なリースを保持していれば、`{処理} leased by {種別} until {期限}` を 1 行出して終了する（通常は成功で終わる。実行管理オプションを付けていて直前の回が `Failed` だった場合は失敗で終わる）。測定で使うライブラリの `Hooks` 経由では `models.json` を使わず、内省かまとめの生成器と観測用の関数を渡す。実行管理の 3 オプションとは併用できず、生成中も DB を保持する。有効なリースがあればエラーになる。
 - `knowledge` は背景の仕事を 1 件予約し、両 DB を閉じて生成と入力拒否の確認を行う。開き直して使用量と結果を記録する。確定時の競合ではモデルを呼び直さない（[Core の仕様](../core/spec.md)の 5.8.2）。
-- `vector` は `memnive-core` に予約と確定を分ける API がないため、保存用の埋め込み中も DB のロックを持つ。この間は MCP のツールが `in_use` を返しうる（1）。
+- `vector` は対象を選んでから `persona.db` と `memory.db` を閉じ、保存用の埋め込みを呼び出す。この間も MCP サーバー等が対話できる（対象は予約しないため、Worker と定時 `learn run` を同時実行すると埋め込み呼出しが重複しうる。また、埋め込み中は `delete` / `reset` の使用中・リース検査にはかからず、`reset` 後の確定は `Stale`、`delete` 後は `PersonaMissing` になる）。API 障害や送信の不許可では DB を開き直さない。確定時の `in_use` では埋め込みを呼び直さず、同じ結果の確定を最大 660 秒間再試行する（[Core の仕様](../core/spec.md)の 5.8.1）。
 - リース喪失による却下（`LeaseLost`）は `{処理} rejected (lease lost)` と出す。確定時の `in_use` は Core 内で再試行し（モデルを二重には呼ばない）、待ち切れば失敗で終わる。
 
 ```sh
@@ -431,5 +431,5 @@ WantedBy=timers.target
 ```
 
 - 決めること: 独自のハーネスでいつ学びを回すか。ホストのモデルで回す入口（材料を作り、返答を適用する）は SDK にある（[Core の仕様](../core/spec.md)の 5.4 と 5.9）。
-- `vector` と `knowledge` の API 障害の再試行方針は、共通背景 Scope での競合を踏まえて決める。`vector` の呼出し中の DB 解放は、`memnive-core` が予約と確定を分けられるようになってから対応する。
+- `vector` と `knowledge` の API 障害の再試行方針は、共通背景 Scope での競合を踏まえて決める。
 - 複数ワーカー向けの実行権貸出し（リース）は、人格単位で Core に実装済みである（`reflection` / `consolidation` 共用。同一人格内の複数相手の同時生成は、要るとわかるまで作らない。[Core の設計判断](../core/decisions.md)の 4・6）。

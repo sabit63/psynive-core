@@ -22,11 +22,12 @@ Phase 3 では、運用者が外部のスケジューラから `psynive-ops lear
 
 さらに `psynive` 側へ `crates/psynive-worker` を追加し、人格ごとに 1 プロセスで自動起動・30 秒アイドルで自動終了するオンデマンド一時常駐 Worker を実装した。MCP / Hook の会話サーフェスとは制御専用 IPC で分離したまま、Hook 未送信分の自動再送と設定済み学習（`knowledge` / `vector` / `reflection` / `consolidation`）を自動実行し、前面の対話開始時は実行中の `vector` をキャンセルして DB を譲る。
 
+`learn vector` でも、`Learner` は対象を選んだ後に `persona.db` と `memory.db` を閉じて埋め込む。確定時に対話と競合しても、埋め込みを呼び直さずに確定だけを再試行する。
+
 ## 2. 残タスク
 
 | 項目 | 残っていること |
 | --- | --- |
-| `learn vector` | `memnive-core` で Vector の予約と結果の確定を分け、保存用の埋め込み呼出し中も DB を閉じる |
 | Windows Named Pipe | `crates/psynive-worker` のローカル IPC を Windows の名前付きパイプにも対応させる（現在は Unix のみ） |
 
 将来のチャット基盤で複数ユーザーを受け持つ場合は、通信・認証層で相手ごとの `Conversation` と `Embedding` を解決して `Dispatcher` へ渡す。stdio MCP は引き続き 1 起動 1 人とする。

@@ -1,6 +1,9 @@
 use super::*;
 use crate::tests::{setup_consolidation_persona, setup_persona, utterance};
-use crate::{ApiError, ApiErrorKind, ConsolidationResult, ReflectionReply, ReflectionRequest};
+use crate::{
+    ApiError, ApiErrorKind, ConsolidationResult, Conversation, Embedder, ReflectionReply,
+    ReflectionRequest, TargetId, VectorTarget,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -294,6 +297,182 @@ fn exhausted_commit_wait_is_not_retryable_as_a_step() {
     assert!(!err.is_in_use());
 }
 
+type EmbedReply = mpsc::SyncSender<std::result::Result<(), ApiError>>;
+
+struct BlockingEmbedder(mpsc::SyncSender<EmbedReply>);
+
+impl Embedder for BlockingEmbedder {
+    fn target(&self) -> VectorTarget {
+        VectorTarget {
+            id: TargetId::from_bytes([42; 32]),
+            dimensions: 2,
+            max_chars: 512,
+        }
+    }
+
+    fn embed(&self, texts: &[&str], _: &Cancel) -> std::result::Result<Vec<Vec<f32>>, ApiError> {
+        let (reply, response) = mpsc::sync_channel(0);
+        self.0
+            .send(reply)
+            .expect("unexpected second embedding call");
+        response.recv_timeout(Duration::from_secs(5)).unwrap()?;
+        Ok(vec![vec![1.0, 0.0]; texts.len()])
+    }
+}
+
+fn blocked_vector_step(persona: &Persona) -> (EmbedReply, mpsc::Receiver<Result<LearnStep>>) {
+    let settings = serde_json::json!({
+        "vector": {
+            "enabled": true, "url": "http://127.0.0.1/v1", "model": "test",
+            "dimensions": 2, "max_chars": 512,
+            "materials": {"conversation": true, "background": false}
+        }
+    });
+    fs::write(persona.dir().join("models.json"), settings.to_string()).unwrap();
+    let mut learner = persona
+        .learner(
+            Learning::Vector {
+                partner_id: "alice",
+            },
+            &|_| None,
+        )
+        .unwrap()
+        .unwrap();
+    let (started, call) = mpsc::sync_channel(0);
+    learner.test_embedder = Some(Box::new(BlockingEmbedder(started)));
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || done.send(learner.step(&Cancel::new())).unwrap());
+    // Dropping the receiver after the first call makes any re-embedding fail.
+    (call.recv_timeout(Duration::from_secs(5)).unwrap(), result)
+}
+
+fn vector_report(result: mpsc::Receiver<Result<LearnStep>>) -> VectorReport {
+    let step = result
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let LearnStep::Vector(report) = step else {
+        panic!("expected a vector report, got {step:?}");
+    };
+    assert!(!report.idle);
+    assert_eq!(report.calls, 1);
+    assert_eq!(report.failed, 0);
+    report
+}
+
+#[test]
+fn vector_embedding_allows_conversation_and_retries_only_commit() {
+    let (_root, home, sdk) = setup_persona();
+    let c = Cancel::new();
+    sdk.record_utterance(&utterance("alice"), &c).unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (reply, result) = blocked_vector_step(&persona);
+    let mut chat = Conversation::open(&home, "aoi", "alice", "new").unwrap();
+    chat.prepare_context("hello", None, &c).unwrap();
+
+    let held = Psynive::open(persona.dir()).unwrap();
+    reply.send(Ok(())).unwrap();
+    assert!(matches!(
+        result.recv_timeout(Duration::from_millis(120)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(held);
+    let report = vector_report(result);
+    assert_eq!(report.saved, 1);
+    assert_eq!(report.api_error, None);
+}
+
+#[test]
+fn vector_api_failure_returns_while_another_handle_holds_memory() {
+    let (_root, home, sdk) = setup_persona();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (reply, result) = blocked_vector_step(&persona);
+    let held = Psynive::open(persona.dir()).unwrap();
+    let error = ApiError::new(ApiErrorKind::Timeout);
+    reply.send(Err(error)).unwrap();
+    let report = vector_report(result);
+    assert_eq!(report.api_error, Some(error));
+    assert_eq!(report.saved, 0);
+    drop(held);
+}
+
+#[test]
+fn vector_commit_skips_an_utterance_forgotten_during_embedding() {
+    let (_root, home, sdk) = setup_persona();
+    let c = Cancel::new();
+    let input = sdk.record_utterance(&utterance("alice"), &c).unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (reply, result) = blocked_vector_step(&persona);
+    let forgotten = persona
+        .operate(|sdk| sdk.forget_execute("alice", &[input.input_id], &c))
+        .unwrap();
+    assert_eq!(forgotten.memories, 1);
+    reply.send(Ok(())).unwrap();
+    let report = vector_report(result);
+    assert_eq!(report.saved, 0);
+    assert_eq!(report.api_error, None);
+}
+
+#[test]
+fn deleting_vectors_during_embedding_makes_the_batch_stale() {
+    let (_root, home, sdk) = setup_persona();
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let c = Cancel::new();
+    let (started, call) = mpsc::sync_channel(0);
+    let embedder = BlockingEmbedder(started);
+    let embedding = Embedding {
+        embedder: &embedder,
+        materials: crate::VectorMaterials {
+            conversation: true,
+            background: false,
+        },
+        texts_per_call: 8,
+        min_similarity: None,
+    };
+    let target = embedder.target().id;
+    sdk.record_utterance(&utterance("alice"), &c).unwrap();
+    drop(sdk);
+
+    let run = |delete| {
+        let work = persona
+            .operate(|sdk| sdk.prepare_vector_step("alice", &embedding, &c))
+            .unwrap()
+            .unwrap();
+        let completed = thread::scope(|scope| {
+            let worker = scope.spawn(|| work.embed(&c));
+            let reply = call.recv_timeout(Duration::from_secs(5)).unwrap();
+            if delete {
+                let other = Psynive::open(persona.dir()).unwrap();
+                assert_eq!(other.memory.delete_vectors(target, &c).unwrap(), 1);
+            }
+            reply.send(Ok(())).unwrap();
+            worker.join().unwrap().unwrap()
+        });
+        persona
+            .operate(|sdk| sdk.commit_vector_step(&completed))
+            .unwrap()
+    };
+    use memnive_core::VectorStepOutcome;
+    assert!(matches!(
+        run(false).outcome,
+        VectorStepOutcome::Saved { saved: 1, .. }
+    ));
+    let mut next = utterance("alice");
+    next.dedupe_key = None;
+    next.text = "another message".into();
+    persona
+        .operate(|sdk| sdk.record_utterance(&next, &c))
+        .unwrap();
+    assert_eq!(run(true).outcome, VectorStepOutcome::Stale);
+    let sdk = Psynive::open(persona.dir()).unwrap();
+    assert_eq!(sdk.memory.delete_vectors(target, &c).unwrap(), 0);
+}
+
 #[test]
 fn vector_materials_require_an_object_with_unique_fields() {
     let job = Learning::Vector {
@@ -489,6 +668,7 @@ fn knowledge_learner_with_options(
         job: Job::Knowledge("alice".into(), Box::new(generator), None),
         persona: persona.clone(),
         test_generator: None,
+        test_embedder: None,
         warning: None,
     }
 }

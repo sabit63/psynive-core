@@ -3,8 +3,9 @@ use crate::{
     Error, InputId, MemoryTargets, Psynive, Result, SemanticSearch, validate_id, validate_ids,
 };
 use memnive_core::{
-    ConversationContextInput, Memory, RecordKind, ScopeId, SearchInput, SearchRecord, SearchScope,
-    VectorPolicy, VectorStep, VectorStepOutcome,
+    CompletedVectorStep, ConversationContextInput, Memory, PreparedVectorStep, RecordKind, ScopeId,
+    SearchInput, SearchRecord, SearchScope, VectorPolicy, VectorStepOutcome, VectorStepReport,
+    VectorSubject,
 };
 use rusqlite::OptionalExtension;
 use std::cmp::Reverse;
@@ -40,26 +41,47 @@ pub struct VectorReport {
 }
 
 impl VectorReport {
-    fn from_step(step: VectorStep) -> Self {
-        let mut report = Self {
-            idle: matches!(step, VectorStep::Idle),
+    fn idle() -> Self {
+        Self {
+            idle: true,
             calls: 0,
             saved: 0,
             failed: 0,
             api_error: None,
+        }
+    }
+
+    pub(crate) fn from_report(batch: VectorStepReport) -> Self {
+        let mut report = Self {
+            idle: false,
+            calls: batch.calls,
+            ..Self::idle()
         };
-        if let VectorStep::Ran(batch) = step {
-            report.calls = batch.calls;
-            match batch.outcome {
-                VectorStepOutcome::Saved { saved, marked } => {
-                    report.saved = saved;
-                    report.failed = marked.len();
-                }
-                VectorStepOutcome::ApiFailed(error) => report.api_error = Some(error),
-                VectorStepOutcome::Stale | VectorStepOutcome::NotAdmitted => {}
+        match batch.outcome {
+            VectorStepOutcome::Saved { saved, marked } => {
+                report.saved = saved;
+                report.failed = marked.len();
             }
+            VectorStepOutcome::ApiFailed(error) => report.api_error = Some(error),
+            VectorStepOutcome::Stale | VectorStepOutcome::NotAdmitted => {}
         }
         report
+    }
+}
+
+pub(crate) struct VectorWork<'a> {
+    prepared: PreparedVectorStep,
+    embedder: &'a dyn crate::Embedder,
+    conversation: Option<ScopeId>,
+}
+
+impl VectorWork<'_> {
+    pub(crate) fn embed(self, cancel: &Cancel) -> Result<CompletedVectorStep> {
+        // Selection already excludes disallowed scopes. Only background scopes
+        // may supply claims and entities.
+        let admit =
+            |scope, subject| subject == VectorSubject::Memory || Some(scope) != self.conversation;
+        Ok(self.prepared.embed(self.embedder, &admit, cancel)?)
     }
 }
 
@@ -411,28 +433,55 @@ impl Psynive {
         embedding: &Embedding<'_>,
         cancel: &Cancel,
     ) -> Result<VectorReport> {
+        let Some(work) = self.prepare_vector_step(partner_id, embedding, cancel)? else {
+            return Ok(VectorReport::idle());
+        };
+        let completed = work.embed(cancel)?;
+        self.commit_vector_step(&completed)
+            .map(VectorReport::from_report)
+    }
+
+    pub(crate) fn prepare_vector_step<'a>(
+        &self,
+        partner_id: &str,
+        embedding: &Embedding<'a>,
+        cancel: &Cancel,
+    ) -> Result<Option<VectorWork<'a>>> {
         validate_id("partner_id", partner_id)?;
         self.finish_forgetting(partner_id, cancel)?;
-        let mut scopes = Vec::new();
-        if embedding.materials.conversation {
-            scopes.extend(self.scope(partner_id)?);
-        }
+        let conversation = if embedding.materials.conversation {
+            self.scope(partner_id)?
+        } else {
+            None
+        };
+        let mut scopes = Vec::from_iter(conversation);
         if embedding.materials.background {
             scopes.extend(self.background_scopes(partner_id, cancel)?.into_keys());
         }
         if scopes.is_empty() {
-            return Ok(VectorReport::from_step(VectorStep::Idle));
+            return Ok(None);
         }
-        Ok(VectorReport::from_step(self.memory.run_vector_step(
+        let prepared = self.memory.prepare_vector_step(
             &scopes,
-            embedding.embedder,
-            &|_, _| true,
+            &embedding.embedder.target(),
             &VectorPolicy {
                 texts_per_call: embedding.texts_per_call,
                 ..Default::default()
             },
             cancel,
-        )?))
+        )?;
+        Ok(prepared.map(|prepared| VectorWork {
+            prepared,
+            embedder: embedding.embedder,
+            conversation,
+        }))
+    }
+
+    pub(crate) fn commit_vector_step(
+        &self,
+        completed: &CompletedVectorStep,
+    ) -> Result<VectorStepReport> {
+        Ok(self.memory.commit_vector_step(completed)?)
     }
 
     /// Lists every remaining note for this partner in save order.

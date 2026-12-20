@@ -188,6 +188,8 @@ pub struct Learner {
     warning: Option<Error>,
     #[cfg(test)]
     test_generator: Option<Box<dyn ReflectionGenerator + Send + Sync>>,
+    #[cfg(test)]
+    test_embedder: Option<Box<dyn crate::Embedder>>,
 }
 
 enum Job {
@@ -251,6 +253,8 @@ impl Persona {
             warning,
             #[cfg(test)]
             test_generator: None,
+            #[cfg(test)]
+            test_embedder: None,
         }))
     }
 }
@@ -261,8 +265,7 @@ impl Learner {
         self.warning.as_ref()
     }
 
-    /// Only vector learning holds the databases during a model call. Memnive
-    /// currently exposes storage embedding only through run_vector_step.
+    /// Runs one learning step, closing both databases during model calls.
     pub fn step(&self, cancel: &Cancel) -> Result<LearnStep> {
         self.step_with_call_budget(cancel, NonZeroU32::MAX)
     }
@@ -325,14 +328,29 @@ impl Learner {
                         .map(LearnStep::Consolidation)
                 })
             }
-            Job::Vector(partner, v) => self.persona.operate(|sdk| {
-                let report = sdk.run_vector_step(partner, &v.as_embedding(), cancel)?;
-                Ok(if report.idle {
-                    LearnStep::Idle
-                } else {
-                    LearnStep::Vector(report)
-                })
-            }),
+            Job::Vector(partner, v) => {
+                let embedding = v.as_embedding();
+                #[cfg(test)]
+                let embedding = Embedding {
+                    embedder: self.test_embedder.as_deref().unwrap_or(embedding.embedder),
+                    ..embedding
+                };
+                let Some(work) = self
+                    .persona
+                    .operate(|sdk| sdk.prepare_vector_step(partner, &embedding, cancel))?
+                else {
+                    return Ok(LearnStep::Idle);
+                };
+                let completed = work.embed(cancel)?;
+                let report = match completed.finished_report() {
+                    Some(report) => report,
+                    None => retry_commit(Duration::from_secs(COMMIT_WAIT_SECS), || {
+                        self.persona
+                            .operate(|sdk| sdk.commit_vector_step(&completed))
+                    })?,
+                };
+                Ok(LearnStep::Vector(VectorReport::from_report(report)))
+            }
             Job::Knowledge(partner, g, v) => {
                 let embedding = v.as_ref().map(HttpEmbedding::as_embedding);
                 self.knowledge_step(partner, g.as_ref(), embedding.as_ref(), cancel)
@@ -424,7 +442,7 @@ impl Learner {
     }
 }
 
-// Allow for contention with vector steps that still hold memory.db.
+// Bound the wait for another operation to release the memory store.
 const COMMIT_WAIT_SECS: u64 = 660;
 
 fn lease_ttl(timeout_secs: u32) -> Duration {
