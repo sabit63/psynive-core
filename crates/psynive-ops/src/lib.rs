@@ -6,6 +6,8 @@ mod forgetting;
 mod inspect;
 mod learn;
 mod manage;
+mod models;
+mod record;
 mod reflection;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
@@ -22,6 +24,13 @@ const USAGE: &str = "Usage
   psynive-ops delete --persona <id> [--home <dir>] [--dry-run] [--confirm <id>] [--force]
   psynive-ops reset --persona <id> [--home <dir>] [--dry-run] [--confirm <id>] [--force] [--drop-backgrounds]
   psynive-ops background add --persona <id> [--home <dir>] --backgrounds <backgrounds.json>
+  psynive-ops background ls --persona <id> [--home <dir>] [--partner <id>]
+  psynive-ops background delete --persona <id> [--home <dir>] --id <input_id> [--dry-run] [--confirm <input_id>]
+  psynive-ops note add --persona <id> [--home <dir>] --partner <id> --text <text> [--at <rfc3339>]
+  psynive-ops conversation import --persona <id> [--home <dir>] --file <conversations.json>
+  psynive-ops models show --persona <id> [--home <dir>]
+  psynive-ops models set --persona <id> [--home <dir>] --file <models.json>
+  psynive-ops models enable|disable <reflection|consolidation|vector|knowledge|worker> --persona <id> [--home <dir>]
   psynive-ops learn <reflection|consolidation|vector|knowledge> --persona <id> [--home <dir>] [--partner <id>] [--max-steps <N>] [--wait-in-use <seconds>] [--retry-api <N>] [--max-calls-24h <N>]
   psynive-ops learn run --persona <id> [--home <dir>] [--partner <id>] [--max-steps <N>] [--deadline-secs <seconds>] [--wait-in-use <seconds>] [--retry-api <N>] [--max-calls-24h <N>]
   psynive-ops reflection status --persona <id> [--home <dir>]
@@ -36,7 +45,7 @@ const USAGE: &str = "Usage
   psynive-ops admin preview --persona <id> [--home <dir>] <operation>
   psynive-ops admin apply --persona <id> [--home <dir>] --version <N> <operation>
 
-For values starting with --, use --partner=<id> or --query=<text>.
+For values starting with --, use --partner=<id>, --text=<text> or --query=<text>.
 
 <operation> = delete-belief <belief_id> | remove-support <belief_id> <trace_id> | remove-counter <belief_id> <trace_id> | remove-replacement <belief_id> | remove-exception <belief_id> | remove-value-evidence <value_id> <trace_id> | reset-value <value_id>";
 
@@ -91,7 +100,7 @@ impl Target {
 // Only an explicit '=' disambiguates a value beginning with '--' from a missing value.
 fn option<'a>(arg: &'a str, args: &mut impl Iterator<Item = String>) -> Result<(&'a str, String)> {
     let (name, value) = match arg.split_once('=') {
-        Some((name @ ("--partner" | "--query"), value)) => (name, value.to_owned()),
+        Some((name @ ("--partner" | "--text" | "--query"), value)) => (name, value.to_owned()),
         Some(_) => return Err(USAGE.into()),
         None => (
             arg,
@@ -203,7 +212,9 @@ pub fn execute_with_io(
         Some(action @ ("delete" | "reset")) => {
             manage::command(action, args, out, input, interactive, cancel)?
         }
-        Some("background") => background::command(args)?,
+        Some("background") => background::command(args, out, input, interactive, cancel)?,
+        Some(kind @ ("note" | "conversation")) => record::command(kind, args, cancel)?,
+        Some("models") => models::command(args)?,
         Some("admin") => admin::command(args)?,
         Some("reflection") => reflection::command(args)?,
         Some("inspect") => inspect::command(args)?,

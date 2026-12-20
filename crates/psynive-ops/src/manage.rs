@@ -56,12 +56,7 @@ pub(super) fn command(
         }
         writeln!(out, "{summary}")?;
         write!(out, "Type {id} to {action} persona '{id}': ")?;
-        out.flush()?;
-        let mut line = String::new();
-        input.read_line(&mut line)?;
-        if line.trim_end_matches(['\r', '\n']) != id {
-            return Err("Cancelled.".into());
-        }
+        confirm_line(out, input, id)?;
     }
 
     cancel.check()?;
@@ -123,4 +118,14 @@ fn summary(action: &str, info: PersonaTargetInfo, options: ResetOptions) -> Stri
         lines.push("Remove the persona and all its data.".into());
     }
     lines.join("\n")
+}
+
+pub(super) fn confirm_line(out: &mut dyn Write, input: &mut dyn BufRead, id: &str) -> Result<()> {
+    out.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    if line.trim_end_matches(['\r', '\n']) != id {
+        return Err("Cancelled.".into());
+    }
+    Ok(())
 }

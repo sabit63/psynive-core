@@ -316,10 +316,14 @@ pub(crate) fn trace_excerpt(
 ) -> psynive_core::Result<String> {
     let items = sdk.memory_context(partner, input, 0, 0, cancel)?;
     let item = items.first().ok_or(psynive_core::Error::UtteranceMissing)?;
-    let mut chars = item.text.chars();
+    Ok(excerpt(&item.text))
+}
+
+pub(super) fn excerpt(text: &str) -> String {
+    let mut chars = text.chars();
     let mut excerpt: String = chars.by_ref().take(80).collect();
     if chars.next().is_some() {
         excerpt.push('…');
     }
-    Ok(single_line(&excerpt))
+    single_line(&excerpt)
 }

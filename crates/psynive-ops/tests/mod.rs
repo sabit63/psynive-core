@@ -1,5 +1,6 @@
 mod admin;
 mod manage;
+mod operations;
 
 use psynive_core::{
     ApiError, Cancel, Persona, Psynive, ReflectionGenerator, ReflectionReply, ReflectionRequest,

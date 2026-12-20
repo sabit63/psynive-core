@@ -10,7 +10,7 @@ use serde::{
 use std::{collections::HashSet, fmt, fs, marker::PhantomData};
 
 // Deserialize directly from the map so duplicate fields reach the struct's visitor.
-struct Object<T>(T);
+pub(super) struct Object<T>(pub(super) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
@@ -35,7 +35,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
-fn read_input<T>(path: &str, parse: impl FnOnce(Vec<u8>) -> Result<T>) -> Result<T> {
+pub(super) fn read_input<T>(path: &str, parse: impl FnOnce(Vec<u8>) -> Result<T>) -> Result<T> {
     fs::read(path)
         .map_err(Into::into)
         .and_then(parse)
@@ -77,7 +77,7 @@ struct Background {
 }
 
 // Missing fields default to None. An explicit null is not a string.
-fn present_string<'de, D: Deserializer<'de>>(
+pub(super) fn present_string<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
@@ -216,46 +216,12 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<String> {
                 {
                     return Err("expected a JSON object for vector.materials".into());
                 }
-                let reflection_limit = models
-                    .section::<GeneratorSettings>(Learning::Reflection)?
-                    .map(|settings| settings.input_limit_bytes);
-                let consolidation_limit = models
-                    .section::<GeneratorSettings>(Learning::Consolidation)?
-                    .map(|settings| settings.input_limit_bytes);
-                Ok((bytes, [reflection_limit, consolidation_limit]))
+                Ok((bytes, generator_limits(&models)?))
             })
         })
         .transpose()?;
-    let [reflection_limit, consolidation_limit] =
-        models.as_ref().map_or([None, None], |(_, limits)| *limits);
-    let fit = Psynive::seed_fit(&seed).map_err(|error| format!("{seed_path}: {error}"))?;
-    let inputs = [
-        (
-            "Reflection",
-            "reflection",
-            fit.reflection_bytes,
-            reflection_limit,
-        ),
-        (
-            "Consolidation",
-            "consolidation",
-            fit.consolidation_bytes,
-            consolidation_limit,
-        ),
-    ];
-    let too_large: Vec<_> = inputs
-        .iter()
-        .filter_map(|&(_, section, bytes, limit)| {
-            let limit = limit.filter(|&limit| bytes > limit as usize)?;
-            let path = models_path?;
-            Some(format!(
-                "{seed_path}: The Seed needs {bytes} bytes of {section} input before any experience, above input_limit_bytes {limit} in models.json ({path}). Shorten the Seed or raise the limit."
-            ))
-        })
-        .collect();
-    if !too_large.is_empty() {
-        return Err(too_large.join("\n").into());
-    }
+    let limits = models.as_ref().map_or([None, None], |(_, limits)| *limits);
+    let sizes = check_seed_fit(&seed, &seed_path, models_path, limits)?;
     Persona::create(
         &target.home,
         &target.id,
@@ -285,6 +251,53 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<String> {
         seed.values.len(),
         background_counts(&docs)
     );
+    Ok(format!("{imported}\n{sizes}"))
+}
+
+pub(super) fn generator_limits(models: &ModelsJson) -> Result<[Option<u32>; 2]> {
+    let reflection_limit = models
+        .section::<GeneratorSettings>(Learning::Reflection)?
+        .map(|settings| settings.input_limit_bytes);
+    let consolidation_limit = models
+        .section::<GeneratorSettings>(Learning::Consolidation)?
+        .map(|settings| settings.input_limit_bytes);
+    Ok([reflection_limit, consolidation_limit])
+}
+
+pub(super) fn check_seed_fit(
+    seed: &Seed,
+    seed_path: &str,
+    models_path: Option<&str>,
+    [reflection_limit, consolidation_limit]: [Option<u32>; 2],
+) -> Result<String> {
+    let fit = Psynive::seed_fit(seed).map_err(|error| format!("{seed_path}: {error}"))?;
+    let inputs = [
+        (
+            "Reflection",
+            "reflection",
+            fit.reflection_bytes,
+            reflection_limit,
+        ),
+        (
+            "Consolidation",
+            "consolidation",
+            fit.consolidation_bytes,
+            consolidation_limit,
+        ),
+    ];
+    let too_large: Vec<_> = inputs
+        .iter()
+        .filter_map(|&(_, section, bytes, limit)| {
+            let limit = limit.filter(|&limit| bytes > limit as usize)?;
+            let path = models_path?;
+            Some(format!(
+                "{seed_path}: The Seed needs {bytes} bytes of {section} input before any experience, above input_limit_bytes {limit} in models.json ({path}). Shorten the Seed or raise the limit."
+            ))
+        })
+        .collect();
+    if !too_large.is_empty() {
+        return Err(too_large.join("\n").into());
+    }
     let sizes = inputs
         .iter()
         .map(|&(name, _, bytes, limit)| {
@@ -293,7 +306,7 @@ pub fn command(mut args: impl Iterator<Item = String>) -> Result<String> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    Ok(format!("{imported}\n{sizes}"))
+    Ok(sizes)
 }
 
 #[cfg(test)]

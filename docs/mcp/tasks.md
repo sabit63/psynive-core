@@ -18,7 +18,7 @@ Core では Phase 1 として、`Conversation` の問いの埋め込みと `Lear
 
 Phase 2 では、`psynive-mcp` に標準入力の専用スレッド化と EOF / キュー上限超過時のキャンセル伝播（`forget` の `execute` / `cancel` は保護）、`memory_read` の `char_budget`（1000〜32000）、および `install` / `doctor` サブコマンドを追加した。
 
-Phase 3 では、運用者が外部のスケジューラから `psynive-ops learn run` を起動して有効な学びを一巡できるようにし（[運用の仕様](../operation/spec.md#22-学び)の 2.2・3.2）、`psynive-mcp hook flush` と `mcp.log` のメタデータ限定競合・遅延メトリクスを追加した。
+Phase 3 では、運用者が外部のスケジューラから `psynive-ops learn run` を起動して有効な学びを一巡できるようにし（[運用の仕様](../operation/spec.md#22-学び)の 2.2・3.1）、`psynive-mcp hook flush` と `mcp.log` のメタデータ限定競合・遅延メトリクスを追加した。
 
 さらに `psynive` 側へ `crates/psynive-worker` を追加し、人格ごとに 1 プロセスで自動起動・30 秒アイドルで自動終了するオンデマンド一時常駐 Worker を実装した。MCP / Hook の会話サーフェスとは制御専用 IPC で分離したまま、Hook 未送信分の自動再送と設定済み学習（`knowledge` / `vector` / `reflection` / `consolidation`）を自動実行し、前面の対話開始時は実行中の `vector` をキャンセルして DB を譲る。
 

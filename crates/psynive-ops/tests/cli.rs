@@ -186,3 +186,36 @@ fn rejected_input_is_visible_while_pending_and_probe_history_survives_clear() {
         .contains("failed")
     );
 }
+
+#[test]
+fn models_show_never_expands_api_key_env() {
+    let root = tempfile::tempdir().unwrap();
+    let seed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../psynive-verify/scripts/seed.json"
+    );
+    let models = root.path().join("candidate.json");
+    let source = serde_json::json!({"knowledge":{"enabled":true,"model":"test","api_key_env":"OPS_TEST_KEY"}});
+    std::fs::write(&models, source.to_string()).unwrap();
+    let invoke = |args: &[&str]| {
+        let output = Command::new(CLI)
+            .env("PSYNIVE_HOME", root.path())
+            .env("OPS_TEST_KEY", "secret-value")
+            .args(args)
+            .args(["--persona", "aoi"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("secret-value"));
+        text
+    };
+    invoke(&["create", "--seed", seed]);
+    invoke(&["models", "set", "--file", models.to_str().unwrap()]);
+    let shown = invoke(&["models", "show"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&shown).unwrap(),
+        source
+    );
+}
