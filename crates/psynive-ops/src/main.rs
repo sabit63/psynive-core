@@ -1,7 +1,7 @@
 use psynive_core::Cancel;
 use std::{
     env,
-    io::{self, IsTerminal, Write},
+    io::{self, Write},
     process::ExitCode,
 };
 
@@ -28,17 +28,7 @@ fn run() -> psynive_ops::Result<()> {
     if matches!(args.first().map(String::as_str), Some("learn" | "reset")) {
         install_sigint(cancel.clone())?;
     }
-    let stdin = io::stdin();
-    let interactive = stdin.is_terminal() && io::stdout().is_terminal();
-    psynive_ops::execute_with_io(
-        args.into_iter(),
-        &mut io::stdout(),
-        &mut io::stderr(),
-        None,
-        &cancel,
-        &mut stdin.lock(),
-        interactive,
-    )
+    psynive_ops::execute_cli(args.into_iter(), &cancel)
 }
 
 #[cfg(unix)]

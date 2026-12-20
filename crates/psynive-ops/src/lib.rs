@@ -1,6 +1,7 @@
 //! Command interface shared by the CLI and the measurement runner.
 mod admin;
 mod background;
+mod cli;
 mod create;
 mod forgetting;
 mod inspect;
@@ -12,42 +13,14 @@ mod reflection;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
+mod ui;
 
 use psynive_core::{Cancel, Error, Home, Persona};
 use std::{io::Write, path::Path};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "Usage
-  psynive-ops ls [--home <dir>]
-  psynive-ops create --seed <seed.json> --persona <id> [--home <dir>] [--backgrounds <backgrounds.json>] [--models <models.json>]
-  psynive-ops delete --persona <id> [--home <dir>] [--dry-run] [--confirm <id>] [--force]
-  psynive-ops reset --persona <id> [--home <dir>] [--dry-run] [--confirm <id>] [--force] [--drop-backgrounds]
-  psynive-ops background add --persona <id> [--home <dir>] --backgrounds <backgrounds.json>
-  psynive-ops background ls --persona <id> [--home <dir>] [--partner <id>]
-  psynive-ops background delete --persona <id> [--home <dir>] --id <input_id> [--dry-run] [--confirm <input_id>]
-  psynive-ops note add --persona <id> [--home <dir>] --partner <id> --text <text> [--at <rfc3339>]
-  psynive-ops conversation import --persona <id> [--home <dir>] --file <conversations.json>
-  psynive-ops models show --persona <id> [--home <dir>]
-  psynive-ops models set --persona <id> [--home <dir>] --file <models.json>
-  psynive-ops models enable|disable <reflection|consolidation|vector|knowledge|worker> --persona <id> [--home <dir>]
-  psynive-ops learn <reflection|consolidation|vector|knowledge> --persona <id> [--home <dir>] [--partner <id>] [--max-steps <N>] [--wait-in-use <seconds>] [--retry-api <N>] [--max-calls-24h <N>]
-  psynive-ops learn run --persona <id> [--home <dir>] [--partner <id>] [--max-steps <N>] [--deadline-secs <seconds>] [--wait-in-use <seconds>] [--retry-api <N>] [--max-calls-24h <N>]
-  psynive-ops reflection status --persona <id> [--home <dir>]
-  psynive-ops reflection clear --persona <id> [--home <dir>] --partner <id>
-  psynive-ops inspect state --persona <id> [--home <dir>] --partner <id>
-  psynive-ops inspect context --persona <id> [--home <dir>] --partner <id> [--query <text>]
-  psynive-ops inspect calls --persona <id> [--home <dir>]
-  psynive-ops inspect history --persona <id> [--home <dir>]
-  psynive-ops inspect traces --persona <id> [--home <dir>] --partner <id>
-  psynive-ops finish-forgetting --persona <id> [--home <dir>]
-  psynive-ops admin ls --persona <id> [--home <dir>] --partner <id>
-  psynive-ops admin preview --persona <id> [--home <dir>] <operation>
-  psynive-ops admin apply --persona <id> [--home <dir>] --version <N> <operation>
-
-For values starting with --, use --partner=<id>, --text=<text> or --query=<text>.
-
-<operation> = delete-belief <belief_id> | remove-support <belief_id> <trace_id> | remove-counter <belief_id> <trace_id> | remove-replacement <belief_id> | remove-exception <belief_id> | remove-value-evidence <value_id> <trace_id> | reset-value <value_id>";
+const USAGE: &str = "Usage: psynive-ops <COMMAND> [OPTIONS]\nRun psynive-ops --help to list commands or psynive-ops help <command> for details.";
 
 struct Target {
     home: Home,
@@ -55,6 +28,13 @@ struct Target {
 }
 
 impl Target {
+    fn from_args(args: &clap::ArgMatches) -> Result<Self> {
+        Self::resolve(
+            args.get_one::<String>("home").cloned(),
+            args.get_one::<String>("persona").cloned(),
+        )
+    }
+
     fn resolve(home: Option<String>, id: Option<String>) -> Result<Self> {
         let id = id.ok_or(USAGE)?;
         let home = Home::resolve(home.as_deref().map(Path::new))?;
@@ -113,18 +93,21 @@ fn option<'a>(arg: &'a str, args: &mut impl Iterator<Item = String>) -> Result<(
     Ok((name, value))
 }
 
-fn ls(mut args: impl Iterator<Item = String>) -> Result<String> {
-    let explicit = match args.next().as_deref() {
-        None => None,
-        Some("--home") => Some(args.next().filter(|v| !v.starts_with("--")).ok_or(USAGE)?),
-        _ => return Err(USAGE.into()),
-    };
-    if args.next().is_some() {
-        return Err(USAGE.into());
+fn list(args: &clap::ArgMatches) -> Result<String> {
+    let home = Home::resolve(args.get_one::<String>("home").map(Path::new))?;
+    let entries = home.list()?;
+    if args.get_flag("json") {
+        let rows = entries
+            .into_iter()
+            .map(|entry| match entry.name {
+                Ok(name) => serde_json::json!({"id":entry.id,"name":name}),
+                Err(reason) => serde_json::json!({"id":entry.id,"name":null,"error":reason}),
+            })
+            .collect::<Vec<_>>();
+        return Ok(serde_json::to_string(&rows)?);
     }
-    let home = Home::resolve(explicit.as_deref().map(Path::new))?;
     let mut lines = Vec::new();
-    for entry in home.list()? {
+    for entry in entries {
         let label = entry.name.unwrap_or_else(|reason| format!("({reason})"));
         lines.push(format!("{}  {}", entry.id, single_line(&label)));
     }
@@ -186,12 +169,13 @@ pub fn execute_with_cancel(
     execute_with_io(args, out, err, hooks, cancel, &mut std::io::empty(), false)
 }
 
-/// Like [`execute_with_cancel`], allowing interactive confirmation on a terminal.
+/// Like [`execute_with_cancel`], with exact-ID line confirmation on the supplied streams.
+/// Only [`execute_cli`] can open terminal prompts.
 ///
 /// # Errors
 /// Returns execution, input and confirmation errors to the caller.
 pub fn execute_with_io(
-    mut args: impl Iterator<Item = String>,
+    args: impl Iterator<Item = String>,
     out: &mut dyn Write,
     err: &mut dyn Write,
     hooks: Option<Hooks<'_>>,
@@ -199,28 +183,102 @@ pub fn execute_with_io(
     input: &mut dyn std::io::BufRead,
     interactive: bool,
 ) -> Result<()> {
-    let command = args.next();
-    if command.as_deref() == Some("learn") {
-        return learn::command(args, out, err, hooks, cancel);
+    let prompt = if interactive {
+        ui::Prompt::Line(input)
+    } else {
+        ui::Prompt::Disabled
+    };
+    run(
+        args,
+        out,
+        err,
+        hooks,
+        cancel,
+        prompt,
+        cli::Diagnostics::Library,
+    )
+}
+
+/// Execute the CLI with the process streams, enabling terminal prompts when available.
+///
+/// # Errors
+/// Returns argument, command and terminal I/O errors.
+pub fn execute_cli(args: impl Iterator<Item = String>, cancel: &Cancel) -> Result<()> {
+    run(
+        args,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+        None,
+        cancel,
+        ui::Prompt::terminal(),
+        cli::Diagnostics::Cli,
+    )
+}
+
+fn run(
+    args: impl Iterator<Item = String>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    hooks: Option<Hooks<'_>>,
+    cancel: &Cancel,
+    prompt: ui::Prompt<'_>,
+    diagnostics: cli::Diagnostics,
+) -> Result<()> {
+    let args: Vec<_> = args.collect();
+    let Some((command, matches)) = cli::parse(&args, out, diagnostics)? else {
+        return Ok(());
+    };
+    let args = args.into_iter().skip(1);
+    if command == "learn" {
+        let result = learn::command(args, out, err, hooks, cancel);
+        if result.is_err() && cancel.is_cancelled() && matches!(prompt, ui::Prompt::Terminal) {
+            let _ = cliclack::outro_cancel(ui::CANCELLED_PARTIAL);
+        }
+        return result;
     }
     if hooks.is_some() {
         return Err(USAGE.into());
     }
-    let output = match command.as_deref() {
-        Some("ls") => ls(args)?,
-        Some("create") => create::command(args)?,
-        Some(action @ ("delete" | "reset")) => {
-            manage::command(action, args, out, input, interactive, cancel)?
+    let output = match command.as_str() {
+        "ls" => list(&matches)?,
+        "create" => create::command(args)?,
+        "delete" | "reset" => {
+            return manage::command(&command, &matches, out, prompt, cancel);
         }
-        Some("background") => background::command(args, out, input, interactive, cancel)?,
-        Some(kind @ ("note" | "conversation")) => record::command(kind, args, cancel)?,
-        Some("models") => models::command(args)?,
-        Some("admin") => admin::command(args)?,
-        Some("reflection") => reflection::command(args)?,
-        Some("inspect") => inspect::command(args)?,
-        Some("finish-forgetting") => forgetting::command(args)?,
+        "background" => return background::command(&matches, out, prompt, cancel),
+        kind @ ("note" | "conversation") => record::command(kind, args, cancel)?,
+        "models" => models::command(&matches)?,
+        "admin" => admin::command(args)?,
+        "reflection" => reflection::run(&matches)?,
+        "inspect" => inspect::command(args)?,
+        "finish-forgetting" => forgetting::command(args)?,
         _ => return Err(USAGE.into()),
     };
     writeln!(out, "{output}")?;
     Ok(())
+}
+
+// Keep the iterator-based unit fixtures on the same parser as the binary.
+#[cfg(test)]
+fn test_args(command: &str, args: impl Iterator<Item = String>) -> Result<clap::ArgMatches> {
+    let args = std::iter::once(command.to_owned())
+        .chain(args)
+        .collect::<Vec<_>>();
+    Ok(
+        cli::parse(&args, &mut std::io::sink(), cli::Diagnostics::Library)?
+            .ok_or(USAGE)?
+            .1,
+    )
+}
+
+#[cfg(test)]
+fn ls(args: impl Iterator<Item = String>) -> Result<String> {
+    list(&test_args("ls", args)?)
+}
+
+fn lease_json(lease: &psynive_core::LearningLeaseInfo) -> serde_json::Value {
+    serde_json::json!({
+        "kind": lease.kind.as_str(), "partner_id": lease.partner_id, "session_id": lease.session_id,
+        "acquired_at": lease.acquired_at, "expires_at": lease.expires_at
+    })
 }

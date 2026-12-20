@@ -1,30 +1,41 @@
 use crate::{Result, USAGE};
 use psynive_core::{Persona, Psynive, REFLECTION_FAILURE_LIMIT};
 
-pub fn command(mut args: impl Iterator<Item = String>) -> Result<String> {
-    let action = args.next().ok_or(USAGE)?;
-    let mut home = None;
-    let mut id = None;
-    let mut partner = None;
-    while let Some(arg) = args.next() {
-        let (name, value) = crate::option(&arg, &mut args)?;
-        match name {
-            "--home" if home.is_none() => home = Some(value),
-            "--persona" if id.is_none() => id = Some(value),
-            "--partner" if partner.is_none() => partner = Some(value),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let target = crate::Target::resolve(home, id)?;
-    match (action.as_str(), partner) {
-        ("status", None) => status(&target.open()?),
-        ("clear", Some(partner)) => clear(&target.open()?, &partner),
+#[cfg(test)]
+pub fn command(args: impl Iterator<Item = String>) -> Result<String> {
+    run(&crate::test_args("reflection", args)?)
+}
+
+pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
+    let (action, args) = matches.subcommand().ok_or(USAGE)?;
+    let persona = crate::Target::from_args(args)?.open()?;
+    match action {
+        "status" => status(&persona, args.get_flag("json")),
+        "clear" => clear(&persona, args.get_one::<String>("partner").ok_or(USAGE)?),
         _ => Err(USAGE.into()),
     }
 }
 
-fn status(persona: &Persona) -> Result<String> {
+fn status(persona: &Persona, json: bool) -> Result<String> {
     let status = persona.operate(Psynive::reflection_status)?;
+    if json {
+        use serde_json::json;
+        return Ok(json!({
+            "pending_traces": status.pending_traces,
+            "failure_limit": REFLECTION_FAILURE_LIMIT,
+            "failures": status.failures.iter().map(|f| json!({
+                "partner_id": f.partner_id, "failures": f.failures
+            })).collect::<Vec<_>>(),
+            "too_large": status.too_large.iter().map(|t| json!({
+                "partner_id": t.partner_id, "required_bytes": t.required_bytes
+            })).collect::<Vec<_>>(),
+            "input_rejected": status.input_rejected.iter().map(|r| json!({
+                "partner_id": r.partner_id, "session_id": r.session_id, "http_status": r.http_status,
+                "model_id": r.model_id, "input_limit_bytes": r.input_limit_bytes, "marked_at": r.marked_at
+            })).collect::<Vec<_>>(),
+            "lease": status.lease.as_ref().map(crate::lease_json)
+        }).to_string());
+    }
     let failures = status
         .failures
         .iter()

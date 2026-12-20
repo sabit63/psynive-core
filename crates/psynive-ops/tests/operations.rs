@@ -539,3 +539,202 @@ fn model_writes_reject_symlinks_including_dangling_links() {
     }
     assert_eq!(fs::read_to_string(target).unwrap(), "{}");
 }
+
+#[test]
+fn json_plans_and_results_are_single_values_and_never_read_confirmation_lines() {
+    let root = tempdir().unwrap();
+    let dir = create(root.path());
+    let id = Psynive::open(&dir)
+        .unwrap()
+        .record_background(
+            &BeliefScope::Global,
+            "first",
+            Some(123),
+            None,
+            &Cancel::new(),
+        )
+        .unwrap()
+        .to_string();
+    let json = |args: &[&str]| -> Value {
+        let text = invoke(&dir, &[args, &["--json"]].concat(), Some("aoi\n")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let list = || {
+        let mut out = Vec::new();
+        crate::execute(
+            ["ls", "--json", "--home", home_of(&dir)]
+                .into_iter()
+                .map(str::to_owned),
+            &mut out,
+            &mut std::io::sink(),
+            None,
+        )
+        .unwrap();
+        serde_json::from_slice::<Value>(&out).unwrap()
+    };
+    assert_eq!(list()[0]["id"], "aoi");
+    assert_eq!(json(&["background", "ls"])[0]["input_id"], id);
+    assert_eq!(json(&["reflection", "status"])["pending_traces"], 0);
+    for action in ["delete", "reset"] {
+        let plan = json(&[action, "--dry-run"]);
+        assert_eq!(plan["persona"], "aoi");
+        assert_eq!(plan["action"], action);
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["is_symlink"], false);
+        let error = invoke(&dir, &[action, "--json"], Some("aoi\n")).unwrap_err();
+        assert!(error.to_string().contains("--confirm"));
+    }
+    assert_eq!(
+        json(&["reset", "--drop-backgrounds", "--dry-run"])["drop_backgrounds"],
+        true
+    );
+    let reset = json(&["reset", "--confirm", "aoi"]);
+    assert_eq!(reset["dry_run"], false);
+    assert_eq!(reset["global_backgrounds"], 1);
+    let rows = json(&["background", "ls"]);
+    assert_eq!(rows[0]["occurred_at"], 123);
+    assert_eq!(rows[0]["scope"], "global");
+    assert_eq!(rows[0]["excerpt"], "first");
+    // A reset can assign a fresh input ID to a retained background.
+    let retained = rows[0]["input_id"].as_str().unwrap();
+    let delete = ["background", "delete", "--id", retained];
+    assert!(
+        invoke(
+            &dir,
+            &[&delete[..], &["--json"]].concat(),
+            Some(&format!("{retained}\n"))
+        )
+        .is_err()
+    );
+    let plan = json(&[&delete[..], &["--dry-run"]].concat());
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["background"], rows[0]);
+    assert_eq!(json(&["background", "ls"]), rows);
+    let result = json(&[&delete[..], &["--confirm", retained]].concat());
+    assert_eq!(result["dry_run"], false);
+    assert_eq!(result["input_id"], retained);
+    assert_eq!(json(&["background", "ls"]), json!([]));
+    assert_eq!(
+        json(&["delete", "--confirm", "aoi"])["removed_symlink"],
+        false
+    );
+    assert_eq!(list(), json!([]));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn display_paths_only_shorten_the_supplied_home_and_its_canonical_path() {
+    use crate::ui::short_path;
+    let root = tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let outside = root.path().join("home-other");
+    assert_eq!(short_path(&home, &home), "~");
+    assert_eq!(short_path(&home, &outside), outside.display().to_string());
+    let suffix = Path::new("personas").join("aoi");
+    let expected = Path::new("~").join(&suffix).display().to_string();
+    assert_eq!(short_path(&home, &home.join(&suffix)), expected);
+    assert_eq!(
+        short_path(&home, &home.canonicalize().unwrap().join(&suffix)),
+        expected
+    );
+}
+
+#[test]
+fn human_model_plans_identify_the_change_and_do_not_create_settings() {
+    let root = tempdir().unwrap();
+    let dir = create(root.path());
+    let file = root.path().join("candidate.json");
+    fs::write(&file, "{}").unwrap();
+    let preview = run(
+        &dir,
+        &[
+            "models",
+            "set",
+            "--file",
+            file.to_str().unwrap(),
+            "--dry-run",
+        ],
+    )
+    .unwrap();
+    assert!(preview.contains("candidate.json") && preview.contains("models.json"));
+    let toggle = run(&dir, &["models", "disable", "worker", "--dry-run"]).unwrap();
+    assert!(toggle.contains("worker.enabled to false"));
+    assert!(!dir.join("models.json").exists());
+}
+
+#[test]
+fn redacted_urls_cannot_replace_or_enable_model_settings() {
+    let root = tempdir().unwrap();
+    let dir = create(root.path());
+    let path = dir.join("models.json");
+    for (section, field) in [("reflection", "base_url"), ("vector", "url")] {
+        let mut config = models();
+        config[section][field] = json!("https://example.test/model?key=private-value");
+        let installed = config.to_string();
+        set(&dir, &installed).unwrap();
+        let shown = run(&dir, &["models", "show", "--json"]).unwrap();
+        assert!(!shown.contains("private-value"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&shown).unwrap()[section][field],
+            "[redacted]"
+        );
+        assert!(set(&dir, &shown).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+
+        config[section]["enabled"] = json!(false);
+        config[section][field] = json!("https://example.test/[redacted]/model");
+        let invalid = config.to_string();
+        assert!(set(&dir, &invalid).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+        fs::write(&path, &invalid).unwrap();
+        for flags in [&["--dry-run"][..], &[]] {
+            let args = [&["models", "enable", section][..], flags].concat();
+            assert!(run(&dir, &args).unwrap_err().to_string().contains("URL"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        }
+    }
+}
+
+#[test]
+fn api_key_env_is_checked_without_disclosing_invalid_values() {
+    let root = tempdir().unwrap();
+    let dir = create(root.path());
+    let path = dir.join("models.json");
+    for name in ["_", "_Key2", "a", "API_KEY_1"] {
+        let config = json!({"knowledge":{"enabled":true, "model":"test", "api_key_env":name}});
+        set(&dir, &config.to_string()).unwrap();
+        let shown = run(&dir, &["models", "show", "--json"]).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), config);
+    }
+    for name in [
+        json!(""),
+        json!("1KEY"),
+        json!("sk-private-value"),
+        json!("KEY=hidden"),
+        json!("KEY "),
+        json!("KÉY"),
+        json!(42),
+        json!(null),
+    ] {
+        let config = json!({"knowledge":{"enabled":false, "model":"test", "api_key_env":name}});
+        let original = config.to_string();
+        let before = fs::read(&path).unwrap();
+        let error = set(&dir, &original).unwrap_err().to_string();
+        assert!(error.contains("api_key_env") && !error.contains("sk-private-value"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::write(&path, &original).unwrap();
+        for args in [&["models", "show"][..], &["models", "show", "--json"]] {
+            let shown = run(&dir, args).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&shown).unwrap()["knowledge"]["api_key_env"],
+                "[redacted]"
+            );
+        }
+        let error = run(&dir, &["models", "enable", "knowledge"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("api_key_env") && !error.contains("sk-private-value"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}

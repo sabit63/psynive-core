@@ -1,97 +1,140 @@
-use crate::{Result, Target, USAGE, option};
+use crate::{Result, Target, USAGE, ui};
 use psynive_core::{
     BeliefScope, Cancel, FindMemoriesInput, InputId, MemorySource, MemoryTargets, Psynive,
 };
-use std::io::{BufRead, Write};
+use serde_json::{Value, json};
+use std::io::Write;
 
 pub(super) fn command(
-    mut args: impl Iterator<Item = String>,
+    matches: &clap::ArgMatches,
     out: &mut dyn Write,
-    input: &mut dyn BufRead,
-    interactive: bool,
+    prompt: ui::Prompt<'_>,
     cancel: &Cancel,
-) -> Result<String> {
-    let action = args.next().ok_or(USAGE)?;
-    let (mut home, mut id, mut path, mut partner, mut input_id, mut confirm) =
-        (None, None, None, None, None, None);
-    let mut dry_run = false;
-    while let Some(arg) = args.next() {
-        if action == "delete" && arg == "--dry-run" && !dry_run {
-            dry_run = true;
-            continue;
-        }
-        let (name, value) = option(&arg, &mut args)?;
-        match name {
-            "--home" if home.is_none() => home = Some(value),
-            "--persona" if id.is_none() => id = Some(value),
-            "--backgrounds" if action == "add" && path.is_none() => path = Some(value),
-            "--partner" if action == "ls" && partner.is_none() => partner = Some(value),
-            "--id" if action == "delete" && input_id.is_none() => input_id = Some(value),
-            "--confirm" if action == "delete" && confirm.is_none() => confirm = Some(value),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let target = Target::resolve(home, id)?;
-    match action.as_str() {
+) -> Result<()> {
+    let (action, args) = matches.subcommand().ok_or(USAGE)?;
+    let target = Target::from_args(args)?;
+    match action {
         "add" => {
-            let path = path.ok_or(USAGE)?;
+            let path = args.get_one::<String>("backgrounds").ok_or(USAGE)?;
             let persona = target.open()?;
-            let docs = crate::create::backgrounds(&path)?;
+            let docs = crate::create::backgrounds(path)?;
             persona.operate(|sdk| sdk.record_backgrounds(&docs, cancel))?;
             let counts = crate::create::background_counts(&docs);
-            Ok(format!(
+            writeln!(
+                out,
                 "Recorded: {counts}. Backgrounds already present are not saved twice."
-            ))
+            )?;
         }
         "ls" => {
+            let partner = args.get_one::<String>("partner").cloned();
             let rows = target
                 .open()?
                 .operate(|sdk| backgrounds(sdk, partner, None, cancel))?;
-            if rows.is_empty() {
-                return Ok("No backgrounds.".into());
+            if args.get_flag("json") {
+                writeln!(
+                    out,
+                    "{}",
+                    Value::Array(rows.iter().map(Background::json).collect())
+                )?;
+            } else if rows.is_empty() {
+                writeln!(out, "No backgrounds.")?;
+            } else {
+                for row in rows {
+                    writeln!(out, "{}", row.line())?;
+                }
             }
-            Ok(rows
-                .into_iter()
-                .map(|(_, line)| line)
-                .collect::<Vec<_>>()
-                .join("\n"))
         }
         "delete" => {
-            let id = input_id.ok_or(USAGE)?;
+            let id = args.get_one::<String>("id").ok_or(USAGE)?;
+            let list_hint = || match target.args() {
+                Ok(args) => format!("Run psynive-ops background ls {args} to check the ID."),
+                Err(_) => "Check the ID with psynive-ops background ls.".into(),
+            };
             let key = id
                 .parse::<InputId>()
-                .map_err(|_| "Invalid background input_id.")?;
-            if confirm.as_ref().is_some_and(|value| value != &id) {
-                return Err("The --confirm value does not match the background input_id.".into());
-            }
-            if !dry_run && confirm.is_none() && !interactive {
-                return Err(
-                    "Confirmation required. Run it in a terminal or pass --confirm <input_id>."
-                        .into(),
-                );
-            }
+                .map_err(|_| format!("Invalid background input_id. {}", list_hint()))?;
+            let confirm = ui::needs_confirmation(args, &prompt, id, true)?;
+            let terminal = confirm && matches!(prompt, ui::Prompt::Terminal);
             let persona = target.open()?;
-            let (scope, line) = persona
+            let row = persona
                 .operate(|sdk| backgrounds(sdk, None, Some(key), cancel))?
                 .pop()
-                .ok_or_else(|| format!("Background {key} not found."))?;
-            let summary = format!("Delete background from persona '{}': {line}", target.id);
-            if dry_run {
-                return Ok(format!("Dry run: {summary}"));
+                .ok_or_else(|| format!("Background {key} not found. {}", list_hint()))?;
+            let title = format!("Delete background from persona '{}'", target.id);
+            if args.get_flag("dry-run") {
+                if args.get_flag("json") {
+                    let plan = json!({"action":"delete", "persona":target.id, "dry_run":true,
+                        "input_id":id, "background":row.json()});
+                    writeln!(out, "{plan}")?;
+                } else {
+                    writeln!(out, "Dry run: {title}: {}", row.line())?;
+                }
+                return Ok(());
             }
-            if confirm.is_none() {
-                writeln!(out, "{summary}")?;
-                write!(out, "Type {id} to delete this background: ")?;
-                crate::manage::confirm_line(out, input, &id)?;
+            if confirm {
+                let lines = if terminal {
+                    vec![title, row.line()]
+                } else {
+                    vec![format!("{title}: {}", row.line())]
+                };
+                if !prompt.confirm(out, "delete", "this background", id, &lines)? {
+                    return Ok(());
+                }
             }
             cancel.check()?;
-            let deleted = persona.operate(|sdk| sdk.forget_background(&scope, &[key], cancel))?;
+            let deleted =
+                persona.operate(|sdk| sdk.forget_background(&row.scope, &[key], cancel))?;
             if !deleted.contains(&key) {
                 return Err(format!("Background {key} not found.").into());
             }
-            Ok(format!("Deleted background {key}."))
+            let message = if args.get_flag("json") {
+                json!({"action":"delete","persona":target.id,"input_id":id,"dry_run":false})
+                    .to_string()
+            } else {
+                format!("Deleted background {key}.")
+            };
+            ui::finish(out, terminal, &message)?;
         }
-        _ => Err(USAGE.into()),
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+struct Background {
+    scope: BeliefScope,
+    input_id: String,
+    occurred_at: Option<i64>,
+    excerpt: String,
+}
+
+impl Background {
+    fn json(&self) -> Value {
+        let (scope, partner) = match &self.scope {
+            BeliefScope::Global => ("global", None),
+            BeliefScope::Partner(id) => ("partner", Some(id)),
+        };
+        json!({"input_id":self.input_id, "scope":scope, "partner_id":partner,
+            "occurred_at":self.occurred_at, "excerpt":self.excerpt})
+    }
+
+    fn line(&self) -> String {
+        let label = match &self.scope {
+            BeliefScope::Global => "global".to_owned(),
+            BeliefScope::Partner(id) => format!("partner:{id}"),
+        };
+        let at = self.occurred_at.map_or_else(
+            || "none".into(),
+            |ms| {
+                chrono::DateTime::from_timestamp_millis(ms).map_or_else(
+                    || ms.to_string(),
+                    |date| date.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                )
+            },
+        );
+        format!(
+            "input_id={} scope={label} occurred_at={at} {}",
+            self.input_id, self.excerpt
+        )
     }
 }
 
@@ -100,7 +143,7 @@ fn backgrounds(
     partner: Option<String>,
     wanted: Option<InputId>,
     cancel: &Cancel,
-) -> psynive_core::Result<Vec<(BeliefScope, String)>> {
+) -> psynive_core::Result<Vec<Background>> {
     let mut partners = match partner {
         Some(id) => vec![id],
         None => sdk.list_partners(cancel)?,
@@ -129,26 +172,15 @@ fn backgrounds(
                 if wanted.is_some_and(|id| id != item.input_id) {
                     continue;
                 }
-                let label = match &scope {
-                    BeliefScope::Global if index != 0 => continue,
-                    BeliefScope::Global => "global".to_owned(),
-                    BeliefScope::Partner(id) => format!("partner:{id}"),
-                };
-                let at = item.occurred_at.map_or_else(
-                    || "none".into(),
-                    |ms| {
-                        chrono::DateTime::from_timestamp_millis(ms).map_or_else(
-                            || ms.to_string(),
-                            |date| date.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-                        )
-                    },
-                );
-                let line = format!(
-                    "input_id={} scope={label} occurred_at={at} {}",
-                    item.input_id,
-                    crate::admin::excerpt(&item.text)
-                );
-                rows.push((scope, line));
+                if index != 0 && matches!(scope, BeliefScope::Global) {
+                    continue;
+                }
+                rows.push(Background {
+                    scope,
+                    input_id: item.input_id.to_string(),
+                    occurred_at: item.occurred_at,
+                    excerpt: crate::admin::excerpt(&item.text),
+                });
                 if wanted.is_some() {
                     return Ok(rows);
                 }

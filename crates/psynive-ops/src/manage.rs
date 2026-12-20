@@ -1,89 +1,98 @@
-use crate::{Result, Target, USAGE, option, single_line};
+use crate::{Result, Target, single_line, ui};
 use psynive_core::{Cancel, Persona, PersonaTargetInfo, ResetOptions};
-use std::io::{BufRead, Write};
+use serde_json::json;
+use std::io::Write;
 
 pub(super) fn command(
     action: &str,
-    mut args: impl Iterator<Item = String>,
+    args: &clap::ArgMatches,
     out: &mut dyn Write,
-    input: &mut dyn BufRead,
-    interactive: bool,
+    prompt: ui::Prompt<'_>,
     cancel: &Cancel,
-) -> Result<String> {
-    let (mut home, mut id, mut confirm) = (None, None, None);
-    let mut dry_run = false;
-    let mut options = ResetOptions::default();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--dry-run" if !dry_run => dry_run = true,
-            "--force" if !options.force => options.force = true,
-            "--drop-backgrounds" if action == "reset" && !options.drop_backgrounds => {
-                options.drop_backgrounds = true;
-            }
-            _ => {
-                let (name, value) = option(&arg, &mut args)?;
-                match name {
-                    "--home" if home.is_none() => home = Some(value),
-                    "--persona" if id.is_none() => id = Some(value),
-                    "--confirm" if confirm.is_none() => confirm = Some(value),
-                    _ => return Err(USAGE.into()),
-                }
-            }
-        }
-    }
-
-    let target = Target::resolve(home, id)?;
+) -> Result<()> {
+    let target = Target::from_args(args)?;
     let Target { home, id } = &target;
-    if confirm.as_ref().is_some_and(|value| value != id) {
-        return Err("The --confirm value does not match the persona ID.".into());
-    }
-    if dry_run || confirm.is_none() {
-        if !dry_run && !interactive {
-            return Err(
-                "Confirmation required. Run it in a terminal or pass --confirm <persona_id>."
-                    .into(),
-            );
-        }
+    let dry_run = args.get_flag("dry-run");
+    let json = args.get_flag("json");
+    let options = ResetOptions {
+        force: args.get_flag("force"),
+        drop_backgrounds: action == "reset" && args.get_flag("drop-backgrounds"),
+    };
+    let confirm = ui::needs_confirmation(args, &prompt, id, false)?;
+    let terminal = confirm && matches!(prompt, ui::Prompt::Terminal);
+    if dry_run || confirm {
         let info = if action == "reset" && !dry_run {
             Persona::preview_reset(home, id, options)
         } else {
             Persona::preview(home, id)
         }
         .map_err(|error| target.error(error))?;
-        let summary = summary(action, info, options);
-        if dry_run {
-            return Ok(format!("Dry run: {summary}"));
+        if json {
+            let plan = json!({
+                "action":action, "persona":id, "dry_run":true, "path":info.dir.to_string_lossy(),
+                "is_symlink":info.is_symlink, "has_models_json":info.has_models_json,
+                "seed_name":info.seed_name.as_ref().ok(), "error":info.seed_name.as_ref().err(),
+                "active_lease":info.active_lease.as_ref().map(crate::lease_json),
+                "force":options.force, "drop_backgrounds":options.drop_backgrounds,
+            });
+            writeln!(out, "{plan}")?;
+            return Ok(());
         }
-        writeln!(out, "{summary}")?;
-        write!(out, "Type {id} to {action} persona '{id}': ")?;
-        confirm_line(out, input, id)?;
+        let lines = summary(action, info, options, terminal);
+        if dry_run {
+            writeln!(out, "Dry run: {}", lines.join("\n"))?;
+            return Ok(());
+        }
+        if !prompt.confirm(out, action, &format!("persona '{id}'"), id, &lines)? {
+            return Ok(());
+        }
     }
 
     cancel.check()?;
-    if action == "delete" {
+    let message = if action == "delete" {
         let report =
             Persona::delete(home, id, options.force).map_err(|error| target.error(error))?;
-        return Ok(if report.removed_symlink {
+        if json {
+            json!({"action":action, "persona":id, "dry_run":false, "removed_symlink":report.removed_symlink}).to_string()
+        } else if report.removed_symlink {
             format!("Removed symlink for persona '{id}'.")
         } else {
             format!("Deleted persona '{id}'.")
-        });
-    }
-    let report = Persona::reset(home, id, options, cancel).map_err(|error| target.error(error))?;
-    Ok(format!(
-        "Reset persona '{id}'. Kept {} global and {} partner backgrounds.",
-        report.global_backgrounds, report.partner_backgrounds
-    ))
+        }
+    } else {
+        let report =
+            Persona::reset(home, id, options, cancel).map_err(|error| target.error(error))?;
+        if json {
+            json!({"action":action, "persona":id, "dry_run":false,
+                "global_backgrounds":report.global_backgrounds, "partner_backgrounds":report.partner_backgrounds,
+                "drop_backgrounds":options.drop_backgrounds}).to_string()
+        } else {
+            format!(
+                "Reset persona '{id}'. Kept {} global and {} partner backgrounds.",
+                report.global_backgrounds, report.partner_backgrounds
+            )
+        }
+    };
+    ui::finish(out, terminal, &message)
 }
 
-fn summary(action: &str, info: PersonaTargetInfo, options: ResetOptions) -> String {
+fn summary(
+    action: &str,
+    info: PersonaTargetInfo,
+    options: ResetOptions,
+    terminal: bool,
+) -> Vec<String> {
     let id = info.id;
     let name = info
         .seed_name
         .unwrap_or_else(|reason| format!("({reason})"));
+    let path = match std::env::home_dir().filter(|_| terminal) {
+        Some(home) => ui::short_path(&home, &info.dir),
+        None => info.dir.display().to_string(),
+    };
     let mut lines = vec![
         format!("{action} persona '{id}'"),
-        format!("Path: {}", single_line(&info.dir.to_string_lossy())),
+        format!("Path: {}", single_line(&path)),
         format!("Seed: {}", single_line(&name)),
         format!("Symlink: {}", info.is_symlink),
     ];
@@ -117,15 +126,10 @@ fn summary(action: &str, info: PersonaTargetInfo, options: ResetOptions) -> Stri
     } else {
         lines.push("Remove the persona and all its data.".into());
     }
-    lines.join("\n")
-}
-
-pub(super) fn confirm_line(out: &mut dyn Write, input: &mut dyn BufRead, id: &str) -> Result<()> {
-    out.flush()?;
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    if line.trim_end_matches(['\r', '\n']) != id {
-        return Err("Cancelled.".into());
+    if options.force {
+        lines.push(
+            "Force enabled. Bypassing busy and lease checks can disrupt other processes.".into(),
+        );
     }
-    Ok(())
+    lines
 }

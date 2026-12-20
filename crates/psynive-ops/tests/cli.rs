@@ -219,3 +219,192 @@ fn models_show_never_expands_api_key_env() {
         source
     );
 }
+
+#[test]
+fn grouped_help_topics_and_version_are_stdout_only() {
+    let invoke = |args: &[&str]| {
+        let output = Command::new(CLI).args(args).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let root = invoke(&["--help"]);
+    assert_eq!(invoke(&["-h"]), root);
+    assert_eq!(invoke(&["help"]), root);
+    let mut rest = root.as_str();
+    for label in [
+        "Setup:",
+        "ls ",
+        "create ",
+        "delete ",
+        "reset ",
+        "Data & models:",
+        "background ",
+        "note ",
+        "conversation ",
+        "models ",
+        "Learning:",
+        "learn ",
+        "reflection ",
+        "Inspection & maintenance:",
+        "inspect ",
+        "admin ",
+        "finish-forgetting ",
+        "help ",
+    ] {
+        rest = rest
+            .split_once(label)
+            .unwrap_or_else(|| panic!("{label} missing from {rest}"))
+            .1;
+    }
+    assert!(invoke(&["help", "delete"]).contains("--confirm"));
+    let topic = invoke(&["help", "models", "set"]);
+    assert!(topic.contains("--dry-run") && topic.contains("--json"));
+    assert_eq!(topic, invoke(&["models", "set", "--help"]));
+    assert!(invoke(&["admin", "apply", "-h"]).contains("--version <N>"));
+    for flag in ["--version", "-V"] {
+        assert_eq!(
+            invoke(&[flag]),
+            concat!("psynive-ops ", env!("CARGO_PKG_VERSION"), "\n")
+        );
+    }
+    let bad = Command::new(CLI)
+        .args(["help", "unknown"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(bad.stdout.is_empty());
+}
+
+#[test]
+fn json_model_plans_validate_without_writing_or_resolving_keys() {
+    use serde_json::{Value, json};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("personas/aoi/models.json");
+    let file = root.path().join("settings.json");
+    let seed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../psynive-verify/scripts/seed.json"
+    );
+    let invoke = |args: &[&str]| {
+        let output = Command::new(CLI)
+            .env("PSYNIVE_HOME", root.path())
+            .env("OPS_TEST_KEY", "secret-value")
+            .args(args)
+            .args(["--persona", "aoi"])
+            .output()
+            .unwrap();
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("secret-value"));
+        }
+        output
+    };
+    let models = |args: &[&str]| -> Value {
+        let output = invoke(&[&["models"][..], args, &["--json"]].concat());
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    assert!(invoke(&["create", "--seed", seed]).status.success());
+    assert_eq!(models(&["show"]), Value::Null);
+    let set = ["set", "--file", file.to_str().unwrap()];
+    let source = json!({"knowledge":{"enabled":true,"model":"test","api_key_env":"OPS_TEST_KEY"}});
+    std::fs::write(&file, source.to_string()).unwrap();
+    let plan = models(&[&set[..], &["--dry-run"]].concat());
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["file"], file.to_str().unwrap());
+    assert!(!path.exists());
+    assert_eq!(models(&set)["dry_run"], false);
+    assert_eq!(models(&["show"]), source);
+    for (action, enabled) in [("disable", false), ("enable", true)] {
+        let before = std::fs::read(&path).unwrap();
+        let plan = models(&[action, "knowledge", "--dry-run"]);
+        assert_eq!(plan["section"], "knowledge");
+        assert_eq!(plan["enabled"], enabled);
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(models(&[action, "knowledge"])["dry_run"], false);
+        assert_eq!(models(&["show"])["knowledge"]["enabled"], enabled);
+    }
+    for invalid_settings in [
+        r#"{"worker":{"max_calls_24h":0}}"#,
+        r#"{"knowledge":{"model":"test","enabled":"secret-value"}}"#,
+        r#"{"reflection":{"input_limit_bytes":"secret-value"}}"#,
+        r#"{"vector":{"dimensions":"secret-value"}}"#,
+    ] {
+        std::fs::write(&file, invalid_settings).unwrap();
+        let invalid = invoke(&[
+            "models",
+            "set",
+            "--file",
+            file.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ]);
+        assert_eq!(invalid.status.code(), Some(1));
+        assert!(invalid.stdout.is_empty());
+    }
+    assert_eq!(models(&["show"]), source);
+    std::fs::write(&path, r#"{"knowledge":{"api_key":"secret-value"}}"#).unwrap();
+    assert_eq!(models(&["show"])["knowledge"]["api_key"], "[redacted]");
+}
+
+#[test]
+fn argument_errors_only_name_known_commands_and_options() {
+    for (args, reason, help) in [
+        (
+            &["delete", "--dry-run"][..],
+            "Missing required option: --persona.",
+            "help delete",
+        ),
+        (
+            &["models", "set", "--persona", "private-value"],
+            "--file",
+            "help models set",
+        ),
+        (
+            &["models", "enable", "private-value", "--persona", "aoi"],
+            "section",
+            "help models enable",
+        ),
+        (
+            &[
+                "note",
+                "add",
+                "--text",
+                "private-value",
+                "--partner",
+                "alice",
+            ],
+            "--persona",
+            "help note add",
+        ),
+        (
+            &["delete", "--persona", "private-value", "--persona", "aoi"],
+            "--persona",
+            "help delete",
+        ),
+        (
+            &["reset", "--persona", "--private-value"],
+            "--persona",
+            "help reset",
+        ),
+        (&["ls", "--private-value"], "Unexpected argument", "help ls"),
+        (
+            &["help", "models", "private-value"],
+            "Unknown command",
+            "help models",
+        ),
+    ] {
+        let output = Command::new(CLI).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(!message.contains("private-value"), "{message}");
+        assert!(message.contains(reason), "{args:?}: {message}");
+        assert!(
+            message.contains(&format!("Run psynive-ops {help}.")),
+            "{message}"
+        );
+    }
+}
