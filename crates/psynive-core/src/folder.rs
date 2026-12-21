@@ -322,6 +322,17 @@ fn inspect_database<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) 
     read(&db)
 }
 
+fn reject_shared(db: &Connection) -> Result<()> {
+    let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if found == crate::SHARED_VERSION {
+        return Err(Error::UnsupportedSchema {
+            found,
+            expected: crate::STANDALONE_VERSION,
+        });
+    }
+    Ok(())
+}
+
 fn lease(db: &Connection) -> Result<Option<LearningLeaseInfo>> {
     if db.table_exists(None, "learning_lease")?
         && let Some(info) = Psynive::read_active_lease(db)?
@@ -434,6 +445,7 @@ impl Persona {
         }
         let mut active_lease = None;
         let seed = inspect_database(&dir, |db| {
+            reject_shared(db)?;
             active_lease = lease(db).ok().flatten();
             let seed = seed_from(db)?;
             if !reset.is_some_and(|options| options.drop_backgrounds) {
@@ -441,6 +453,10 @@ impl Persona {
             }
             Ok(seed)
         });
+        // A shared store is never a candidate, even for damaged-folder removal.
+        if let Err(error @ Error::UnsupportedSchema { .. }) = seed {
+            return Err(error);
+        }
         let seed_name = if reset.is_some() {
             Ok(seed?.name)
         } else {
@@ -460,6 +476,17 @@ impl Persona {
     /// Force bypasses both the learning lease and the memory lock.
     pub fn delete(home: &Home, id: &str, force: bool) -> Result<DeleteReport> {
         let (dir, kind, guard) = locked_target(home, id, exclusive_lock)?;
+        // A directory in place of persona.db cannot hold a shared schema.
+        // Leave it to removal_lock so force can still remove a damaged folder.
+        if (kind.is_dir() || (kind.is_symlink() && dir.is_dir()))
+            && !dir.join("persona.db").is_dir()
+        {
+            match inspect_database(&dir, reject_shared) {
+                Ok(()) | Err(Error::SeedMissing) => {}
+                Err(Error::Sqlite(error)) if corrupt(error.sqlite_error_code()) => {}
+                Err(error) => return Err(error),
+            }
+        }
         if kind.is_dir() {
             let lock = removal_lock(&dir, force)?;
             let backup = dir.with_file_name(format!(".deleting-{}", uuid::Uuid::new_v4()));
@@ -504,6 +531,7 @@ impl Persona {
         }
         cancel.check()?;
         let db = open_database(&dir)?;
+        reject_shared(&db)?;
         let seed = seed_from(&db)?;
         if !options.force && lease(&db)?.is_some() {
             return Err(Error::Leased);

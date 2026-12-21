@@ -333,3 +333,140 @@ fn partner_cleanup_keeps_other_partners_pending_and_ignores_host_scopes() {
         "Beacon work"
     );
 }
+
+#[test]
+fn shared_turn_requires_both_keys_and_recovers_after_provenance_rollback() {
+    let root = tempdir().unwrap();
+    let core = Arc::new(Core::open(root.path().join("host.db")).unwrap());
+    let dir = root.path().join("persona");
+    let c = &Cancel::new();
+    let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    let user = message("original");
+    for missing in [None, Some("")] {
+        for (u, r) in [
+            (
+                TurnMessage {
+                    dedupe_key: missing,
+                    ..user
+                },
+                REPLY,
+            ),
+            (
+                user,
+                TurnMessage {
+                    dedupe_key: missing,
+                    ..REPLY
+                },
+            ),
+        ] {
+            assert!(matches!(
+                sdk.commit_turn(PARTNER, "session", u, r, c),
+                Err(Error::Invalid("dedupe_key"))
+            ));
+        }
+    }
+    assert!(core.list_scopes(c).unwrap().is_empty());
+    sdk.0
+        .db
+        .execute_batch(
+            "CREATE TRIGGER interrupt_turn BEFORE INSERT ON recorded_input
+         WHEN NEW.owner='persona' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        sdk.commit_turn(PARTNER, "session", user, REPLY, c),
+        Err(Error::Sqlite(_))
+    ));
+    let scope = sdk.0.scope(PARTNER).unwrap().unwrap();
+    let originals = || core.export_memories(scope, 10, None, c).unwrap().memories;
+    let before = originals();
+    assert_eq!(before.len(), 2);
+    assert!(sdk.list_traces(PARTNER).unwrap().is_empty());
+    sdk.0
+        .db
+        .execute_batch("DROP TRIGGER interrupt_turn")
+        .unwrap();
+    drop(sdk);
+    let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
+    let (id, _) = sdk.commit_turn(PARTNER, "session", user, REPLY, c).unwrap();
+    assert_eq!(originals(), before);
+    assert_eq!(context(&sdk, c).recent.len(), 2);
+    let traces = sdk.list_traces(PARTNER).unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].input_id, id);
+}
+
+#[test]
+fn standalone_management_rejects_shared_personas_even_with_force() {
+    let root = tempdir().unwrap();
+    let home = Home::resolve(Some(root.path())).unwrap();
+    let dir = home.persona_dir("shared").unwrap();
+    let core = Arc::new(Core::open(root.path().join("host.db")).unwrap());
+    let c = &Cancel::new();
+    let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    sdk.record_note(PARTNER, "keep", 1, None, c).unwrap();
+    let bindings = sdk.scope_bindings(c).unwrap();
+    drop(sdk);
+    assert!(matches!(
+        Persona::preview(&home, "shared"),
+        Err(Error::UnsupportedSchema { .. })
+    ));
+    for force in [false, true] {
+        assert!(matches!(
+            Persona::delete(&home, "shared", force),
+            Err(Error::UnsupportedSchema { .. })
+        ));
+        for drop_backgrounds in [false, true] {
+            let options = ResetOptions {
+                force,
+                drop_backgrounds,
+            };
+            assert!(matches!(
+                Persona::preview_reset(&home, "shared", options),
+                Err(Error::UnsupportedSchema { .. })
+            ));
+            assert!(matches!(
+                Persona::reset(&home, "shared", options, c),
+                Err(Error::UnsupportedSchema { .. })
+            ));
+        }
+    }
+    assert!(!dir.join("memory.db").exists());
+    assert_eq!(
+        SharedPersona::open(&dir, core)
+            .unwrap()
+            .scope_bindings(c)
+            .unwrap(),
+        bindings
+    );
+}
+
+#[test]
+fn shared_open_requires_every_registered_scope_in_the_supplied_store() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("persona");
+    let core = Arc::new(Core::open(root.path().join("host.db")).unwrap());
+    let other = Arc::new(Core::open(root.path().join("other.db")).unwrap());
+    let c = &Cancel::new();
+    let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    sdk.commit_turn(PARTNER, "session", message("hello"), REPLY, c)
+        .unwrap();
+    drop(sdk);
+    assert!(matches!(
+        SharedPersona::open(&dir, other.clone()),
+        Err(Error::Memory(memnive_core::Error::UnknownScope))
+    ));
+    assert!(other.list_scopes(c).unwrap().is_empty());
+    let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
+    sdk.record_note(PARTNER, "note", 1, None, c).unwrap();
+    let notes = sdk.0.notes_scope(PARTNER, false, c).unwrap().unwrap();
+    drop(sdk);
+    core.delete_scope(notes, c).unwrap();
+    assert!(matches!(
+        SharedPersona::open(&dir, core),
+        Err(Error::Memory(memnive_core::Error::UnknownScope))
+    ));
+}

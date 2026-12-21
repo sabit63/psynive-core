@@ -61,6 +61,7 @@ pub struct SharedPersona(pub(crate) Psynive);
 
 impl SharedPersona {
     /// Opens or creates persona.db only. Call [Self::import_seed] for a new persona.
+    /// Returns a memory UnknownScope error if any registered scope is missing.
     /// Dropping the handle releases its reference to the host's store.
     pub fn open(dir: &Path, memory: Arc<Core>) -> Result<Self> {
         Psynive::open_store(dir, Some(memory)).map(Self)
@@ -121,7 +122,7 @@ impl SharedPersona {
             .prepare_turn_context_with_selection(input, None, cancel, select)
     }
 
-    /// Saves both sides together in each store. Retry with the same distinct
+    /// Both messages require distinct, nonempty dedupe keys. Retry with the same
     /// keys and original timestamps if interrupted between stores.
     pub fn commit_turn(
         &self,
@@ -132,6 +133,12 @@ impl SharedPersona {
         cancel: &Cancel,
     ) -> Result<(InputId, InputId)> {
         validate_ids(partner, session)?;
+        if [utterance, reply]
+            .iter()
+            .any(|m| m.dedupe_key.is_none_or(str::is_empty))
+        {
+            return Err(Error::Invalid("dedupe_key"));
+        }
         utterance.validate_pair(reply)?;
         self.0.save_pair(partner, session, utterance, reply, cancel)
     }

@@ -155,6 +155,9 @@ impl Default for Policy {
     }
 }
 
+const STANDALONE_VERSION: i32 = 1;
+const SHARED_VERSION: i32 = 0x5053_0001;
+
 /// One persona and its partners' memories.
 pub struct Psynive {
     memory: Arc<Core>,
@@ -197,7 +200,11 @@ impl Psynive {
         // A standalone SDK (including older versions) must never attach memory.db
         // to a persona whose input IDs belong to a host database.
         let shared = memory.is_some();
-        let version = if shared { 0x5053_0001 } else { 1 };
+        let version = if shared {
+            SHARED_VERSION
+        } else {
+            STANDALONE_VERSION
+        };
         let check_schema = |db: &Connection| -> Result<i32> {
             let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let fresh = found == 0 && !db.query_row(
@@ -297,22 +304,31 @@ impl Psynive {
             tx.commit()?;
         }
 
-        memory.register_environment(
+        let sdk = Self {
+            memory,
+            shared,
+            db,
+            seed: OnceCell::new(),
+            policy: Policy::default(),
+        };
+        let cancel = Cancel::new();
+        if shared {
+            // An empty get_many checks the scope ID without reading originals.
+            // Reject a mismatched store before registering our environment.
+            for (_, id) in sdk.local_scopes(&cancel)? {
+                sdk.memory.get_many(id, &[], &cancel)?;
+            }
+        }
+        sdk.memory.register_environment(
             ENVIRONMENT,
             &EnvironmentInfo {
                 name: "psynive-core".into(),
                 os: std::env::consts::OS.into(),
                 os_version: "unknown".into(),
             },
-            &Cancel::new(),
+            &cancel,
         )?;
-        Ok(Self {
-            memory,
-            shared,
-            db,
-            seed: OnceCell::new(),
-            policy: Policy::default(),
-        })
+        Ok(sdk)
     }
 
     fn truncate_wal_after_delete(&self) {

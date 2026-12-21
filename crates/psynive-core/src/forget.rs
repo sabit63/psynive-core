@@ -284,7 +284,9 @@ impl Psynive {
                 .copied()
                 .filter(|id| note_inputs.binary_search(id).is_err())
                 .collect();
-            cleaned.extend(self.memory.forget(scope, &utterances, cancel)?);
+            if !utterances.is_empty() {
+                cleaned.extend(self.memory.forget(scope, &utterances, cancel)?);
+            }
         }
         if let Some(scope) = note_scope
             && !note_inputs.is_empty()
