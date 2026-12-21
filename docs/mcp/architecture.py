@@ -134,7 +134,7 @@ muted(IL, worker_top + 44, "人格がオンのフォルダでは、SDK を呼ぶ
 work_bottom = panel(IL, worker_top + 58, COL, "作業の記憶（フォルダに結ぶ）",
                     ["読む・書く・忘れる", "会話の自動保存", "知識の生成と埋め込み", "（どれも、許した Scope だけ）"], "memnive")
 branch_bottom = panel(RIGHT, worker_top + 58, COL, "人格がオンのとき",
-                      ["フォルダの設定から、人格と相手を引く", "memory_read: 人格の覚え書きと背景を、読める範囲に足す",
+                      ["フォルダの設定から、人格を引く", "memory_read: 人格の覚え書きと背景を、読める範囲に足す",
                        "memory_write: 覚え書きのときだけ、SDK を通す",
                        "memory_forget: 人格の会話と覚え書きは、SDK が消す"], "memnive")
 assert work_bottom == branch_bottom
@@ -181,7 +181,7 @@ arrow(state_mid, sdk_bottom + 2, store_top - 3)
 muted(state_mid + 8, worker_bottom + 24, "考えと痕跡", 11.5)
 settings_top = store_top + db_h + 12
 settings_bottom = panel(IL, settings_top, COL, "directories.v1.json（フォルダの設定）",
-                        ["persona の欄: どの人格と、どの相手として話すか", "親の設定が子に効き、止めた場所では人格も止まる"],
+                        ["persona の欄: どの人格と話すか", "親の設定が子に効き、止めた場所では人格も止まる"],
                         "file", 11)
 panel(RIGHT, settings_top, COL, "人格の Scope の対応（memnive の設定）",
       ["Scope の ID ごとに、人格・相手・用途を持つ", "対応のない予約名の Scope は、読ませない"], "file", 11)
