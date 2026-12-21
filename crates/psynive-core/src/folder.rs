@@ -324,7 +324,8 @@ fn inspect_database<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) 
 
 fn reject_shared(db: &Connection) -> Result<()> {
     let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if found == crate::SHARED_VERSION {
+    // Protect the entire shared namespace, including versions this SDK cannot open.
+    if found >> 16 == crate::SHARED_VERSION >> 16 {
         return Err(Error::UnsupportedSchema {
             found,
             expected: crate::STANDALONE_VERSION,

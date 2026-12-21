@@ -153,6 +153,11 @@ impl Embedder for PrecomputedEmbedder {
     }
 }
 
+// dedupe_scopes looks across the store. Keep host keys private to their scope.
+fn shared_turn_key(scope: ScopeId, key: &[u8]) -> Vec<u8> {
+    [b"psynive\0".as_slice(), scope.as_bytes(), key].concat()
+}
+
 impl Psynive {
     pub(super) fn save_pair(
         &self,
@@ -162,28 +167,59 @@ impl Psynive {
         reply: TurnMessage<'_>,
         cancel: &Cancel,
     ) -> Result<(InputId, InputId)> {
+        let (tx, message_id, reply_id) =
+            self.record_pair(partner, session_id, utterance, reply, cancel)?;
+        tx.commit()?;
+        Ok((message_id, reply_id))
+    }
+
+    // Leave provenance uncommitted so a shared persona can record the turn atomically.
+    pub(super) fn record_pair(
+        &self,
+        partner: &str,
+        session_id: &str,
+        utterance: TurnMessage<'_>,
+        reply: TurnMessage<'_>,
+        cancel: &Cancel,
+    ) -> Result<(rusqlite::Transaction<'_>, InputId, InputId)> {
         let name = self.seed()?.name;
         crate::validate_distinct_partner(partner, &name)?;
+        // A shared save writes both originals together, even if provenance later
+        // rolls back. Reject a partial retry before session() can register a new ID.
+        let shared_retry = if self.shared
+            && let Some(scope) = self.scope(partner)?
+        {
+            let (Some(u), Some(r)) = (utterance.dedupe_key, reply.dedupe_key) else {
+                return Err(Error::Invalid("dedupe_key"));
+            };
+            let keys = [u, r].map(|key| shared_turn_key(scope, key.as_bytes()));
+            let scopes = self.memory.dedupe_scopes(&keys, cancel)?;
+            let known = scopes[0].contains(&scope);
+            if known != scopes[1].contains(&scope) {
+                return Err(memnive_core::Error::Conflict.into());
+            }
+            known
+        } else {
+            false
+        };
         let (scope, session) = self.session(partner, session_id, cancel)?;
         let mut inputs = [
             utterance.save_input(scope, session, partner.to_owned(), "utterance"),
             reply.save_input(scope, session, name, "turn"),
         ];
-        // dedupe_scopes looks up key metadata across the store. Keep shared
-        // turn keys private to their scope even when hosts reuse the same key.
-        if self.shared {
-            for input in &mut inputs {
-                if let Some(key) = &mut input.dedupe_key {
-                    *key = [b"psynive\0".as_slice(), scope.as_bytes(), key].concat();
-                }
-            }
-        }
         // A conflict in save_many would skip only that side. With one writer
         // per persona, save on a known key can only match or reject it.
-        for input in &inputs {
-            if let Some(key) = &input.dedupe_key
-                && self.memory.dedupe_scopes(&[key], cancel)?[0].contains(&scope)
-            {
+        for input in &mut inputs {
+            let Some(key) = &mut input.dedupe_key else {
+                continue;
+            };
+            let known = if self.shared {
+                *key = shared_turn_key(scope, key);
+                shared_retry
+            } else {
+                self.memory.dedupe_scopes(&[key], cancel)?[0].contains(&scope)
+            };
+            if known {
                 let id = self.memory.save(input, cancel)?;
                 if self.is_forgotten(id)? {
                     return Err(Error::Forgotten);
@@ -201,8 +237,7 @@ impl Psynive {
         let tx = self.record_input(message_id, partner, "partner")?;
         self.insert_owner(&tx, reply_id, partner, "persona")?;
         self.insert_trace(&tx, partner, session_id, message_id, utterance.occurred_at)?;
-        tx.commit()?;
-        Ok((message_id, reply_id))
+        Ok((tx, message_id, reply_id))
     }
 }
 

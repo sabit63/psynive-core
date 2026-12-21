@@ -4,11 +4,26 @@ use crate::{
     SearchMemoriesOutput, Seed, Trace, TurnContext, TurnContextInput, TurnMessage, validate_ids,
 };
 use memnive_core::{Core, ScopeId};
+use rusqlite::{OptionalExtension, params};
 use std::{path::Path, sync::Arc};
 use uuid::Uuid;
 
 /// Hosts should reserve this prefix, including names without a known binding.
 pub const SHARED_SCOPE_PREFIX: &str = "psynive-";
+
+/// Whether the host supplied persona context for the reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextDelivery {
+    Supplied,
+    /// Includes turns for which the host cannot confirm delivery.
+    NotSupplied,
+}
+
+struct TurnMatch {
+    inputs: (InputId, InputId),
+    exact: bool,
+    present: bool,
+}
 
 /// The partner and use of a scope in the host's database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,37 +138,152 @@ impl SharedPersona {
             .prepare_turn_context_with_selection(input, None, cancel, select)
     }
 
-    /// Both messages require distinct, nonempty dedupe keys. Retry with the same
-    /// keys and original timestamps if interrupted between stores.
+    /// Commits both messages and the first delivery report for this turn.
+    /// Retry with the same keys and original timestamps if interrupted between stores.
+    /// Keys must be opaque and free of message content because they remain in
+    /// persona.db after the originals are forgotten.
+    ///
+    /// # Errors
+    /// Missing or empty keys are invalid. Reusing either key outside its original
+    /// pair for this partner returns a memory conflict. Retrying a pair with
+    /// either input forgotten returns [Error::Forgotten].
     pub fn commit_turn(
         &self,
         partner: &str,
         session: &str,
         utterance: TurnMessage<'_>,
         reply: TurnMessage<'_>,
+        delivery: ContextDelivery,
         cancel: &Cancel,
     ) -> Result<(InputId, InputId)> {
-        validate_ids(partner, session)?;
-        if [utterance, reply]
-            .iter()
-            .any(|m| m.dedupe_key.is_none_or(str::is_empty))
-        {
-            return Err(Error::Invalid("dedupe_key"));
+        fn key(value: Option<&str>) -> Result<&str> {
+            value
+                .filter(|s| !s.is_empty())
+                .ok_or(Error::Invalid("dedupe_key"))
         }
+        validate_ids(partner, session)?;
+        let utterance_key = key(utterance.dedupe_key)?;
+        let reply_key = key(reply.dedupe_key)?;
         utterance.validate_pair(reply)?;
-        self.0.save_pair(partner, session, utterance, reply, cancel)
+        cancel.check()?;
+
+        // Check before registering a session or saving either original.
+        let existing = self.match_turn(partner, utterance_key, reply_key)?;
+        if let Some(turn) = &existing {
+            if !turn.exact {
+                return Err(memnive_core::Error::Conflict.into());
+            }
+            if self.0.is_forgotten(turn.inputs.0)? || self.0.is_forgotten(turn.inputs.1)? {
+                return Err(Error::Forgotten);
+            }
+            if !turn.present {
+                return Ok(turn.inputs);
+            }
+        }
+
+        // Present retries still go through the memory store's full content check.
+        let (tx, utterance_id, reply_id) = self
+            .0
+            .record_pair(partner, session, utterance, reply, cancel)?;
+        if let Some(turn) = existing {
+            if turn.inputs != (utterance_id, reply_id) {
+                return Err(memnive_core::Error::Conflict.into());
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO shared_turn(partner_id, utterance_id, reply_id, utterance_key,
+                                         reply_key, completed_at, context_supplied)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    partner,
+                    utterance_id,
+                    reply_id,
+                    utterance_key,
+                    reply_key,
+                    reply.occurred_at,
+                    delivery == ContextDelivery::Supplied
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok((utterance_id, reply_id))
     }
 
+    fn match_turn(&self, partner: &str, utterance: &str, reply: &str) -> Result<Option<TurnMatch>> {
+        // Both roles share one namespace. Probe each unique index separately to
+        // avoid scanning every turn for this partner. Any non-exact hit conflicts.
+        let mut stmt = self.0.db.prepare_cached(
+            "SELECT utterance_id, reply_id, utterance_key = ?2 AND reply_key = ?3,
+                    text_state = 'present'
+             FROM shared_turn WHERE turn_id IN (
+                 SELECT turn_id FROM shared_turn WHERE partner_id = ?1 AND utterance_key IN (?2, ?3)
+                 UNION ALL
+                 SELECT turn_id FROM shared_turn WHERE partner_id = ?1 AND reply_key IN (?2, ?3)
+             )",
+        )?;
+        Ok(stmt
+            .query_row((partner, utterance, reply), |row| {
+                Ok(TurnMatch {
+                    inputs: (row.get(0)?, row.get(1)?),
+                    exact: row.get(2)?,
+                    present: row.get(3)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Looks up a committed pair even after text removal or forgetting.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid partner ID or a database read failure.
+    pub fn turn_inputs(
+        &self,
+        partner: &str,
+        utterance_key: &str,
+    ) -> Result<Option<(InputId, InputId)>> {
+        Psynive::validate_partner_id(partner)?;
+        Ok(self
+            .0
+            .db
+            .query_row(
+                "SELECT utterance_id, reply_id FROM shared_turn
+                 WHERE partner_id = ? AND utterance_key = ?",
+                (partner, utterance_key),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Makes the partner's notes scope available through [Self::scope_bindings].
+    ///
+    /// # Errors
+    /// Returns an error for an invalid partner ID, cancellation or store failure.
+    pub fn ensure_notes_scope(&self, partner: &str, cancel: &Cancel) -> Result<ScopeId> {
+        Psynive::validate_partner_id(partner)?;
+        self.0
+            .notes_scope(partner, true, cancel)?
+            .ok_or_else(|| memnive_core::Error::ScopeConflict.into())
+    }
+
+    /// Saves a note unless its text matches the last surviving note in save order.
+    /// In that case the original ID and timestamp are retained.
     pub fn record_note(
         &self,
         partner: &str,
         text: &str,
         occurred_at: i64,
-        dedupe_key: Option<&str>,
         cancel: &Cancel,
     ) -> Result<InputId> {
+        let scope = self.ensure_notes_scope(partner, cancel)?;
+        let mut latest = None;
+        self.0.for_each_note(scope, cancel, |note| {
+            latest = (note.text == text).then_some(note.input_id);
+        })?;
+        if let Some(id) = latest {
+            return Ok(id);
+        }
         self.0
-            .record_note(partner, text, occurred_at, dedupe_key, cancel)
+            .save_material(scope, text, Some(occurred_at), None, cancel)
     }
 
     pub fn record_background(

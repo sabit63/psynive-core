@@ -571,8 +571,18 @@ impl Psynive {
     }
 
     fn note_messages(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<Vec<Message>> {
-        let mut position = None;
         let mut notes = Vec::new();
+        self.for_each_note(scope_id, cancel, |note| notes.push(note))?;
+        Ok(notes)
+    }
+
+    pub(super) fn for_each_note(
+        &self,
+        scope_id: ScopeId,
+        cancel: &Cancel,
+        mut visit: impl FnMut(Message),
+    ) -> Result<()> {
+        let mut position = None;
         loop {
             let page = self
                 .memory
@@ -585,7 +595,7 @@ impl Psynive {
             let forgotten = self.forgotten_inputs(&ids)?;
             for memory in page.memories {
                 if !forgotten.contains(&memory.attributes.input_id) {
-                    notes.push(Message {
+                    visit(Message {
                         input_id: memory.attributes.input_id,
                         speaker: memory.attributes.speaker.unwrap_or_default(),
                         text: memory.body,
@@ -601,7 +611,7 @@ impl Psynive {
                 break;
             }
         }
-        Ok(notes)
+        Ok(())
     }
 
     fn recent_messages(

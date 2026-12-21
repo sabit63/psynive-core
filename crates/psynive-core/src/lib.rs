@@ -79,7 +79,7 @@ pub use reflection::{
     ReflectionInputRejected, ReflectionMaterial, ReflectionProbe, ReflectionReply,
     ReflectionRequest, ReflectionResult, ReflectionRun, ReflectionStatus, ReflectionTooLarge,
 };
-pub use shared::{SHARED_SCOPE_PREFIX, ScopePurpose, SharedPersona};
+pub use shared::{ContextDelivery, SHARED_SCOPE_PREFIX, ScopePurpose, SharedPersona};
 pub use value::{ValueState, ValueTrace};
 
 use memnive_core::{ConversationId, Core, EnvironmentId, EnvironmentInfo, SaveInput, ScopeId};
@@ -156,7 +156,7 @@ impl Default for Policy {
 }
 
 const STANDALONE_VERSION: i32 = 1;
-const SHARED_VERSION: i32 = 0x5053_0001;
+const SHARED_VERSION: i32 = 0x5053_0002;
 
 /// One persona and its partners' memories.
 pub struct Psynive {
@@ -292,12 +292,7 @@ impl Psynive {
             tx.execute_batch(include_str!("schema.sql"))?;
             if found != version {
                 if shared {
-                    tx.execute_batch(
-                        "CREATE TABLE shared_material (
-                             name TEXT PRIMARY KEY NOT NULL,
-                             scope_id BLOB NOT NULL UNIQUE
-                         ) STRICT, WITHOUT ROWID",
-                    )?;
+                    tx.execute_batch(include_str!("shared.sql"))?;
                 }
                 tx.pragma_update(None, "user_version", version)?;
             }

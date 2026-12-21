@@ -1,4 +1,5 @@
 use super::*;
+use ContextDelivery::{NotSupplied, Supplied};
 use std::collections::HashSet;
 
 const PARTNER: &str = "alice-with-a-partner-id-of-forty-letters";
@@ -71,13 +72,20 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
         host_memory(&core, "psynive-unbound", c),
     ];
     let (foreign, _) = other
-        .commit_turn(PARTNER, "session", message("Beacon other"), REPLY, c)
+        .commit_turn(
+            PARTNER,
+            "session",
+            message("Beacon other"),
+            REPLY,
+            Supplied,
+            c,
+        )
         .unwrap();
     other
-        .record_note(PARTNER, "Beacon other note", 30, Some("note"), c)
+        .record_note(PARTNER, "Beacon other note", 30, c)
         .unwrap();
     other
-        .record_note("other-only", "Beacon secret", 31, None, c)
+        .record_note("other-only", "Beacon secret", 31, c)
         .unwrap();
     other
         .record_background(
@@ -99,12 +107,10 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
     assert!(empty.notes.is_empty() && empty.background.is_empty() && empty.recent.is_empty());
     let utterance = message("Beacon first");
     let pair = sdk
-        .commit_turn(PARTNER, "session", utterance, REPLY, c)
+        .commit_turn(PARTNER, "session", utterance, REPLY, Supplied, c)
         .unwrap();
     let (id, reply) = pair;
-    let note = sdk
-        .record_note(PARTNER, "Beacon note", 5, Some("note"), c)
-        .unwrap();
+    let note = sdk.record_note(PARTNER, "Beacon note", 5, c).unwrap();
     let global = sdk
         .record_background(&BeliefScope::Global, "Beacon global", None, None, c)
         .unwrap();
@@ -158,7 +164,7 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
         HashSet::from([global, personal])
     );
     assert_eq!(
-        sdk.commit_turn(PARTNER, "session", utterance, REPLY, c)
+        sdk.commit_turn(PARTNER, "session", utterance, REPLY, Supplied, c)
             .unwrap(),
         pair
     );
@@ -171,7 +177,7 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
         ..utterance
     };
     assert!(matches!(
-        sdk.commit_turn(PARTNER, "session", extra, changed, c),
+        sdk.commit_turn(PARTNER, "session", extra, changed, Supplied, c),
         Err(Error::Memory(memnive_core::Error::Conflict))
     ));
     let conversation = sdk.0.scope(PARTNER).unwrap().unwrap();
@@ -230,6 +236,11 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
     assert_eq!((report.traces, report.memories), (1, 1));
     assert!(sdk.list_traces(PARTNER).unwrap().is_empty());
     assert!(core.get(conversation, id, c).unwrap().is_none());
+    assert!(matches!(
+        sdk.commit_turn(PARTNER, "session", utterance, REPLY, Supplied, c),
+        Err(Error::Forgotten)
+    ));
+    assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), Some(pair));
     assert!(sdk.memory_context(PARTNER, id, 0, 0, c).is_err());
     assert!(
         sdk.search_memories(&search, c)
@@ -265,7 +276,20 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
     let reopened = Arc::new(Core::open(path).unwrap());
     let sdk = SharedPersona::open(&dir, reopened).unwrap();
     assert_eq!(sdk.scope_bindings(c).unwrap(), bindings);
-    sdk.commit_turn(PARTNER, "next", message("New message"), REPLY, c)
+    assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), Some(pair));
+    assert!(matches!(
+        sdk.commit_turn(PARTNER, "session", utterance, REPLY, Supplied, c),
+        Err(Error::Forgotten)
+    ));
+    let next = TurnMessage {
+        dedupe_key: Some("next-user"),
+        ..message("New message")
+    };
+    let reply = TurnMessage {
+        dedupe_key: Some("next-reply"),
+        ..REPLY
+    };
+    sdk.commit_turn(PARTNER, "next", next, reply, Supplied, c)
         .unwrap();
     assert_eq!(sdk.list_traces(PARTNER).unwrap().len(), 1);
 }
@@ -304,7 +328,7 @@ fn partner_cleanup_keeps_other_partners_pending_and_ignores_host_scopes() {
     sdk.import_seed(&seed()).unwrap();
     let (work, hidden) = host_memory(&core, "notes-work", c);
     for partner in ["alice", "bob"] {
-        let id = sdk.record_note(partner, partner, 10, None, c).unwrap();
+        let id = sdk.record_note(partner, partner, 10, c).unwrap();
         interrupt_after_commit(&mut sdk.0, partner, &[id]);
     }
     sdk.0
@@ -361,7 +385,7 @@ fn shared_turn_requires_both_keys_and_recovers_after_provenance_rollback() {
             ),
         ] {
             assert!(matches!(
-                sdk.commit_turn(PARTNER, "session", u, r, c),
+                sdk.commit_turn(PARTNER, "session", u, r, Supplied, c),
                 Err(Error::Invalid("dedupe_key"))
             ));
         }
@@ -370,18 +394,20 @@ fn shared_turn_requires_both_keys_and_recovers_after_provenance_rollback() {
     sdk.0
         .db
         .execute_batch(
-            "CREATE TRIGGER interrupt_turn BEFORE INSERT ON recorded_input
-         WHEN NEW.owner='persona' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+            "CREATE TRIGGER interrupt_turn AFTER INSERT ON shared_turn
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
         )
         .unwrap();
     assert!(matches!(
-        sdk.commit_turn(PARTNER, "session", user, REPLY, c),
+        sdk.commit_turn(PARTNER, "session", user, REPLY, Supplied, c),
         Err(Error::Sqlite(_))
     ));
     let scope = sdk.0.scope(PARTNER).unwrap().unwrap();
     let originals = || core.export_memories(scope, 10, None, c).unwrap().memories;
     let before = originals();
     assert_eq!(before.len(), 2);
+    assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), None);
+    assert!(context(&sdk, c).recent.is_empty());
     assert!(sdk.list_traces(PARTNER).unwrap().is_empty());
     sdk.0
         .db
@@ -389,7 +415,35 @@ fn shared_turn_requires_both_keys_and_recovers_after_provenance_rollback() {
         .unwrap();
     drop(sdk);
     let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
-    let (id, _) = sdk.commit_turn(PARTNER, "session", user, REPLY, c).unwrap();
+    let fresh_user = TurnMessage {
+        dedupe_key: Some("fresh-user"),
+        ..user
+    };
+    let fresh_reply = TurnMessage {
+        dedupe_key: Some("fresh-reply"),
+        ..REPLY
+    };
+    let changes = sdk.0.db.total_changes();
+    for (u, r) in [(user, fresh_reply), (fresh_user, REPLY)] {
+        for session in ["session", "unused"] {
+            assert!(matches!(
+                sdk.commit_turn(PARTNER, session, u, r, Supplied, c),
+                Err(Error::Memory(memnive_core::Error::Conflict))
+            ));
+        }
+    }
+    assert_eq!(sdk.0.db.total_changes(), changes);
+    assert_eq!(originals(), before);
+    assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), None);
+    let pair = sdk
+        .commit_turn(PARTNER, "session", user, REPLY, NotSupplied, c)
+        .unwrap();
+    assert_eq!(
+        pair,
+        (before[0].attributes.input_id, before[1].attributes.input_id)
+    );
+    assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), Some(pair));
+    let (id, _) = pair;
     assert_eq!(originals(), before);
     assert_eq!(context(&sdk, c).recent.len(), 2);
     let traces = sdk.list_traces(PARTNER).unwrap();
@@ -406,7 +460,7 @@ fn standalone_management_rejects_shared_personas_even_with_force() {
     let c = &Cancel::new();
     let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
     sdk.import_seed(&seed()).unwrap();
-    sdk.record_note(PARTNER, "keep", 1, None, c).unwrap();
+    sdk.record_note(PARTNER, "keep", 1, c).unwrap();
     let bindings = sdk.scope_bindings(c).unwrap();
     drop(sdk);
     assert!(matches!(
@@ -452,7 +506,7 @@ fn shared_open_requires_every_registered_scope_in_the_supplied_store() {
     let c = &Cancel::new();
     let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
     sdk.import_seed(&seed()).unwrap();
-    sdk.commit_turn(PARTNER, "session", message("hello"), REPLY, c)
+    sdk.commit_turn(PARTNER, "session", message("hello"), REPLY, Supplied, c)
         .unwrap();
     drop(sdk);
     assert!(matches!(
@@ -461,7 +515,7 @@ fn shared_open_requires_every_registered_scope_in_the_supplied_store() {
     ));
     assert!(other.list_scopes(c).unwrap().is_empty());
     let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
-    sdk.record_note(PARTNER, "note", 1, None, c).unwrap();
+    sdk.record_note(PARTNER, "note", 1, c).unwrap();
     let notes = sdk.0.notes_scope(PARTNER, false, c).unwrap().unwrap();
     drop(sdk);
     core.delete_scope(notes, c).unwrap();
@@ -485,15 +539,22 @@ fn shared_handles_reject_new_scopes_when_an_existing_scope_is_missing() {
     assert!(second_core.list_scopes(c).unwrap().is_empty());
 
     first
-        .commit_turn(PARTNER, "session", message("hello"), REPLY, c)
+        .commit_turn(PARTNER, "session", message("hello"), REPLY, Supplied, c)
         .unwrap();
     for result in [
-        second.record_note(PARTNER, "note", 1, None, c).map(|_| ()),
+        second.record_note(PARTNER, "note", 1, c).map(|_| ()),
         second
             .record_background(&BeliefScope::Global, "background", None, None, c)
             .map(|_| ()),
         second
-            .commit_turn("new-partner", "session", message("hello"), REPLY, c)
+            .commit_turn(
+                "new-partner",
+                "session",
+                message("hello"),
+                REPLY,
+                Supplied,
+                c,
+            )
             .map(|_| ()),
     ] {
         assert!(matches!(
@@ -502,4 +563,242 @@ fn shared_handles_reject_new_scopes_when_an_existing_scope_is_missing() {
         ));
         assert!(second_core.list_scopes(c).unwrap().is_empty());
     }
+}
+
+#[test]
+fn shared_turn_keeps_first_delivery_and_completion_order_across_reopen() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let c = &Cancel::new();
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    let first = message("first");
+    let next = TurnMessage {
+        dedupe_key: Some("user2"),
+        ..message("second")
+    };
+    let reply = TurnMessage {
+        dedupe_key: Some("reply2"),
+        ..REPLY
+    };
+    let a = sdk
+        .commit_turn(PARTNER, "session", first, REPLY, NotSupplied, c)
+        .unwrap();
+    let b = sdk
+        .commit_turn(PARTNER, "session", next, reply, Supplied, c)
+        .unwrap();
+    drop(sdk);
+
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), Some(a));
+    assert_eq!(sdk.turn_inputs(PARTNER, "reply").unwrap(), None);
+    assert_eq!(sdk.turn_inputs("bob", "user").unwrap(), None);
+    assert_eq!(
+        sdk.commit_turn(PARTNER, "session", first, REPLY, Supplied, c)
+            .unwrap(),
+        a
+    );
+    assert_eq!(
+        sdk.commit_turn(PARTNER, "session", next, reply, NotSupplied, c)
+            .unwrap(),
+        b
+    );
+    let rows = sdk
+        .0
+        .db
+        .prepare(
+            "SELECT utterance_id, reply_id, completed_at, context_supplied, text_state = 'present'
+             FROM shared_turn ORDER BY completed_at, turn_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                (row.get(0)?, row.get(1)?),
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(rows, [(a, 456_i64, false, true), (b, 456_i64, true, true)]);
+    for (u, r) in [
+        (message("changed"), REPLY),
+        (first, reply),
+        (next, REPLY),
+        (REPLY, first),
+    ] {
+        assert!(matches!(
+            sdk.commit_turn(PARTNER, "session", u, r, Supplied, c),
+            Err(Error::Memory(memnive_core::Error::Conflict))
+        ));
+    }
+}
+
+#[test]
+fn released_turn_reserves_both_keys_without_restoring_originals() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    let c = &Cancel::new();
+    let pair = sdk
+        .commit_turn(PARTNER, "session", message("first"), REPLY, Supplied, c)
+        .unwrap();
+    let scope = sdk.0.scope(PARTNER).unwrap().unwrap();
+    core.forget(scope, &[pair.0, pair.1], c).unwrap();
+    sdk.0
+        .db
+        .execute(
+            "UPDATE shared_turn SET text_state = 'released' WHERE utterance_id = ?",
+            [pair.0],
+        )
+        .unwrap();
+    drop(sdk);
+
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    let retry = |u, r| sdk.commit_turn(PARTNER, "other", u, r, NotSupplied, c);
+    assert_eq!(retry(message("changed"), REPLY).unwrap(), pair);
+    assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), Some(pair));
+    let new = TurnMessage {
+        dedupe_key: Some("new"),
+        ..REPLY
+    };
+    let user = message("first");
+    for (u, r) in [
+        (user, new),
+        (new, REPLY),
+        (REPLY, new),
+        (new, user),
+        (REPLY, user),
+    ] {
+        assert!(matches!(
+            retry(u, r),
+            Err(Error::Memory(memnive_core::Error::Conflict))
+        ));
+    }
+    assert!(!sdk.0.session_exists(PARTNER, "other").unwrap());
+    assert!(
+        core.export_memories(scope, 10, None, c)
+            .unwrap()
+            .memories
+            .is_empty()
+    );
+    let preview = sdk.forget_preview(PARTNER, &[pair.1], c).unwrap();
+    sdk.forget_execute_checked(PARTNER, &[pair.1], &preview.check, c)
+        .unwrap();
+    assert!(matches!(retry(user, REPLY), Err(Error::Forgotten)));
+    assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), Some(pair));
+}
+
+#[test]
+fn standalone_management_rejects_future_shared_versions() {
+    let root = tempdir().unwrap();
+    let home = Home::resolve(Some(root.path())).unwrap();
+    let dir = home.persona_dir("shared").unwrap();
+    let core = Arc::new(Core::open(root.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(&dir, core).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    sdk.0
+        .db
+        .pragma_update(None, "user_version", 0x5053_ffff)
+        .unwrap();
+    drop(sdk);
+    let options = ResetOptions {
+        force: true,
+        drop_backgrounds: true,
+    };
+    assert!(matches!(
+        Persona::reset(&home, "shared", options, &Cancel::new()),
+        Err(Error::UnsupportedSchema {
+            found: 0x5053_ffff,
+            ..
+        })
+    ));
+    assert!(matches!(
+        Persona::delete(&home, "shared", true),
+        Err(Error::UnsupportedSchema {
+            found: 0x5053_ffff,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn previous_shared_version_is_rejected_without_migration() {
+    let root = tempdir().unwrap();
+    let home = Home::resolve(Some(root.path())).unwrap();
+    let dir = home.persona_dir("shared").unwrap();
+    let core = Arc::new(Core::open(root.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
+    sdk.0.db.execute_batch("DROP TABLE shared_turn").unwrap();
+    sdk.0
+        .db
+        .pragma_update(None, "user_version", 0x5053_0001)
+        .unwrap();
+    drop(sdk);
+    assert!(matches!(
+        SharedPersona::open(&dir, core),
+        Err(Error::UnsupportedSchema {
+            found: 0x5053_0001,
+            expected: 0x5053_0002
+        })
+    ));
+    assert!(matches!(
+        Persona::delete(&home, "shared", true),
+        Err(Error::UnsupportedSchema { .. })
+    ));
+    let db = Connection::open(dir.join("persona.db")).unwrap();
+    assert!(!db.table_exists(None, "shared_turn").unwrap());
+}
+
+#[test]
+fn notes_scope_precedes_notes_and_only_the_latest_surviving_text_is_reused() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    let c = &Cancel::new();
+    let scope = sdk.ensure_notes_scope(PARTNER, c).unwrap();
+    assert_eq!(
+        sdk.scope_bindings(c).unwrap(),
+        [(scope, ScopePurpose::Notes(PARTNER.into()))]
+    );
+    assert!(
+        core.export_memories(scope, 10, None, c)
+            .unwrap()
+            .memories
+            .is_empty()
+    );
+    drop(sdk);
+    let mut sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    assert_eq!(sdk.ensure_notes_scope(PARTNER, c).unwrap(), scope);
+    let first = sdk.record_note(PARTNER, "A", 4, c).unwrap();
+    assert_eq!(sdk.record_note(PARTNER, "A", 3, c).unwrap(), first);
+    let withdrawal = sdk.record_note(PARTNER, "withdrawal", 2, c).unwrap();
+    let last = sdk.record_note(PARTNER, "A", 1, c).unwrap();
+    assert_ne!(first, last);
+    let notes = sdk.0.list_notes(PARTNER, c).unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|n| (n.input_id, n.occurred_at))
+            .collect::<Vec<_>>(),
+        [(first, 4), (withdrawal, 2), (last, 1)]
+    );
+    assert_ne!(sdk.record_note("bob", "A", 1, c).unwrap(), last);
+    interrupt_after_commit(&mut sdk.0, PARTNER, &[last]);
+    assert!(core.get(scope, last, c).unwrap().is_some());
+    assert_eq!(
+        sdk.record_note(PARTNER, "withdrawal", 5, c).unwrap(),
+        withdrawal
+    );
+    assert_eq!(
+        core.export_memories(scope, 10, None, c)
+            .unwrap()
+            .memories
+            .len(),
+        3
+    );
 }
