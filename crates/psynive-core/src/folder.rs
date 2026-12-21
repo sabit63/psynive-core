@@ -226,7 +226,7 @@ impl Psynive {
                 return Err(error.into());
             }
         };
-        Self::from_connection(dir, db)
+        Self::from_connection(dir, db, None)
     }
 }
 
@@ -510,7 +510,10 @@ impl Persona {
         }
         drop(db);
         let (lock, backgrounds) = if options.drop_backgrounds {
-            (removal_lock(&dir, options.force)?, Vec::new())
+            (
+                removal_lock(&dir, options.force)?.map(std::sync::Arc::new),
+                Vec::new(),
+            )
         } else {
             let sdk = Psynive::open_existing(&dir)?;
             // Recheck after acquiring memory.db in case a worker just finished preparation.
@@ -599,16 +602,16 @@ impl Psynive {
 
     fn all_backgrounds(&self, cancel: &Cancel) -> Result<Vec<NewBackground>> {
         let mut backgrounds = Vec::new();
-        for scope in self.memory.list_scopes(cancel)? {
-            let owner = if scope.name == "background" {
+        for (name, scope_id) in self.local_scopes(cancel)? {
+            let owner = if name == "background" {
                 BeliefScope::Global
-            } else if let Some(partner) = scope.name.strip_prefix("background-") {
+            } else if let Some(partner) = name.strip_prefix("background-") {
                 BeliefScope::Partner(partner.into())
             } else {
                 continue;
             };
             let mut query = FindInput {
-                scope_ids: vec![scope.id],
+                scope_ids: vec![scope_id],
                 limit: Some(100),
                 ..Default::default()
             };
@@ -620,7 +623,7 @@ impl Psynive {
                     };
                     let item = self
                         .memory
-                        .get(scope.id, attributes.input_id, cancel)?
+                        .get(scope_id, attributes.input_id, cancel)?
                         .ok_or(Error::Invalid("background"))?;
                     backgrounds.push(NewBackground {
                         scope: owner.clone(),

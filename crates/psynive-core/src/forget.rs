@@ -442,13 +442,13 @@ impl Psynive {
             .filter(|id| !removed_set.contains(id))
             .collect();
         if !remaining.is_empty() {
-            for scope in self.memory.list_scopes(cancel)? {
-                if partner_scopes.contains(&scope.id) {
+            for (_, scope) in self.local_scopes(cancel)? {
+                if partner_scopes.contains(&scope) {
                     continue;
                 }
                 let mut still_absent = Vec::with_capacity(remaining.len());
                 for id in remaining {
-                    if self.memory.get(scope.id, id, cancel)?.is_none() {
+                    if self.memory.get(scope, id, cancel)?.is_none() {
                         still_absent.push(id);
                     }
                 }
@@ -463,7 +463,7 @@ impl Psynive {
         Ok(removed.len())
     }
 
-    /// Removes leftover forgotten originals from every scope and returns the number removed.
+    /// Removes leftover forgotten originals from every persona scope and returns the number removed.
     /// Input IDs are unique across scopes, so this also reaches partners known only by their notes.
     pub fn finish_all_forgetting(&self, cancel: &Cancel) -> Result<usize> {
         let pending = self.uncleaned_inputs(cancel)?;
@@ -471,8 +471,8 @@ impl Psynive {
             return Ok(0);
         }
         let mut removed = 0;
-        for scope in self.memory.list_scopes(cancel)? {
-            removed += self.remove_forgotten(scope.id, &pending, cancel)?.len();
+        for (_, scope) in self.local_scopes(cancel)? {
+            removed += self.remove_forgotten(scope, &pending, cancel)?.len();
         }
         // Include already absent originals, but leave any newer tombstones pending.
         self.mark_memory_cleaned(&pending)?;

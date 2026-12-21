@@ -529,6 +529,7 @@ mod recent_partner_counters;
 mod reflection;
 mod revisable_beliefs;
 mod semantic;
+mod shared;
 mod values;
 mod whole;
 

@@ -36,10 +36,11 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 図は、`python3 docs/core/architecture.py docs/core/architecture.svg` で作り直す。
 
+- **人格の記憶の置き場は、2 通りある。** 単体では、次の項のとおり、人格のフォルダの `memory.db` を SDK が開く。この文書の `memory.db` についての記述は、断らない限り、単体の形のものである。ホストが `memnive-core` の DB を持つときは、SDK はその DB を借りて、人格専用の Scope に書く（4 の「借りた DB で動く人格」）。
 - **1 つのフォルダに、1 つの人格を持つ。** `Psynive` は、人格の状態を持つ `persona.db` と、原文、Vector、知識グラフを持つ `memnive-core` の `memory.db` を開く。`memory.db` は、排他で開く。別のプロセスが開いていて開けなかったときは、`Error::is_in_use` が真になる。2 つの DB にまたがる、1 つのトランザクションはない。
 - **SDK の操作はすべて同期である。** キャンセルできる操作は `Cancel` を受け取る。tokio 上のホストは、`Psynive` の操作と、`VectorSettings`・`GeneratorSettings`・`KnowledgeSettings` の `build` で作る HTTP の部品の構築・呼出し・破棄を、`spawn_blocking` などで非同期タスクの実行スレッドの外で行う。非同期タスクから HTTP の部品を使うと panic する。`GeneratorSettings::build` で作る生成器は、そこで破棄しても panic する。
 - **Scope は、だれに渡してよいかと、どう使う材料かで分ける。** 会話は相手ごとに、前後のやり取りをたどれる形で持つ。覚え書きはその相手に毎回全部渡す。背景は共通と相手ごとに持ち、必要なものを検索して渡す。
-- **Scope の管理は SDK が担う。** 名前と、どの相手のものかを SDK が持ち、必要なときに作る。ホストにも作者にも、Scope の作成、改名、削除、一括消去を開かない。Scope の ID と記憶を操作する `Core` は渡さない。会話を消すときは、必ず人格側の忘却を通す（5.10）。
+- **Scope の管理は SDK が担う。** 名前と、どの相手のものかを SDK が持ち、必要なときに作る。ホストにも作者にも、Scope の作成、改名、削除、一括消去を開かない。Scope の ID と記憶を操作する `Core` は渡さない。借りた DB の形では、DB を持つのはホストであり、SDK は、その人格の Scope の ID と用途をホストに知らせる。ホストは、その Scope に、SDK を通さずに書かず、消さない。会話を消すときは、必ず人格側の忘却を通す（5.10）。
 - **相手をまたぐ範囲。** ある相手との会話の原文を、別の相手への応答の材料に渡さない。経験から生じた共通の考えや価値観と、共通の背景は、別の相手への応答にも渡りうる。
 - **作業をまたぐ範囲。** 同じ相手との会話は、どの作業フォルダのものも、同じ経験として扱う。会話に、作業や場の区別はない。ホストの AI が外の記憶を読んでも、SDK はそれを取り込まない（[Core の設計判断](decisions.md)の 1）。
 - **版は、2 種類ある。** `persona.db` のスキーマは版 1 である。`Psynive::open` は、`user_version` が 0 でユーザーの表がない DB を版 1 で初期化する。以前の版 1 では、必要に応じて `recorded_input.speaker` を `owner` に改名し、`forgotten_input.memory_cleaned`（既定 0）、入力拒否の表（`reflection_input_rejected`、`reflection_probe`）、不足した索引を補う。既存の DB は版 1 だけを開き、それ以外は `Error::UnsupportedSchema` を返す。人格の状態の版は、`state_version` である。
@@ -213,7 +214,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 覚え書き | `record_note`、`list_notes` | その相手の覚え書きを追記し、`InputId` を返す。残っている覚え書きを保存順に一覧する |
 | 忘却の候補 | `find_forget_candidates` | 相手の会話と覚え書きから、語と期間で原文を探す |
 | 忘却 | `forget_preview`、`forget_execute`、`forget_execute_checked` | 相手と原文の ID を指定し、影響を調べる。人格側の記録と原文を削除する。下見と一致するときだけ実行することもできる |
-| 忘却の後片付け | `finish_forgetting`、`finish_all_forgetting` | 忘却済みの原文を、その相手の会話と覚え書きから、またはすべての Scope から消し、消した件数を返す |
+| 忘却の後片付け | `finish_forgetting`、`finish_all_forgetting` | 忘却済みの原文を、その相手の会話と覚え書きから、またはその人格のすべての Scope から消し、消した件数を返す |
 
 #### 経験から人格を変える
 
@@ -251,6 +252,30 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 相手の発言と人格の応答は、どちらからでも、その相手と会話を登録できる。記憶側に原文を保存してから、人格側に出所を記す。`dedupe_key` を渡すと、同じ Scope に同じキーと内容が残っている間は、同じ原文の ID を得る。内容の不一致は、競合になる。同じ ID に、痕跡を重ねて作らない。
 
 状態の版は、Seed の取り込み時に 0 である。発言、応答、覚え書き、背景の保存と、背景の削除では進まない。提案の適用、経験則の作成、既存の経験則の例外認定、人格側に削除か新しい控えを伴う忘却、人の操作の適用で、1 回につき 1 進む。
+
+### 借りた DB で動く人格
+
+`SharedPersona` は、ホストが開いている `memnive-core` の DB を借りて、1 つの人格を動かす入口である。`memnive` のように、記憶の DB を 1 つのプロセスが開き続けるホストのためにある（[Core の設計判断](decisions.md)の 1）。
+
+- **開く。** `SharedPersona::open(dir, memory)` は、`dir` の `persona.db` だけを開き、なければ作る。`memory` は、ホストが開いた DB（`Arc<Core>`）である。`memory.db` は開かず、作らない。DB のプロセス間の排他は、ホストが持つ。新しい人格は、開いたあとに `import_seed` で Seed を取り込む。違う Seed をもう一度取り込むと、拒む。
+- **Scope。** 会話、覚え書き、背景の分け方は、単体と同じである。Scope は、要るときに SDK が作る。名前は、`SHARED_SCOPE_PREFIX`（`psynive-`）に乱数の ID を付けた 40 字で、人格や相手の ID を含まない。どの Scope がこの人格のものかは、`persona.db` に記した Scope の ID だけで決める。名前が合っていても、記していない Scope は、この人格のものとして扱わない。
+- **ほかの Scope に触れない。** 同じ DB にある、ホストの Scope とほかの人格の Scope は、読まず、相手として数えず、検索せず、忘却の後片付けでも消さない。
+- **ホストに知らせること。** `scope_bindings` は、この人格の Scope の ID と用途（`ScopePurpose`: 会話とその相手、覚え書きとその相手、背景と共通か相手か）を返す。ホストは、書込みのあとにこれを読み、自分の設定に対応を持つ。予約の接頭辞の名前は、対応のないものも含めて、ほかの用途に使わない。
+- **版。** `persona.db` の `user_version` は、単体の版とは別の値である。単体の入口は、借りた DB の人格の `persona.db` を開かない。逆も同じである。原文の ID が、別の DB を指しているためである。
+
+| 用途 | 入口 | 動作 |
+|---|---|---|
+| 応答の材料 | `prepare_turn_context`、`prepare_turn_context_with_selection` | 単体と同じ材料を返す。埋め込みは使わない |
+| ターンの保存 | `commit_turn` | 相手、会話、発言、応答を受け、発言と応答を 1 組で保存し、痕跡を記す。2 つの `InputId` を返す。途中で止まったら、同じ鍵と元の時刻で呼び直す |
+| 覚え書きと背景 | `record_note`、`record_background` | 単体と同じ |
+| 記憶を引く | `search_memories`、`find_memories`、`memory_context` | 単体と同じ規則（5.6.1）で、この人格の Scope から読む |
+| 忘却 | `forget_preview`、`forget_execute_checked` | 影響を調べ、下見と一致するときだけ消す |
+| 忘却の後片付け | `finish_forgetting`、`finish_all_forgetting` | 忘却済みの原文を、その相手の Scope から、またはこの人格のすべての Scope から消す |
+| 読む | `seed`、`list_partners`、`list_traces` | 単体と同じ。相手の一覧は、この人格の Scope と登録だけから集める |
+
+- **ホストが受け持つこと。** 同じ人格への操作を、1 つずつ順に呼ぶ。忘却の確認と、確認の途中の保存の停止を持つ。DB を前の時点に戻すときは、`persona.db` も 1 組で戻す。ハンドルを捨てれば、SDK は DB への参照を持たない。
+- **ないもの。** 学び（内省、まとめる手順、背景の知識、埋め込み）、人格のフォルダの作成・削除・リセット、`Conversation` の入口は、借りた DB の形にはない。単体で育てた人格を移す入口もない。
+- **残りうるもの。** Scope を作った直後、`persona.db` に記す前に止まると、空の予約名の Scope が DB に残る。SDK は、それを引き取らない。
 
 ## 5. 規則
 
