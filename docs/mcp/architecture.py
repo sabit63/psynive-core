@@ -130,7 +130,7 @@ text(432, worker_top - 30, "IPC: 文脈の問い合わせ", 11.5, "end", fill=MU
 # ---- the worker
 worker_slot = len(out)
 text(IL, worker_top + 24, "memnive の Worker（DB を開けるのは、ここだけ）", 14, weight="bold")
-muted(IL, worker_top + 44, "人格がオンのフォルダでは、SDK を呼ぶ分岐が足される。オフのフォルダの動きは、変わらない。")
+muted(IL, worker_top + 44, "人格がオンのフォルダでは、SDK を呼ぶ分岐が足される。人格を使っていないフォルダの動きは、変わらない。")
 work_bottom = panel(IL, worker_top + 58, COL, "作業の記憶（フォルダに結ぶ）",
                     ["読む・書く・忘れる", "会話の自動保存", "知識の生成と埋め込み", "（どれも、許した Scope だけ）"], "memnive")
 branch_bottom = panel(RIGHT, worker_top + 58, COL, "人格がオンのとき",
