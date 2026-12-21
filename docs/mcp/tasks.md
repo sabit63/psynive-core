@@ -1,6 +1,6 @@
 # MCP の残タスク
 
-実装済みの動きは [MCP の仕様](spec.md) に、設計判断と理由は [MCP の設計判断](decisions.md) の 6・7 節にある。
+実装済みの動きは [MCP の仕様](spec.md) に、設計判断と理由は [MCP の設計判断](decisions.md) の 6・7・8 節にある。
 
 ## 1. 実装済みの項目（Core・MCP サーバー）
 
@@ -13,6 +13,8 @@
 - **文脈の形**: 1 つの文（Markdown テキスト）のまま維持。
 - **複数ユーザー向けの内部層分け**: `Dispatcher` を `Server` のトランスポート・ログから分離。
 - **Hook 連携（Phase 0）**は Codex・Claude Code・Antigravity CLI に対応した。`--hook-managed` と `hook` を組み合わせ、ホストの会話ごとに文脈を注入し、Stop で発言と応答を保存する。忘却による保存停止をプロセス間で共有し、未送信分は役割別のキーと元の時刻で再送する。
+
+- **作業フォルダによらない人格**: 既定の人格（`init --default`、`default.v1.json`）と、解決の結果を返す `resolve`。`memnive` の側は、人格と相手の組ごとの参照先（読取りだけ）と、`memnive install --persona` を持つ。両方の Hook が、相手の忘却ツールを呼んだターンを保存から外す。
 
 Core では Phase 1 として、`Conversation` の問いの埋め込みと `Learner` の知識抽出中に両 DB を閉じるようにした。発言と応答を 1 回のオープンで保存する `Conversation::commit_turn` も追加した。既存の Hook が使う個別の保存 API も引き続き使える。
 
