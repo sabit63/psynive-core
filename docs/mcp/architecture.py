@@ -134,7 +134,7 @@ muted(IL, worker_top + 44, "人格がオンのフォルダでは、SDK を呼ぶ
 work_bottom = panel(IL, worker_top + 58, COL, "作業の記憶（フォルダに結ぶ）",
                     ["読む・書く・忘れる", "会話の自動保存", "知識の生成と埋め込み", "（どれも、許した Scope だけ）"], "memnive")
 branch_bottom = panel(RIGHT, worker_top + 58, COL, "人格がオンのとき",
-                      ["フォルダの設定から、人格と相手を引く", "memory_read: 人格と相手の Scope を読める範囲に足す",
+                      ["フォルダの設定から、人格と相手を引く", "memory_read: 人格の覚え書きと背景を、読める範囲に足す",
                        "memory_write: 覚え書きのときだけ、SDK を通す",
                        "memory_forget: 人格の会話と覚え書きは、SDK が消す"], "memnive")
 assert work_bottom == branch_bottom
@@ -143,7 +143,7 @@ arrow(RIGHT + COL / 2, branch_bottom + 2, sdk_top - 3)
 sdk_bottom = panel(RIGHT, sdk_top, COL, "psynive-core の SharedPersona",
                    ["1 つの操作のあいだだけ開き、終わると捨てる", "文脈の準備、発言と応答の 1 組の保存、覚え書き",
                     "記憶を引く。忘却は、結び付く考えと痕跡まで消す",
-                    "学び（内省とまとめ）は、あとから Learner を呼ぶ"], "sdk")
+                    "学び（内省とまとめ）は、選んだときだけ、裏で動かす"], "sdk")
 for i, s in enumerate(["予約の名前（psynive-）の Scope は、", "作業の読み書き、自動保存、生成、",
                        "埋め込みの対象にしない。"]):
     muted(100, sdk_top + 22 + i * 18, s, 11.5, IL + COL)
