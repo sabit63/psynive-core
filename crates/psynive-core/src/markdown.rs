@@ -4,9 +4,17 @@ use std::fmt::Write;
 
 pub(super) const TITLE: &str = "# Input data\n";
 
-fn delimiter(value: &str, minimum: usize) -> String {
+fn delimiter_len(value: &str, minimum: usize) -> usize {
     let longest = value.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    "`".repeat(minimum.max(longest + 1))
+    minimum.max(longest + 1)
+}
+
+fn delimiter(value: &str, minimum: usize) -> String {
+    "`".repeat(delimiter_len(value, minimum))
+}
+
+pub(super) fn text_bytes(value: &str) -> usize {
+    value.len() + 2 * delimiter_len(value, 3) + "text\n\n\n".len()
 }
 
 fn code_span(out: &mut String, value: &str) {

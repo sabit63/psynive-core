@@ -1,6 +1,10 @@
-use crate::{Cancel, Error, InputId, Psynive, Result, SharedPersona};
+use crate::{
+    BeliefId, Cancel, Error, InputId, Psynive, Result, SharedPersona, forget::delete_beliefs,
+};
 use rusqlite::{Transaction, TransactionBehavior};
 use std::collections::BTreeMap;
+
+const HYPOTHESIS_LIFETIME_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
 // Count complete successors, not rows. A remaining reply ages out of the
 // recent window even when its forgotten utterance no longer has a trace.
@@ -34,6 +38,8 @@ const MARK: &str = "
 impl SharedPersona {
     /// Releases surviving originals of older turns, retaining their provenance for forgetting.
     ///
+    /// First drops unestablished partner beliefs after 90 days of reviewed
+    /// conversation without support, except sources and beliefs read by rules.
     /// Keeps the partner's latest 20 complete pairs across sessions and all belief and value
     /// evidence. With learning enabled, also keeps all pending pairs and the latest
     /// 20 reviewed pairs. Returns the number newly selected and released by this call.
@@ -53,6 +59,11 @@ impl SharedPersona {
         sdk.finish_all_forgetting(cancel)?;
         let tx = Transaction::new_unchecked(&sdk.db, TransactionBehavior::Immediate)?;
         sdk.ensure_unleased()?;
+        let expired = sdk.expired_hypotheses(partner, cancel)?;
+        if !expired.is_empty() {
+            delete_beliefs(&tx, &expired, "[]")?;
+            sdk.advance_version()?;
+        }
         let scope = sdk.scope(partner)?;
         let mut released = 0;
         {
@@ -72,6 +83,9 @@ impl SharedPersona {
         }
         cancel.check()?;
         tx.commit()?;
+        if !expired.is_empty() {
+            sdk.truncate_wal_after_delete();
+        }
         if released > 0 {
             sdk.finish_releases(cancel)?;
         }
@@ -80,6 +94,40 @@ impl SharedPersona {
 }
 
 impl Psynive {
+    fn expired_hypotheses(&self, partner: &str, cancel: &Cancel) -> Result<Vec<BeliefId>> {
+        // Released traces still count. Neither wall time nor pending turns age a belief.
+        let latest: Option<i64> = self.db.query_row(
+            "SELECT max(occurred_at) FROM experience_trace
+             WHERE partner_id = ? AND reviewed_at IS NOT NULL",
+            [partner],
+            |row| row.get(0),
+        )?;
+        let Some(cutoff) = latest.and_then(|at| at.checked_sub(HYPOTHESIS_LIFETIME_MS)) else {
+            return Ok(Vec::new());
+        };
+        // Keep the path from each original through a read belief to its rule
+        // so a later forget can still reach the rule.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT b.belief_id, b.closed IS NOT NULL FROM belief b
+             WHERE b.partner_id = ?1 AND b.is_seed = 0
+               AND NOT EXISTS (SELECT 1 FROM belief_source WHERE source_id = b.belief_id)
+               AND NOT EXISTS (SELECT 1 FROM belief_read WHERE read_id = b.belief_id)
+               AND (SELECT max(t.occurred_at) FROM belief_trace l
+                    JOIN experience_trace t USING (trace_id)
+                    WHERE l.belief_id = b.belief_id AND l.stance = 'support') <= ?2",
+        )?;
+        let mut rows = stmt.query((partner, cutoff))?;
+        let mut expired = Vec::new();
+        while let Some(row) = rows.next()? {
+            cancel.check()?;
+            let id = BeliefId(row.get(0)?);
+            if row.get::<_, bool>(1)? || !self.partner_belief_established(id)? {
+                expired.push(id);
+            }
+        }
+        Ok(expired)
+    }
+
     // Text readers use this relation. Provenance, history and forgetting
     // always use the full trace table, including released turns.
     pub(crate) fn text_traces(&self) -> &'static str {

@@ -156,7 +156,7 @@ impl Default for Policy {
 }
 
 const STANDALONE_VERSION: i32 = 1;
-const SHARED_VERSION: i32 = 0x5053_0003;
+const SHARED_VERSION: i32 = 0x5053_0004;
 
 /// One persona and its partners' memories.
 pub struct Psynive {

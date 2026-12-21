@@ -1,13 +1,15 @@
 mod release;
 
 use crate::{
-    BeliefScope, Cancel, EarlierSelection, Error, FindMemoriesInput, ForgetCheck, ForgetPreview,
-    ForgetReport, InputId, MemoryItem, MemoryPage, Message, Psynive, Result, SearchMemoriesInput,
+    AcquireConsolidation, AcquireReflection, BeliefScope, Cancel, ConsolidationLease,
+    ConsolidationRun, EarlierSelection, Error, FindMemoriesInput, ForgetCheck, ForgetPreview,
+    ForgetReport, InputId, LeaseOutcome, MemoryItem, MemoryPage, Message, Psynive,
+    ReflectionAttempt, ReflectionRun, ReflectionStatus, Result, SearchMemoriesInput,
     SearchMemoriesOutput, Seed, Trace, TurnContext, TurnContextInput, TurnMessage, validate_ids,
 };
 use memnive_core::{Core, ScopeId};
 use rusqlite::{OptionalExtension, params};
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 /// Hosts should reserve this prefix, including names without a known binding.
@@ -70,7 +72,7 @@ impl Psynive {
     }
 }
 
-/// One persona using a host-owned memory store, without learning or embeddings.
+/// One persona using a host-owned memory store, without embeddings.
 ///
 /// Keep a separate directory per persona and restore it together with the store.
 /// Serialize operations for each persona and route all writes to its scopes through
@@ -127,6 +129,54 @@ impl SharedPersona {
 
     pub fn list_traces(&self, partner: &str) -> Result<Vec<Trace>> {
         self.ready(&Cancel::new())?.list_traces(partner)
+    }
+
+    /// Reserve reflection input. The persona may be closed during generation.
+    pub fn acquire_reflection_lease(
+        &self,
+        input_limit_bytes: u32,
+        ttl: Duration,
+        cancel: &Cancel,
+    ) -> Result<AcquireReflection> {
+        self.ready(cancel)?
+            .acquire_reflection_lease(input_limit_bytes, ttl, cancel)
+    }
+
+    /// Commit once. On error, retry with the same attempt; a successful repeat records usage again.
+    pub fn commit_reflection_attempt(&self, attempt: &ReflectionAttempt) -> Result<ReflectionRun> {
+        self.ready(&Cancel::new())?
+            .commit_reflection_attempt(attempt)
+    }
+
+    /// Reserve consolidation input under the same lease as reflection.
+    pub fn acquire_consolidation_lease(
+        &self,
+        input_limit_bytes: u32,
+        ttl: Duration,
+        cancel: &Cancel,
+    ) -> Result<AcquireConsolidation> {
+        self.ready(cancel)?
+            .acquire_consolidation_lease(input_limit_bytes, ttl, cancel)
+    }
+
+    /// Commit once. On error, retry with the same outcome; a successful repeat records usage again.
+    pub fn commit_consolidation_lease(
+        &self,
+        lease: &ConsolidationLease,
+        outcome: &LeaseOutcome,
+        model_id: &str,
+    ) -> Result<ConsolidationRun> {
+        self.ready(&Cancel::new())?
+            .commit_consolidation_ref(lease, outcome, model_id)
+    }
+
+    pub fn reflection_status(&self) -> Result<ReflectionStatus> {
+        self.0.reflection_status()
+    }
+
+    pub fn clear_reflection_failures(&self, partner_id: &str) -> Result<bool> {
+        self.ready(&Cancel::new())?
+            .clear_reflection_failures(partner_id)
     }
 
     pub fn prepare_turn_context(

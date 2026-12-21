@@ -249,24 +249,35 @@ fn a_missing_reply_without_a_forgetting_record_aborts_release() {
 fn releasing_an_oversized_input_keeps_the_partner_blocked() {
     let (_dir, sdk) = setup();
     let c = &Cancel::new();
-    pair(&sdk, "old", 1, 2, &"large ".repeat(2000), NotSupplied);
-    let mut fake = Fake::new(&[EMPTY]);
-    let required = material(&sdk).request().size();
-    fake.limit = (required - 1) as u32;
-    let run = sdk.0.run_reflection_step(&fake, c).unwrap().unwrap();
-    assert_eq!(
-        run.result,
-        ReflectionResult::InputTooLarge {
-            required_bytes: required
-        }
-    );
-    let kept = turns(&sdk, "next", 1..=20);
+    let old = pair(&sdk, "old", 1, 2, &"large ".repeat(2000), NotSupplied);
+    let ttl = Duration::from_secs(60);
+    let AcquireReflection::InputTooLarge { required_bytes, .. } =
+        sdk.acquire_reflection_lease(1, ttl, c).unwrap()
+    else {
+        panic!("expected oversized input")
+    };
+    let status = sdk.reflection_status().unwrap();
+    assert_eq!(status.too_large[0].required_bytes, required_bytes);
+    assert!(status.lease.is_none());
+    turns(&sdk, "next", 1..=20);
+    assert_eq!(sdk.release_turn_text("alice", true, c).unwrap(), 0);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 21);
     assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 1);
-    assert_eq!(originals(&sdk), ids(&kept));
-    assert!(sdk.0.run_reflection_step(&fake, c).unwrap().is_none());
-    assert!(fake.requests.borrow().is_empty());
-    assert!(sdk.0.clear_reflection_failures("alice").unwrap());
-    assert_eq!(fake.run(&sdk.0).targets.len(), 20);
+    assert!(matches!(
+        sdk.memory_context("alice", old.0, 0, 0, c),
+        Err(Error::UtteranceMissing)
+    ));
+    assert!(matches!(
+        sdk.acquire_reflection_lease(1, ttl, c).unwrap(),
+        AcquireReflection::Idle
+    ));
+    assert!(sdk.clear_reflection_failures("alice").unwrap());
+    let AcquireReflection::Acquired(lease) =
+        sdk.acquire_reflection_lease(u32::MAX, ttl, c).unwrap()
+    else {
+        panic!("expected next batch")
+    };
+    assert_eq!(lease.material().targets().len(), 20);
 }
 
 #[test]

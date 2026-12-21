@@ -258,7 +258,7 @@ fn only_ready_material_is_leased() {
     assert_eq!(sdk.reflection_status().unwrap().failures[0].failures, 1);
 }
 
-fn checked(lease: &ReflectionLease) -> ReflectionAttempt<'_> {
+fn checked(lease: ReflectionLease) -> ReflectionAttempt {
     let fake = Fake::new(&[EMPTY]);
     fake.replies
         .borrow_mut()
@@ -280,7 +280,7 @@ fn probe_checks_ownership_version_and_material_before_marking() {
         let c = Cancel::new();
         let trace = sdk.record_utterance(&utterance("alice"), &c).unwrap();
         let lease = reflect(&sdk, Duration::ZERO);
-        let attempt = checked(&lease);
+        let attempt = checked(lease);
         match expected {
             Rejection::LeaseLost => {
                 reflect(&sdk, TTL);
@@ -308,7 +308,7 @@ fn missing_original_during_probe_commits_both_calls_and_releases_lease() {
     let cancel = Cancel::new();
     let trace = sdk.record_utterance(&utterance("alice"), &cancel).unwrap();
     let lease = reflect(&sdk, TTL);
-    let attempt = checked(&lease);
+    let attempt = checked(lease);
     super::forget::remove_original(&sdk, &trace);
     assert!(matches!(
         sdk.prepare_reflection("alice", u32::MAX, &cancel),
@@ -346,7 +346,7 @@ fn probe_logging_rolls_back_both_calls_and_keeps_unclaimed_expired_lease() {
     let c = Cancel::new();
     let trace = sdk.record_utterance(&utterance("alice"), &c).unwrap();
     let lease = reflect(&sdk, Duration::ZERO);
-    let attempt = checked(&lease);
+    let attempt = checked(lease);
     sdk.db.execute_batch("CREATE TRIGGER fail_probe BEFORE INSERT ON model_call WHEN NEW.outcome='rejected' BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
     assert!(matches!(
         sdk.commit_reflection_attempt(&attempt),

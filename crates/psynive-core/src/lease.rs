@@ -138,18 +138,33 @@ pub enum LeaseOutcome {
 
 impl ReflectionLease {
     /// Generate outside the database lock. Allow two calls in the lease TTL
-    /// when the budget permits a short check. Commit via Psynive::commit_reflection_attempt.
+    /// when the budget permits a short check. Commit with `commit_reflection_attempt`.
     pub fn generate(
-        &self,
+        self,
         generator: &dyn ReflectionGenerator,
         budget: std::num::NonZeroU32,
         cancel: &Cancel,
-    ) -> ReflectionAttempt<'_> {
+    ) -> ReflectionAttempt {
         ReflectionAttempt::generate(
-            self.material(),
-            Some(&self.token),
+            *self.material,
+            Some(self.token),
             generator,
             budget.get() >= 2,
+            cancel,
+        )
+    }
+}
+
+impl ConsolidationLease {
+    /// Generate outside the database lock. Keep the lease for `commit_consolidation_lease`.
+    pub fn generate(&self, generator: &dyn ReflectionGenerator, cancel: &Cancel) -> LeaseOutcome {
+        LeaseOutcome::generate(
+            generator,
+            CallRequest {
+                kind: ModelCallKind::Consolidation,
+                partner_id: None,
+                request: self.material().request(),
+            },
             cancel,
         )
     }

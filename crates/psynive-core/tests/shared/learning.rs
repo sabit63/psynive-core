@@ -1,0 +1,753 @@
+use super::*;
+use crate::tests::reflection::{EMPTY, Fake};
+use serde_json::json;
+use std::{num::NonZeroU32, sync::mpsc, thread, time::Duration};
+
+const TTL: Duration = Duration::from_secs(90);
+const DAY: i64 = 86_400_000;
+
+fn setup() -> (tempfile::TempDir, Arc<Core>, SharedPersona) {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    (dir, core, sdk)
+}
+
+fn save(
+    sdk: &SharedPersona,
+    session: &str,
+    at: i64,
+    text: &str,
+    reply: &str,
+) -> (InputId, InputId) {
+    sdk.commit_turn(
+        "alice",
+        session,
+        TurnMessage {
+            text,
+            occurred_at: at,
+            dedupe_key: Some(&format!("u{at}")),
+        },
+        TurnMessage {
+            text: reply,
+            occurred_at: at + 1,
+            dedupe_key: Some(&format!("r{at}")),
+        },
+        Supplied,
+        &Cancel::new(),
+    )
+    .unwrap()
+}
+
+fn acquire(sdk: &SharedPersona, limit: u32) -> ReflectionLease {
+    let result = sdk
+        .acquire_reflection_lease(limit, TTL, &Cancel::new())
+        .unwrap();
+    let AcquireReflection::Acquired(lease) = result else {
+        panic!("{result:?}")
+    };
+    lease
+}
+
+fn commit(sdk: &SharedPersona, lease: ReflectionLease, reply: &str) -> ReflectionResult {
+    let attempt = lease.generate(&Fake::new(&[reply]), NonZeroU32::MAX, &Cancel::new());
+    sdk.commit_reflection_attempt(&attempt).unwrap().result
+}
+
+fn create(statement: &str, message: &str) -> serde_json::Value {
+    json!({"statement":statement,"replaces":null,"evidence":[{"message":message,"stance":"support"}]})
+}
+
+fn learn(sdk: &SharedPersona, reply: serde_json::Value) -> Vec<BeliefId> {
+    let result = commit(sdk, acquire(sdk, u32::MAX), &reply.to_string());
+    let ReflectionResult::Applied { created, .. } = result else {
+        panic!("{result:?}")
+    };
+    created
+}
+
+#[test]
+fn reflection_runs_off_thread_while_saves_and_forgetting_continue() {
+    let (dir, core, mut sdk) = setup();
+    let c = &Cancel::new();
+    save(&sdk, "chat", 1, "first", "ok");
+    for forget in [false, true] {
+        let lease = acquire(&sdk, u32::MAX);
+        drop(sdk);
+        assert_eq!(Arc::strong_count(&core), 1);
+        let (started, waiting) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut fake = Fake::new(&[EMPTY]);
+            fake.during_generate = Some(Box::new(move || {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+            }));
+            lease.generate(&fake, NonZeroU32::MAX, &Cancel::new())
+        });
+        waiting.recv().unwrap();
+        sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+        assert!(matches!(
+            sdk.acquire_consolidation_lease(u32::MAX, TTL, c).unwrap(),
+            AcquireConsolidation::Leased { .. }
+        ));
+        assert!(matches!(
+            sdk.release_turn_text("alice", true, c),
+            Err(Error::Leased)
+        ));
+        if forget {
+            let pair = sdk.turn_inputs("alice", "u3").unwrap().unwrap();
+            let check = sdk.forget_preview("alice", &[pair.1], c).unwrap().check;
+            sdk.forget_execute_checked("alice", &[pair.1], &check, c)
+                .unwrap();
+        } else {
+            save(&sdk, "chat", 3, "next", "ok");
+        }
+        drop(sdk);
+        resume.send(()).unwrap();
+        let attempt = worker.join().unwrap();
+        assert_eq!(Arc::strong_count(&core), 1);
+        sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+        let run = sdk.commit_reflection_attempt(&attempt).unwrap();
+        if forget {
+            assert!(matches!(
+                run.result,
+                ReflectionResult::Rejected(Rejection::StaleVersion { .. })
+            ));
+        } else {
+            assert_eq!(run.result, ReflectionResult::NoProposal);
+        }
+        let status = sdk.reflection_status().unwrap();
+        assert_eq!(status.pending_traces, 1);
+        assert!(status.lease.is_none());
+    }
+}
+
+fn piece_text(lease: &ReflectionLease, before: bool, after: bool) -> &str {
+    let input = &lease.material().request().input;
+    let (_, target) = input.split_once("## conversation\n\n### m1\n\n").unwrap();
+    let (fields, block) = target.split_once("\n\n").unwrap();
+    assert_eq!(
+        fields,
+        format!("- speaker: `partner`\n- continuesBefore: {before}\n- continuesAfter: {after}")
+    );
+    let (fence, body) = block.split_once("text\n").unwrap();
+    body.split_once(&format!("\n{fence}\n")).unwrap().0
+}
+
+#[test]
+fn a_large_paste_uses_fenced_pieces_and_only_excerpts_context() {
+    let (_dir, _core, sdk) = setup();
+    let c = &Cancel::new();
+    let text = format!("先頭{}中央{}末尾", "`".repeat(3000), "🍵".repeat(500_000));
+    let reply = format!("開始{}終了", "返答".repeat(1000));
+    let pair = save(&sdk, "old", 1, &text, &reply);
+    let limit = 32_000;
+    let lease = acquire(&sdk, limit);
+    let request = lease.material().request().clone();
+    assert!(request.size() <= limit as usize);
+    assert_eq!(request.input.matches("\n[omitted]\n").count(), 1);
+    assert!(request.input.contains("開始返") && request.input.contains("答終了"));
+    let prefix = piece_text(&lease, false, true);
+    assert!(text.starts_with(prefix));
+    assert!(prefix.contains("中央"));
+    assert!(
+        request
+            .input
+            .contains(&format!("{}text\n先頭", "`".repeat(3001)))
+    );
+    assert!(
+        request
+            .instructions
+            .contains("Do not infer the missing text")
+    );
+    let consumed = prefix.len();
+    let fake = Fake::new(&[EMPTY]);
+    fake.replies
+        .borrow_mut()
+        .push_front(Err(ApiError::new(ApiErrorKind::HttpStatus(413))));
+    let attempt = lease.generate(&fake, NonZeroU32::MAX, c);
+    assert_eq!(
+        sdk.commit_reflection_attempt(&attempt).unwrap().result,
+        ReflectionResult::InputRejected(413)
+    );
+    let status = sdk.reflection_status().unwrap();
+    assert_eq!(status.input_rejected.len(), 1);
+    assert_eq!(status.pending_traces, 1);
+    assert!(matches!(
+        sdk.acquire_reflection_lease(limit, TTL, c).unwrap(),
+        AcquireReflection::Idle
+    ));
+    assert!(sdk.clear_reflection_failures("alice").unwrap());
+    let lease = acquire(&sdk, limit);
+    assert_eq!(lease.material().request(), &request);
+    let proposal = json!({"beliefs":[create("Tea.", "m1")],"links":[],"archive":[],"values":[]});
+    assert!(matches!(
+        commit(&sdk, lease, &proposal.to_string()),
+        ReflectionResult::Applied { .. }
+    ));
+    assert_eq!(
+        sdk.memory_context("alice", pair.0, 0, 0, c).unwrap()[0].text,
+        text
+    );
+    let tail = acquire(&sdk, u32::MAX);
+    assert_eq!(piece_text(&tail, true, false), &text[consumed..]);
+    assert!(tail.material().request().input.contains(&reply));
+    assert_eq!(commit(&sdk, tail, EMPTY), ReflectionResult::NoProposal);
+    save(&sdk, "new", 3, "next", "ok");
+    let lease = acquire(&sdk, 32_000);
+    assert_eq!(lease.material().read_inputs().len(), 4);
+    assert_eq!(
+        lease
+            .material()
+            .request()
+            .input
+            .matches("[omitted]")
+            .count(),
+        2
+    );
+    assert_eq!(commit(&sdk, lease, EMPTY), ReflectionResult::NoProposal);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 0);
+    let context = sdk
+        .prepare_turn_context(
+            &TurnContextInput {
+                partner_id: "alice".into(),
+                session_id: "new".into(),
+                query: "next".into(),
+                belief_budget: None,
+                min_similarity: None,
+            },
+            c,
+        )
+        .unwrap();
+    assert!(context.earlier.iter().any(|m| m.text == text));
+    let impact = sdk.forget_preview("alice", &[pair.1], c).unwrap();
+    assert_eq!(impact.beliefs.len(), 1);
+    assert_eq!(
+        sdk.forget_execute_checked("alice", &[pair.1], &impact.check, c)
+            .unwrap()
+            .beliefs,
+        1
+    );
+}
+
+#[test]
+fn shared_only_caps_context_on_overflow_before_dropping_targets() {
+    let (_dir, _core, sdk) = setup();
+    let body = "a".repeat(8000);
+    let reply = "b".repeat(8000);
+    save(&sdk, "chat", 1, &body, &reply);
+    save(&sdk, "chat", 3, "next", "ok");
+    let lease = acquire(&sdk, u32::MAX);
+    let full = lease.material().request();
+    assert!(full.input.contains(&reply));
+    let limit = full.size() as u32 - 1;
+    assert!(matches!(
+        commit(&sdk, lease, "invalid"),
+        ReflectionResult::Invalid(_)
+    ));
+    let lease = acquire(&sdk, limit);
+    assert_eq!(lease.material().targets().len(), 2);
+    let input = &lease.material().request().input;
+    assert!(input.contains(&body));
+    assert!(!input.contains("continues"));
+    assert!(input.contains(&format!(
+        "{}\n[omitted]\n{}",
+        "b".repeat(2042),
+        "b".repeat(2043)
+    )));
+    assert_eq!(commit(&sdk, lease, EMPTY), ReflectionResult::NoProposal);
+}
+
+fn required(sdk: &SharedPersona) -> u32 {
+    let AcquireReflection::InputTooLarge { required_bytes, .. } = sdk
+        .acquire_reflection_lease(1, TTL, &Cancel::new())
+        .unwrap()
+    else {
+        panic!("expected a size requirement")
+    };
+    required_bytes as u32
+}
+
+#[test]
+fn pieces_reconstruct_the_original_across_reopens_and_count_support_once() {
+    let (dir, core, mut sdk) = setup();
+    let c = &Cancel::new();
+    let text = format!("{}。\n\n{}終", "前".repeat(1100), "tea🍵".repeat(3500));
+    let first = save(&sdk, "chat", 1, &text, &"b".repeat(9000));
+    let next = save(&sdk, "chat", 3, "next", "ok");
+    let limit = required(&sdk);
+    assert!(sdk.clear_reflection_failures("alice").unwrap());
+    assert!(matches!(
+        sdk.acquire_reflection_lease(limit - 1, TTL, c).unwrap(),
+        AcquireReflection::InputTooLarge {required_bytes,..} if required_bytes == limit as usize
+    ));
+    let status = sdk.reflection_status().unwrap();
+    assert_eq!(status.pending_traces, 2);
+    assert!(status.lease.is_none());
+    let lease = acquire(&sdk, limit);
+    assert_eq!(lease.material().read_inputs(), [first.0, first.1]);
+    let mut seen = piece_text(&lease, false, true).to_owned();
+    assert!(seen.ends_with("\n\n"));
+    assert!(lease.material().request().input.contains(&format!(
+        "{}\n[omitted]\n{}",
+        "b".repeat(2042),
+        "b".repeat(2043)
+    )));
+    let original_version = lease.material().base_version();
+    let reply =
+        json!({"beliefs":[create("Tea.", "m1")],"links":[],"archive":[],"values":[]}).to_string();
+    let attempt = lease.generate(&Fake::new(&[&reply]), NonZeroU32::MAX, c);
+    let ReflectionResult::Applied { proposal, created } =
+        sdk.commit_reflection_attempt(&attempt).unwrap().result
+    else {
+        panic!()
+    };
+    assert!(proposal.reviewed_trace_ids.is_empty());
+    assert_eq!(
+        sdk.commit_reflection_attempt(&attempt).unwrap().result,
+        ReflectionResult::Rejected(Rejection::LeaseLost)
+    );
+    assert!(sdk.list_traces("alice").unwrap()[0].reviewed_at.is_none());
+    drop(sdk);
+    sdk = SharedPersona::open(dir.path(), core).unwrap();
+    let second_limit = required(&sdk);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 2);
+    let lease = acquire(&sdk, second_limit);
+    assert_eq!(lease.material().base_version(), original_version + 1);
+    let piece = piece_text(&lease, true, true);
+    assert!(text[seen.len()..].starts_with(piece));
+    seen.push_str(piece);
+    assert_eq!(commit(&sdk, lease, EMPTY), ReflectionResult::NoProposal);
+    let link = r#"{"beliefs":[],"links":[{"belief":"b2","message":"m1","stance":"support"}],"archive":[],"values":[]}"#;
+    let mut pieces = 2;
+    while seen.len() < text.len() {
+        let lease = acquire(&sdk, limit + 1000);
+        let request = lease.material().request();
+        assert!(request.size() <= (limit + 1000) as usize);
+        assert!(request.input.contains("Tea.") && request.input.contains("- support: 1\n"));
+        let more = request.input.contains("- continuesAfter: true");
+        let part = piece_text(&lease, true, more);
+        assert!(!part.is_empty());
+        seen.push_str(part);
+        assert_eq!(more, seen.len() < text.len());
+        assert_eq!(commit(&sdk, lease, link), ReflectionResult::NoProposal);
+        let traces = sdk.list_traces("alice").unwrap();
+        assert_eq!(traces[0].reviewed_at.is_none(), more);
+        pieces += 1;
+    }
+    assert!(pieces >= 4);
+    assert_eq!(seen, text);
+    let impact = sdk.forget_preview("alice", &[first.0], c).unwrap();
+    assert_eq!(impact.beliefs, created);
+    assert_eq!(impact.links, 1);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 1);
+    let lease = acquire(&sdk, 32_000);
+    assert!(lease.material().read_inputs().contains(&next.0));
+    let input = &lease.material().request().input;
+    assert!(!input.contains("continuesBefore"));
+    assert_eq!(input.matches("[omitted]").count(), 2);
+    assert_eq!(commit(&sdk, lease, EMPTY), ReflectionResult::NoProposal);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 0);
+}
+
+#[test]
+fn repeated_value_links_across_pieces_are_skipped_but_reply_duplicates_are_rejected() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    sdk.import_seed(&Seed {
+        values: vec![SeedValue {
+            id: "care".into(),
+            statement: "Care for people.".into(),
+            rigidity: Rigidity::Preference,
+            priority: 0.5,
+        }],
+        ..seed()
+    })
+    .unwrap();
+
+    let text = "x".repeat(20_000);
+    let pair = save(&sdk, "chat", 1, &text, "ok");
+    let limit = required(&sdk) + 1000;
+    let link = r#"{"beliefs":[],"links":[],"archive":[],"values":[{"value":"v1","message":"m1","stance":"support"}]}"#;
+
+    let lease = acquire(&sdk, limit);
+    let first_piece = piece_text(&lease, false, true).to_owned();
+    assert!(text.starts_with(&first_piece));
+    assert!(matches!(
+        commit(&sdk, lease, link),
+        ReflectionResult::Applied { .. }
+    ));
+    assert_eq!(sdk.0.list_value_traces("care").unwrap().unwrap().len(), 1);
+
+    let lease = acquire(&sdk, limit);
+    let second_piece = piece_text(&lease, true, true).to_owned();
+    assert!(text[first_piece.len()..].starts_with(&second_piece));
+    let duplicate = r#"{"beliefs":[],"links":[],"archive":[],"values":[{"value":"v1","message":"m1","stance":"support"},{"value":"v1","message":"m1","stance":"counter"}]}"#;
+    assert_eq!(
+        commit(&sdk, lease, duplicate),
+        ReflectionResult::Rejected(Rejection::DuplicateLink)
+    );
+    assert_eq!(sdk.0.list_value_traces("care").unwrap().unwrap().len(), 1);
+
+    let lease = acquire(&sdk, limit);
+    assert_eq!(piece_text(&lease, true, true), second_piece);
+    assert_eq!(commit(&sdk, lease, link), ReflectionResult::NoProposal);
+    assert_eq!(sdk.0.list_value_traces("care").unwrap().unwrap().len(), 1);
+
+    let lease = acquire(&sdk, limit);
+    let third_piece = piece_text(&lease, true, true);
+    assert!(text[first_piece.len() + second_piece.len()..].starts_with(third_piece));
+    assert_eq!(sdk.turn_inputs("alice", "u1").unwrap(), Some(pair));
+}
+
+#[test]
+fn a_late_save_cannot_restart_or_finish_a_partially_read_turn() {
+    let (_dir, _core, sdk) = setup();
+    let text = "a".repeat(4300);
+    save(&sdk, "chat", 10, &text, "ok");
+    let limit = required(&sdk);
+    let lease = acquire(&sdk, limit);
+    assert_eq!(piece_text(&lease, false, true), &text[..4096]);
+    assert_eq!(commit(&sdk, lease, EMPTY), ReflectionResult::NoProposal);
+
+    let older = save(&sdk, "chat", 1, "earlier", "ok");
+    let lease = acquire(&sdk, u32::MAX);
+    assert_eq!(lease.material().targets().len(), 1);
+    assert!(lease.material().read_inputs().contains(&older.0));
+    assert_eq!(commit(&sdk, lease, EMPTY), ReflectionResult::NoProposal);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 1);
+
+    // Even this short tail needs room for a full piece.
+    assert_eq!(required(&sdk), limit);
+    let lease = acquire(&sdk, limit);
+    assert_eq!(piece_text(&lease, true, false), &text[4096..]);
+    assert_eq!(commit(&sdk, lease, EMPTY), ReflectionResult::NoProposal);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 0);
+}
+
+#[test]
+fn failed_rejected_and_lost_attempts_leave_the_same_piece_for_forgetting() {
+    let (_dir, _core, sdk) = setup();
+    let c = &Cancel::new();
+    let pair = save(&sdk, "chat", 1, &"abc".repeat(12000), "ok");
+    let limit = 23_000;
+    let reply =
+        json!({"beliefs":[create("Tea.", "m1")],"links":[],"archive":[],"values":[]}).to_string();
+    let ReflectionResult::Applied { created, .. } = commit(&sdk, acquire(&sdk, limit), &reply)
+    else {
+        panic!()
+    };
+    let AcquireReflection::Acquired(lease) = sdk
+        .acquire_reflection_lease(limit, Duration::ZERO, c)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let expected = lease.material().clone();
+    let replacement = acquire(&sdk, limit);
+    assert_eq!(
+        commit(&sdk, lease, EMPTY),
+        ReflectionResult::Rejected(Rejection::LeaseLost)
+    );
+    assert_eq!(replacement.material(), &expected);
+    let fake = Fake::new(&[]);
+    fake.replies
+        .borrow_mut()
+        .push_back(Err(ApiError::new(ApiErrorKind::HttpStatus(503))));
+    let failed = replacement.generate(&fake, NonZeroU32::MAX, c);
+    assert_eq!(
+        sdk.commit_reflection_attempt(&failed).unwrap().result,
+        ReflectionResult::Failed(ApiErrorKind::HttpStatus(503))
+    );
+    let lease = acquire(&sdk, limit);
+    assert_eq!(lease.material(), &expected);
+    let bad =
+        json!({"beliefs":[create(" ", "m1")],"links":[],"archive":[],"values":[]}).to_string();
+    assert_eq!(
+        commit(&sdk, lease, &bad),
+        ReflectionResult::Rejected(Rejection::InvalidStatement)
+    );
+    let lease = acquire(&sdk, limit);
+    assert_eq!(lease.material(), &expected);
+    let preview = sdk.forget_preview("alice", &[pair.0], c).unwrap();
+    assert_eq!(preview.beliefs, created);
+    let report = sdk
+        .forget_execute_checked("alice", &[pair.0], &preview.check, c)
+        .unwrap();
+    assert_eq!(report.beliefs, 1);
+    assert!(matches!(
+        commit(&sdk, lease, EMPTY),
+        ReflectionResult::Rejected(Rejection::StaleVersion { .. })
+    ));
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 0);
+}
+
+#[test]
+fn pending_piece_is_kept_only_while_learning_is_enabled() {
+    let (_dir, _core, sdk) = setup();
+    let c = &Cancel::new();
+    let pair = save(&sdk, "old", 1, &"x".repeat(40_000), "ok");
+    assert_eq!(
+        commit(&sdk, acquire(&sdk, 23_000), EMPTY),
+        ReflectionResult::NoProposal
+    );
+    for n in 1..=20 {
+        save(&sdk, "new", 10 * n, "new", "ok");
+    }
+    assert_eq!(sdk.release_turn_text("alice", true, c).unwrap(), 0);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 21);
+    assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 1);
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 20);
+    assert!(matches!(
+        sdk.memory_context("alice", pair.0, 0, 0, c),
+        Err(Error::UtteranceMissing)
+    ));
+}
+
+#[test]
+fn failure_limit_keeps_the_target_pending_until_cleared() {
+    let (_dir, _core, sdk) = setup();
+    let c = &Cancel::new();
+    let next = save(&sdk, "chat", 3, "next", "ok");
+    let limit = u32::MAX;
+    for _ in 0..REFLECTION_FAILURE_LIMIT {
+        let lease = acquire(&sdk, limit);
+        assert_eq!(lease.material().read_inputs(), [next.0, next.1]);
+        assert!(matches!(
+            commit(&sdk, lease, "invalid"),
+            ReflectionResult::Invalid(_)
+        ));
+    }
+    let status = sdk.reflection_status().unwrap();
+    assert_eq!(status.failures[0].failures, REFLECTION_FAILURE_LIMIT);
+    assert_eq!(status.pending_traces, 1);
+    assert!(matches!(
+        sdk.acquire_reflection_lease(limit, TTL, c).unwrap(),
+        AcquireReflection::Idle
+    ));
+    assert!(sdk.clear_reflection_failures("alice").unwrap());
+    assert_eq!(
+        commit(&sdk, acquire(&sdk, limit), EMPTY),
+        ReflectionResult::NoProposal
+    );
+    assert_eq!(sdk.reflection_status().unwrap().pending_traces, 0);
+}
+
+#[test]
+fn standalone_keeps_the_original_bytes_or_reports_the_full_size() {
+    let dir = tempdir().unwrap();
+    let sdk = Psynive::open(dir.path()).unwrap();
+    let c = &Cancel::new();
+    sdk.import_seed(&seed()).unwrap();
+    let text = "発言".repeat(2000);
+    sdk.record_utterance(
+        &UtteranceInput {
+            text: text.clone(),
+            ..utterance("alice")
+        },
+        c,
+    )
+    .unwrap();
+    let Some(PreparedReflection::Ready(material)) =
+        sdk.prepare_reflection("alice", u32::MAX, c).unwrap()
+    else {
+        panic!()
+    };
+    let request = material.request();
+    assert_eq!(
+        request.instructions,
+        include_str!("../../prompts/reflection_instructions.md")
+    );
+    assert_eq!(
+        request.response_schema,
+        include_str!("../../prompts/reflection_schema.json")
+    );
+    assert_eq!(
+        request.input,
+        format!(
+            "# Input data\n\n- persona: `Aoi`\n\n## values\n\n## beliefs\n\n### b1\n\n- kind: `seed`\n\n```text\nBe kind.\n```\n\n## earlier\n\n## conversation\n\n### m1\n\n- speaker: `partner`\n\n```text\n{text}\n```\n"
+        )
+    );
+    assert!(
+        matches!(sdk.acquire_reflection_lease(request.size() as u32 - 1, TTL, c).unwrap(), AcquireReflection::InputTooLarge {required_bytes,..} if required_bytes == request.size())
+    );
+}
+
+#[test]
+fn expiry_uses_reviewed_utterance_time_and_last_support_and_releases_text_once() {
+    let (_dir, _core, sdk) = setup();
+    let c = &Cancel::new();
+    let first = save(&sdk, "first", DAY, "first", "reply");
+    let created = learn(
+        &sdk,
+        json!({
+            "beliefs":[create("Open.", "m1"), create("Archived.", "m1")],
+            "links":[], "archive":[], "values":[]
+        }),
+    );
+    let last = save(&sdk, "second", 2 * DAY, "again", "reply");
+    learn(
+        &sdk,
+        json!({
+            "beliefs":[], "links":[
+                {"belief":"b2","message":"m2","stance":"support"},
+                {"belief":"b3","message":"m2","stance":"support"}],
+            "archive":["b3"], "values":[]
+        }),
+    );
+    let boundary = 92 * DAY;
+    for n in (0..20).rev() {
+        save(&sdk, "recent", boundary - 1 - n * 10, "recent", "reply");
+    }
+    assert_eq!(
+        commit(&sdk, acquire(&sdk, u32::MAX), EMPTY),
+        ReflectionResult::NoProposal
+    );
+    let impact = || sdk.forget_preview("alice", &[first.0], c).unwrap();
+    assert_eq!(sdk.release_turn_text("alice", true, c).unwrap(), 0);
+    assert_eq!(impact().beliefs, created);
+    save(&sdk, "now", boundary, &"now".repeat(10000), "reply");
+    assert_eq!(sdk.release_turn_text("alice", true, c).unwrap(), 0);
+    assert_eq!(impact().beliefs, created);
+    let partial = acquire(&sdk, 23_000);
+    assert!(
+        partial
+            .material()
+            .request()
+            .input
+            .contains("- continuesAfter: true")
+    );
+    assert_eq!(commit(&sdk, partial, EMPTY), ReflectionResult::NoProposal);
+    assert_eq!(sdk.release_turn_text("alice", true, c).unwrap(), 0);
+    assert_eq!(impact().beliefs, created);
+    let lease = acquire(&sdk, u32::MAX);
+    let version = lease.material().base_version();
+    assert_eq!(commit(&sdk, lease, EMPTY), ReflectionResult::NoProposal);
+    // Two pairs lost their only evidence links and one aged out of the latest 20.
+    assert_eq!(sdk.release_turn_text("alice", true, c).unwrap(), 3);
+    assert_eq!(sdk.release_turn_text("alice", true, c).unwrap(), 0);
+    assert!(impact().beliefs.is_empty());
+    assert_eq!(impact().links, 0);
+    for id in [first.0, first.1, last.0, last.1] {
+        assert!(matches!(
+            sdk.memory_context("alice", id, 0, 0, c),
+            Err(Error::UtteranceMissing)
+        ));
+    }
+    save(&sdk, "next", boundary + DAY, "next", "reply");
+    let lease = acquire(&sdk, u32::MAX);
+    assert_eq!(lease.material().base_version(), version + 2);
+    assert!(!lease.material().request().input.contains("Open."));
+}
+
+#[test]
+fn consolidation_off_thread_protects_sources_and_other_reads_for_later_forgetting() {
+    let (dir, core, sdk) = setup();
+    let c = &Cancel::new();
+    save(&sdk, "day1", DAY, "one", "reply");
+    learn(
+        &sdk,
+        json!({"beliefs":[create("Established.", "m1")],"links":[],"archive":[],"values":[]}),
+    );
+    for day in 2..=6 {
+        save(&sdk, &format!("day{day}"), day * DAY, "again", "reply");
+        learn(
+            &sdk,
+            json!({"beliefs":[],"links":[{"belief":"b2","message":format!("m{}", day.min(4)),"stance":"support"}],"archive":[],"values":[]}),
+        );
+    }
+    let hypothesis = |day, statement| {
+        let pair = save(&sdk, &format!("day{day}"), day * DAY, statement, "reply");
+        let ids = learn(
+            &sdk,
+            json!({"beliefs":[create(statement, "m4")],"links":[],"archive":[],"values":[]}),
+        );
+        (pair, ids[0])
+    };
+    let (_, source) = hypothesis(7, "Source.");
+    let (read_pair, read) = hypothesis(8, "Only read.");
+    let AcquireConsolidation::Acquired(lease) =
+        sdk.acquire_consolidation_lease(u32::MAX, TTL, c).unwrap()
+    else {
+        panic!()
+    };
+    assert!(lease.material().request().input.contains("Only read."));
+    assert!(matches!(
+        sdk.release_turn_text("alice", true, c),
+        Err(Error::Leased)
+    ));
+    drop(sdk);
+    assert_eq!(Arc::strong_count(&core), 1);
+    let (lease, outcome) = thread::spawn(move || {
+        let fake = Fake::new(&[r#"{"create":[{"statement":"Rule.","sources":["b1","b2"]}]}"#]);
+        let outcome = lease.generate(&fake, &Cancel::new());
+        (lease, outcome)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(Arc::strong_count(&core), 1);
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    let run = sdk
+        .commit_consolidation_lease(&lease, &outcome, "fake")
+        .unwrap();
+    let ConsolidationResult::Applied { created } = run.result else {
+        panic!("{run:?}")
+    };
+    let rule = created[0];
+    save(&sdk, "day9", 9 * DAY, "other", "reply");
+    learn(
+        &sdk,
+        json!({"beliefs":[create("Unprotected.", "m4")],"links":[],"archive":[],"values":[]}),
+    );
+    save(&sdk, "late", 100 * DAY, "later", "reply");
+    assert_eq!(
+        commit(&sdk, acquire(&sdk, u32::MAX), EMPTY),
+        ReflectionResult::NoProposal
+    );
+    assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 0);
+    save(&sdk, "next", 101 * DAY, "next", "reply");
+    let lease = acquire(&sdk, u32::MAX);
+    let input = &lease.material().request().input;
+    for kept in ["Be kind.", "Established.", "Source.", "Only read.", "Rule."] {
+        assert!(input.contains(kept), "{input}");
+    }
+    assert!(!input.contains("Unprotected."));
+    let preview = sdk.forget_preview("alice", &[read_pair.1], c).unwrap();
+    assert_eq!(preview.beliefs, [read, rule]);
+    assert!(!preview.beliefs.contains(&source));
+    let report = sdk
+        .forget_execute_checked("alice", &[read_pair.1], &preview.check, c)
+        .unwrap();
+    assert_eq!(report.beliefs, 2);
+}
+
+#[test]
+fn established_partner_belief_survives_without_a_rule() {
+    let (_dir, _core, sdk) = setup();
+    let first = save(&sdk, "day1", DAY, "first", "ok");
+    let ids = learn(
+        &sdk,
+        json!({"beliefs":[create("Established.", "m1")],"links":[],"archive":[],"values":[]}),
+    );
+    for day in 2..=3 {
+        save(&sdk, &format!("day{day}"), day * DAY, "again", "ok");
+        learn(
+            &sdk,
+            json!({"beliefs":[],"links":[{"belief":"b2","message":format!("m{day}"),"stance":"support"}],"archive":[],"values":[]}),
+        );
+    }
+    save(&sdk, "late", 100 * DAY, "later", "ok");
+    assert_eq!(
+        commit(&sdk, acquire(&sdk, u32::MAX), EMPTY),
+        ReflectionResult::NoProposal
+    );
+    let c = &Cancel::new();
+    sdk.release_turn_text("alice", true, c).unwrap();
+    assert_eq!(
+        sdk.forget_preview("alice", &[first.0], c).unwrap().beliefs,
+        ids
+    );
+}

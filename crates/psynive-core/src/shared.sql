@@ -13,6 +13,7 @@ CREATE TABLE shared_turn (
     reply_key TEXT NOT NULL,
     completed_at INTEGER NOT NULL,
     context_supplied INTEGER NOT NULL CHECK (context_supplied IN (0, 1)),
+    read_bytes INTEGER NOT NULL DEFAULT 0 CHECK (read_bytes >= 0),
     text_state TEXT NOT NULL DEFAULT 'present' CHECK (text_state IN ('present', 'releasing', 'released')),
     UNIQUE (partner_id, utterance_key),
     UNIQUE (partner_id, reply_key),

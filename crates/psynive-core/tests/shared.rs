@@ -742,7 +742,7 @@ fn previous_shared_version_is_rejected_without_migration() {
         SharedPersona::open(&dir, core),
         Err(Error::UnsupportedSchema {
             found: 0x5053_0001,
-            expected: 0x5053_0003
+            expected: 0x5053_0004
         })
     ));
     assert!(matches!(
@@ -803,6 +803,7 @@ fn notes_scope_precedes_notes_and_only_the_latest_surviving_text_is_reused() {
     );
 }
 
+mod learning;
 mod release;
 
 #[test]
@@ -825,7 +826,7 @@ fn shared_open_rejects_the_format_without_release_indexes_and_view() {
         SharedPersona::open(dir.path(), core),
         Err(Error::UnsupportedSchema {
             found: 0x5053_0002,
-            expected: 0x5053_0003
+            expected: 0x5053_0004
         })
     ));
     let db = Connection::open(dir.path().join("persona.db")).unwrap();
@@ -834,4 +835,26 @@ fn shared_open_rejects_the_format_without_release_indexes_and_view() {
             .unwrap(),
         0x5053_0002
     );
+}
+
+#[test]
+fn shared_open_rejects_the_version_without_piece_progress() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    sdk.0
+        .db
+        .execute_batch(
+            "ALTER TABLE shared_turn DROP COLUMN read_bytes;
+         PRAGMA user_version = 0x50530003",
+        )
+        .unwrap();
+    drop(sdk);
+    assert!(matches!(
+        SharedPersona::open(dir.path(), core),
+        Err(Error::UnsupportedSchema {
+            found: 0x5053_0003,
+            expected: 0x5053_0004
+        })
+    ));
 }
