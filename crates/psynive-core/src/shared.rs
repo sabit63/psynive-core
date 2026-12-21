@@ -1,3 +1,5 @@
+mod release;
+
 use crate::{
     BeliefScope, Cancel, EarlierSelection, Error, FindMemoriesInput, ForgetCheck, ForgetPreview,
     ForgetReport, InputId, MemoryItem, MemoryPage, Message, Psynive, Result, SearchMemoriesInput,
@@ -80,21 +82,28 @@ impl SharedPersona {
     /// Returns a memory UnknownScope error if any registered scope is missing.
     /// Dropping the handle releases its reference to the host's store.
     pub fn open(dir: &Path, memory: Arc<Core>) -> Result<Self> {
-        Psynive::open_store(dir, Some(memory)).map(Self)
+        let sdk = Self(Psynive::open_store(dir, Some(memory))?);
+        sdk.ready(&Cancel::new())?;
+        Ok(sdk)
+    }
+
+    fn ready(&self, cancel: &Cancel) -> Result<&Psynive> {
+        self.0.finish_releases(cancel)?;
+        Ok(&self.0)
     }
 
     /// Imports the seed once, rejecting a different seed on retry.
     pub fn import_seed(&self, seed: &Seed) -> Result<()> {
-        self.0.import_seed(seed)
+        self.ready(&Cancel::new())?.import_seed(seed)
     }
 
     pub fn seed(&self) -> Result<Seed> {
-        self.0.seed()
+        self.ready(&Cancel::new())?.seed()
     }
 
     /// Lists the bindings to persist in the host configuration after writes.
     pub fn scope_bindings(&self, cancel: &Cancel) -> Result<Vec<(ScopeId, ScopePurpose)>> {
-        self.0
+        self.ready(cancel)?
             .local_scopes(cancel)?
             .into_iter()
             .map(|(name, id)| {
@@ -113,11 +122,11 @@ impl SharedPersona {
     }
 
     pub fn list_partners(&self, cancel: &Cancel) -> Result<Vec<String>> {
-        self.0.list_partners(cancel)
+        self.ready(cancel)?.list_partners(cancel)
     }
 
     pub fn list_traces(&self, partner: &str) -> Result<Vec<Trace>> {
-        self.0.list_traces(partner)
+        self.ready(&Cancel::new())?.list_traces(partner)
     }
 
     pub fn prepare_turn_context(
@@ -125,7 +134,8 @@ impl SharedPersona {
         input: &TurnContextInput,
         cancel: &Cancel,
     ) -> Result<TurnContext> {
-        self.0.prepare_turn_context(input, None, cancel)
+        self.ready(cancel)?
+            .prepare_turn_context(input, None, cancel)
     }
 
     pub fn prepare_turn_context_with_selection<T>(
@@ -134,7 +144,7 @@ impl SharedPersona {
         cancel: &Cancel,
         select: impl FnOnce(&[Message]) -> EarlierSelection<T>,
     ) -> Result<(TurnContext, T)> {
-        self.0
+        self.ready(cancel)?
             .prepare_turn_context_with_selection(input, None, cancel, select)
     }
 
@@ -165,7 +175,7 @@ impl SharedPersona {
         let utterance_key = key(utterance.dedupe_key)?;
         let reply_key = key(reply.dedupe_key)?;
         utterance.validate_pair(reply)?;
-        cancel.check()?;
+        self.ready(cancel)?;
 
         // Check before registering a session or saving either original.
         let existing = self.match_turn(partner, utterance_key, reply_key)?;
@@ -243,7 +253,7 @@ impl SharedPersona {
     ) -> Result<Option<(InputId, InputId)>> {
         Psynive::validate_partner_id(partner)?;
         Ok(self
-            .0
+            .ready(&Cancel::new())?
             .db
             .query_row(
                 "SELECT utterance_id, reply_id FROM shared_turn
@@ -260,7 +270,7 @@ impl SharedPersona {
     /// Returns an error for an invalid partner ID, cancellation or store failure.
     pub fn ensure_notes_scope(&self, partner: &str, cancel: &Cancel) -> Result<ScopeId> {
         Psynive::validate_partner_id(partner)?;
-        self.0
+        self.ready(cancel)?
             .notes_scope(partner, true, cancel)?
             .ok_or_else(|| memnive_core::Error::ScopeConflict.into())
     }
@@ -294,7 +304,7 @@ impl SharedPersona {
         dedupe_key: Option<&str>,
         cancel: &Cancel,
     ) -> Result<InputId> {
-        self.0
+        self.ready(cancel)?
             .record_background(scope, text, occurred_at, dedupe_key, cancel)
     }
 
@@ -303,11 +313,11 @@ impl SharedPersona {
         input: &SearchMemoriesInput,
         cancel: &Cancel,
     ) -> Result<SearchMemoriesOutput> {
-        self.0.search_memories(input, None, cancel)
+        self.ready(cancel)?.search_memories(input, None, cancel)
     }
 
     pub fn find_memories(&self, input: &FindMemoriesInput, cancel: &Cancel) -> Result<MemoryPage> {
-        self.0.find_memories(input, cancel)
+        self.ready(cancel)?.find_memories(input, cancel)
     }
 
     pub fn memory_context(
@@ -318,7 +328,7 @@ impl SharedPersona {
         after: u32,
         cancel: &Cancel,
     ) -> Result<Vec<MemoryItem>> {
-        self.0
+        self.ready(cancel)?
             .memory_context(partner, input_id, before, after, cancel)
     }
 
@@ -328,7 +338,7 @@ impl SharedPersona {
         ids: &[InputId],
         cancel: &Cancel,
     ) -> Result<ForgetPreview> {
-        self.0.forget_preview(partner, ids, cancel)
+        self.ready(cancel)?.forget_preview(partner, ids, cancel)
     }
 
     pub fn forget_execute_checked(
@@ -338,15 +348,15 @@ impl SharedPersona {
         expected: &ForgetCheck,
         cancel: &Cancel,
     ) -> Result<ForgetReport> {
-        self.0
+        self.ready(cancel)?
             .forget_execute_checked(partner, ids, expected, cancel)
     }
 
     pub fn finish_forgetting(&self, partner: &str, cancel: &Cancel) -> Result<usize> {
-        self.0.finish_forgetting(partner, cancel)
+        self.ready(cancel)?.finish_forgetting(partner, cancel)
     }
 
     pub fn finish_all_forgetting(&self, cancel: &Cancel) -> Result<usize> {
-        self.0.finish_all_forgetting(cancel)
+        self.ready(cancel)?.finish_all_forgetting(cancel)
     }
 }

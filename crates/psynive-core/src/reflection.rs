@@ -9,6 +9,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::LazyLock;
 
 struct ReflectionWindow {
     targets: Vec<TraceId>,
@@ -123,6 +124,17 @@ impl ReflectionView<'_> {
         let mut handles = Handles::default();
         out.push('\n');
         markdown::fields(&mut out, &[("persona", Some(&self.seed.name))]);
+        if self.conversation.iter().any(|item| item.speaker == "host")
+            || self.earlier.iter().any(|item| {
+                item.preceding
+                    .iter()
+                    .chain(&item.following)
+                    .any(|reply| reply.speaker == "host")
+            })
+        {
+            out.push('\n');
+            out.push_str(include_str!("../prompts/shared_reflection.md"));
+        }
         out.push_str("\n## values\n");
         for value in self
             .seed
@@ -180,7 +192,7 @@ impl ReflectionView<'_> {
         out.push_str("\n## earlier\n");
         for item in self.earlier {
             if let Some(reply) = &item.preceding {
-                message(&mut out, None, "persona", &reply.text);
+                message(&mut out, None, &reply.speaker, &reply.text);
             }
             message(
                 &mut out,
@@ -189,7 +201,7 @@ impl ReflectionView<'_> {
                 &item.utterance.text,
             );
             if let Some(reply) = &item.following {
-                message(&mut out, None, "persona", &reply.text);
+                message(&mut out, None, &reply.speaker, &reply.text);
             }
         }
         out.push_str("\n## conversation\n");
@@ -208,10 +220,20 @@ impl ReflectionView<'_> {
 const EARLIER_SESSION_LIMIT: usize = 3;
 const EARLIER_UTTERANCE_LIMIT: usize = 20;
 
+#[cfg(test)]
 pub(super) fn earlier_sql(bounded: bool, reviewed_only: bool, session_count: usize) -> String {
-    let mut select = String::from(
+    earlier_sql_from("experience_trace", bounded, reviewed_only, session_count)
+}
+
+fn earlier_sql_from(
+    traces: &str,
+    bounded: bool,
+    reviewed_only: bool,
+    session_count: usize,
+) -> String {
+    let mut select = format!(
         "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
-         FROM experience_trace t WHERE partner_id = ?1
+         FROM {traces} t WHERE partner_id = ?1
            AND EXISTS (SELECT 1 FROM recorded_input r
                        WHERE r.input_id = t.input_id AND r.partner_id = ?1)
            AND NOT EXISTS (SELECT 1 FROM forgotten_input f WHERE f.input_id = t.input_id)",
@@ -541,10 +563,29 @@ impl<'a> ReflectionAttempt<'a> {
     }
 }
 
+const REFLECTION_INSTRUCTIONS: &str = include_str!("../prompts/reflection_instructions.md");
+
+// Replace the conversation descriptions and speaker rules together. Keep
+// the rest of the instructions identical and reuse the result across calls.
+static SHARED_REFLECTION_INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
+    let mut instructions = REFLECTION_INSTRUCTIONS.to_owned();
+    let start = instructions
+        .find("- `## earlier`")
+        .expect("reflection earlier section");
+    let end = instructions
+        .find("\nRules for `m` handles")
+        .expect("reflection handle rules");
+    instructions.replace_range(
+        start..end,
+        include_str!("../prompts/shared_reflection_speakers.md"),
+    );
+    instructions
+});
+
 impl ReflectionRequest {
     pub(crate) fn reflection(input: String, target_utterances: u32, open_beliefs: u32) -> Self {
         Self {
-            instructions: include_str!("../prompts/reflection_instructions.md"),
+            instructions: REFLECTION_INSTRUCTIONS,
             input,
             response_schema: include_str!("../prompts/reflection_schema.json"),
             target_utterances,
@@ -566,9 +607,13 @@ pub struct SeedFit {
 impl Psynive {
     /// Returns all pending work, failure counts, input sizes and provider rejections.
     pub fn reflection_status(&self) -> Result<ReflectionStatus> {
+        self.finish_releases(&Cancel::new())?;
         let tx = self.db.unchecked_transaction()?;
         let pending_traces = tx.query_row(
-            "SELECT count(*) FROM experience_trace WHERE reviewed_at IS NULL",
+            &format!(
+                "SELECT count(*) FROM {} WHERE reviewed_at IS NULL",
+                self.text_traces()
+            ),
             [],
             |row| row.get::<_, i64>(0),
         )? as usize;
@@ -684,6 +729,7 @@ impl Psynive {
         cancel: &Cancel,
     ) -> Result<Option<PreparedReflection>> {
         crate::validate_id("partner_id", partner_id)?;
+        self.finish_releases(cancel)?;
         let base_version = self.state_version()?;
         let Some(first) = self.pending_partner_first(partner_id)? else {
             return Ok(None);
@@ -766,6 +812,7 @@ impl Psynive {
         cancel: &Cancel,
         excluded_partners: &[&str],
     ) -> Result<Option<PreparedReflection>> {
+        self.finish_releases(cancel)?;
         let base_version = self.state_version()?;
         let count_failure =
             |partner_id: &str| self.record_reflection_failure(partner_id, base_version);
@@ -986,20 +1033,21 @@ impl Psynive {
 
     fn pending_partner_first(&self, partner_id: &str) -> Result<Option<Trace>> {
         Ok(self.db.query_row(
-            "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
-             FROM experience_trace WHERE partner_id = ? AND reviewed_at IS NULL
-             ORDER BY occurred_at, trace_id LIMIT 1",
+            &format!("SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
+             FROM {traces} WHERE partner_id = ? AND reviewed_at IS NULL
+             ORDER BY occurred_at, trace_id LIMIT 1", traces = self.text_traces()),
             [partner_id],
             read_trace,
         ).optional()?)
     }
 
     fn pending_partner_batch(&self, first: &Trace) -> Result<Vec<Trace>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare(&format!(
             "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
-             FROM experience_trace WHERE partner_id = ? AND session_id = ? AND reviewed_at IS NULL
+             FROM {traces} WHERE partner_id = ? AND session_id = ? AND reviewed_at IS NULL
              ORDER BY occurred_at, trace_id LIMIT 20",
-        )?;
+            traces = self.text_traces()
+        ))?;
         Ok(stmt
             .query_map(
                 rusqlite::params![first.partner_id, first.session_id],
@@ -1050,6 +1098,9 @@ impl Psynive {
             return Err(Error::ReflectionInputTooLarge);
         };
         let mut request = ReflectionRequest::reflection(input, targets.len() as u32, open_beliefs);
+        if self.shared {
+            request.instructions = &SHARED_REFLECTION_INSTRUCTIONS;
+        }
         let mut fits = request.size() <= input_limit_bytes as usize;
         while !fits && !earlier.is_empty() {
             cancel.check()?;
@@ -1181,11 +1232,11 @@ impl Psynive {
         input_limit_bytes: u32,
         excluded_partners: &[&str],
     ) -> Result<Vec<Trace>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare(&format!(
             "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
-             FROM experience_trace
+             FROM {traces}
              WHERE reviewed_at IS NULL AND (partner_id, session_id) = (
-                SELECT partner_id, session_id FROM experience_trace
+                SELECT partner_id, session_id FROM {traces}
                 WHERE reviewed_at IS NULL AND partner_id NOT IN (
                     SELECT partner_id FROM reflection_input_rejected
                 ) AND partner_id NOT IN (
@@ -1196,7 +1247,8 @@ impl Psynive {
                 ORDER BY occurred_at, trace_id LIMIT 1
              )
              ORDER BY occurred_at, trace_id LIMIT 20",
-        )?;
+            traces = self.text_traces()
+        ))?;
         Ok(stmt
             .query_map(
                 rusqlite::params![
@@ -1257,20 +1309,39 @@ impl Psynive {
                 speaker: if memory.attributes.speaker.as_deref() == Some(&first.partner_id) {
                     "partner"
                 } else {
-                    "persona"
+                    self.reflection_reply_speaker(memory.attributes.input_id)?
                 },
                 text: memory.body,
             });
             read_inputs.push(memory.attributes.input_id);
         }
-        let earlier =
+        let mut earlier =
             self.earlier_utterances(scope_id, &first.partner_id, &first.session_id, true, cancel)?;
+        for item in &mut earlier {
+            for reply in item.preceding.iter_mut().chain(&mut item.following) {
+                reply.speaker = self.reflection_reply_speaker(reply.input_id)?.into();
+            }
+        }
         Ok(ReflectionWindow {
             targets,
             conversation,
             earlier,
             read_inputs,
         })
+    }
+
+    fn reflection_reply_speaker(&self, id: InputId) -> Result<&'static str> {
+        if self.shared
+            && self
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM shared_turn WHERE reply_id = ? AND context_supplied = 0",
+                )?
+                .exists([id])?
+        {
+            return Ok("host");
+        }
+        Ok("persona")
     }
 
     fn earlier_reply(&self, partner: &str, memory: Option<Memory>) -> Result<Option<Message>> {
@@ -1387,9 +1458,12 @@ impl Psynive {
         {
             // Before the session's first trace (or if it has none), every trace
             // belongs to another session.
-            let mut stmt =
-                self.db
-                    .prepare_cached(&earlier_sql(start.is_some(), reviewed_only, 0))?;
+            let mut stmt = self.db.prepare_cached(&earlier_sql_from(
+                self.text_traces(),
+                start.is_some(),
+                reviewed_only,
+                0,
+            ))?;
             let mut rows = match start {
                 Some((at, id)) => stmt.query((partner, at, id))?,
                 None => stmt.query([partner])?,
@@ -1412,9 +1486,12 @@ impl Psynive {
 
         // Resume strictly before the prefix so no trace is validated twice.
         // Keep reading if a selected trace has no usable memory.
-        let mut stmt = self
-            .db
-            .prepare_cached(&earlier_sql(true, reviewed_only, sessions.len()))?;
+        let mut stmt = self.db.prepare_cached(&earlier_sql_from(
+            self.text_traces(),
+            true,
+            reviewed_only,
+            sessions.len(),
+        ))?;
         let params = rusqlite::params![partner, last.occurred_at, last.trace_id.0];
         let ids = sessions.keys().map(|id| id as &dyn rusqlite::ToSql);
         let remaining = stmt.query_map(
@@ -1435,7 +1512,12 @@ impl Psynive {
             }
             let contexts = self.earlier_contexts(scope_id, partner, &batch, &sessions, cancel)?;
             for (trace, context) in batch.into_iter().zip(contexts) {
-                let Some(context) = context else { continue };
+                let Some(context) = context else {
+                    if self.shared {
+                        return Err(Error::UtteranceMissing);
+                    }
+                    continue;
+                };
                 let newest = sessions.entry(trace.session_id).or_default();
                 let mut memories = context.memories.into_iter();
                 let previous = if context.anchor == 1 {

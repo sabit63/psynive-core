@@ -19,4 +19,10 @@ CREATE TABLE shared_turn (
     CHECK (utterance_key <> reply_key)
 ) STRICT;
 
-CREATE INDEX shared_turn_by_completion ON shared_turn(partner_id, completed_at, turn_id);
+CREATE INDEX shared_turn_by_completion ON shared_turn(partner_id, completed_at, turn_id)
+    WHERE text_state = 'present';
+CREATE INDEX shared_turn_releasing ON shared_turn(partner_id) WHERE text_state = 'releasing';
+
+CREATE VIEW shared_text_trace AS
+    SELECT t.* FROM shared_turn s JOIN experience_trace t ON t.input_id = s.utterance_id
+    WHERE s.text_state = 'present';

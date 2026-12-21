@@ -742,7 +742,7 @@ fn previous_shared_version_is_rejected_without_migration() {
         SharedPersona::open(&dir, core),
         Err(Error::UnsupportedSchema {
             found: 0x5053_0001,
-            expected: 0x5053_0002
+            expected: 0x5053_0003
         })
     ));
     assert!(matches!(
@@ -800,5 +800,38 @@ fn notes_scope_precedes_notes_and_only_the_latest_surviving_text_is_reused() {
             .memories
             .len(),
         3
+    );
+}
+
+mod release;
+
+#[test]
+fn shared_open_rejects_the_format_without_release_indexes_and_view() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    sdk.0
+        .db
+        .execute_batch(
+            "DROP VIEW shared_text_trace;
+         DROP INDEX shared_turn_releasing;
+         DROP INDEX shared_turn_by_completion;
+         CREATE INDEX shared_turn_by_completion ON shared_turn(partner_id, completed_at, turn_id);
+         PRAGMA user_version = 0x50530002",
+        )
+        .unwrap();
+    drop(sdk);
+    assert!(matches!(
+        SharedPersona::open(dir.path(), core),
+        Err(Error::UnsupportedSchema {
+            found: 0x5053_0002,
+            expected: 0x5053_0003
+        })
+    ));
+    let db = Connection::open(dir.path().join("persona.db")).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+            .unwrap(),
+        0x5053_0002
     );
 }

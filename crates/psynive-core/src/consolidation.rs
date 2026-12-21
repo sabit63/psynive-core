@@ -736,6 +736,7 @@ impl Psynive {
     /// Ignores learning leases and returns `None` when no unanswered input is ready.
     pub fn prepare_consolidation(&self, cancel: &Cancel) -> Result<Option<ConsolidationMaterial>> {
         cancel.check()?;
+        self.finish_releases(cancel)?;
         let read = self.db.unchecked_transaction()?;
         let base_version = self.state_version()?;
         let input = self.unanswered_input()?;

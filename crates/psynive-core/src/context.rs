@@ -623,8 +623,11 @@ impl Psynive {
         let anchor = self
             .db
             .query_row(
-                "SELECT input_id FROM experience_trace WHERE partner_id = ? AND session_id = ?
+                &format!(
+                    "SELECT input_id FROM {} WHERE partner_id = ? AND session_id = ?
                  ORDER BY occurred_at DESC, trace_id DESC LIMIT 1",
+                    self.text_traces()
+                ),
                 [&input.partner_id, &input.session_id],
                 |row| row.get(0),
             )
