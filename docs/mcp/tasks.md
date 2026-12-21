@@ -14,7 +14,7 @@
 - **複数ユーザー向けの内部層分け**: `Dispatcher` を `Server` のトランスポート・ログから分離。
 - **Hook 連携（Phase 0）**は Codex・Claude Code・Antigravity CLI に対応した。`--hook-managed` と `hook` を組み合わせ、ホストの会話ごとに文脈を注入し、Stop で発言と応答を保存する。忘却による保存停止をプロセス間で共有し、未送信分は役割別のキーと元の時刻で再送する。
 
-- **作業フォルダによらない人格**: 既定の人格（`init --default`、`default.v1.json`）と、解決の結果を返す `resolve`。`memnive` の側は、人格と相手の組ごとの参照先（読取りだけ）と、`memnive install --persona` を持つ。両方の Hook が、相手の忘却ツールを呼んだターンを保存から外す。
+- **作業フォルダによらない人格**: 既定の人格（`init --default`、`default.v1.json`）と、解決の結果を返す `resolve`。Hook は、`memnive` の忘却ツールを呼んだターンも保存から外す。
 
 Core では Phase 1 として、`Conversation` の問いの埋め込みと `Learner` の知識抽出中に両 DB を閉じるようにした。発言と応答を 1 回のオープンで保存する `Conversation::commit_turn` も追加した。既存の Hook が使う個別の保存 API も引き続き使える。
 
@@ -31,5 +31,15 @@ Phase 3 では、運用者が外部のスケジューラから `psynive-ops lear
 | 項目 | 残っていること |
 | --- | --- |
 | Windows Named Pipe | `crates/psynive-worker` のローカル IPC を Windows の名前付きパイプにも対応させる（現在は Unix のみ） |
+
+`memnive` への組み込み（[MCP の設計判断](decisions.md)の 8）は、次の順で作る。
+
+| 順 | 項目 | 残っていること |
+| --- | --- | --- |
+| 1 | 借りた DB で動く SDK | 外から渡された `memnive-core` の DB と、人格専用の Scope で、文脈、保存、覚え書き、忘却を通す。同じ DB のほかの Scope に触れない。単体の動きは変えない |
+| 2 | `memnive` の Hook と Worker | 人格のオンとオフ、開始時の文脈の問い合わせ、終了時の 1 組の保存、忘却の途中の保存の停止 |
+| 3 | `memnive` の道具 | `memory_read` の読める範囲と、読ませる前の確かめ、覚え書きの保存、会話と覚え書きの忘却と下見 |
+| 4 | 人格の Scope を守る線 | 設定での対応、予約名。SDK を通さない保存・削除・改名、知識の生成と埋め込み、復元、遠隔への転送、Dashboard、JSONL の取込みと書出しからの除外 |
+| 5 | あとから足すもの | 学び、`persona.db` を含む復元、遠隔の構成、Codex と Antigravity CLI |
 
 将来のチャット基盤で複数ユーザーを受け持つ場合は、通信・認証層で相手ごとの `Conversation` と `Embedding` を解決して `Dispatcher` へ渡す。stdio MCP は引き続き 1 起動 1 人とする。
