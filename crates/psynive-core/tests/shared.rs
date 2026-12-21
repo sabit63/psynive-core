@@ -470,3 +470,36 @@ fn shared_open_requires_every_registered_scope_in_the_supplied_store() {
         Err(Error::Memory(memnive_core::Error::UnknownScope))
     ));
 }
+
+#[test]
+fn shared_handles_reject_new_scopes_when_an_existing_scope_is_missing() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("persona");
+    let first_core = Arc::new(Core::open(root.path().join("first.db")).unwrap());
+    let second_core = Arc::new(Core::open(root.path().join("second.db")).unwrap());
+    let c = &Cancel::new();
+    let first = SharedPersona::open(&dir, first_core.clone()).unwrap();
+    first.import_seed(&seed()).unwrap();
+    let second = SharedPersona::open(&dir, second_core.clone()).unwrap();
+    assert!(first_core.list_scopes(c).unwrap().is_empty());
+    assert!(second_core.list_scopes(c).unwrap().is_empty());
+
+    first
+        .commit_turn(PARTNER, "session", message("hello"), REPLY, c)
+        .unwrap();
+    for result in [
+        second.record_note(PARTNER, "note", 1, None, c).map(|_| ()),
+        second
+            .record_background(&BeliefScope::Global, "background", None, None, c)
+            .map(|_| ()),
+        second
+            .commit_turn("new-partner", "session", message("hello"), REPLY, c)
+            .map(|_| ()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(Error::Memory(memnive_core::Error::UnknownScope))
+        ));
+        assert!(second_core.list_scopes(c).unwrap().is_empty());
+    }
+}

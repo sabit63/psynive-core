@@ -2,7 +2,7 @@ use crate::{
     BeliefScope, Cancel, Error, Home, LearningLeaseInfo, ModelsJson, Psynive, Result, Seed,
 };
 use memnive_core::{Core, Error as MemoryError, FindInput, FindRecord};
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use std::{
     collections::HashSet,
     fs, io,
@@ -483,6 +483,12 @@ impl Persona {
         {
             match inspect_database(&dir, reject_shared) {
                 Ok(()) | Err(Error::SeedMissing) => {}
+                Err(Error::Sqlite(error))
+                    if error.sqlite_extended_error_code()
+                        == Some(ffi::SQLITE_READONLY_ROLLBACK) =>
+                {
+                    reject_shared(&open_database(&dir)?)?;
+                }
                 Err(Error::Sqlite(error)) if corrupt(error.sqlite_error_code()) => {}
                 Err(error) => return Err(error),
             }

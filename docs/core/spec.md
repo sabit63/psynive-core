@@ -257,7 +257,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `SharedPersona` は、ホストが開いている `memnive-core` の DB を借りて、1 つの人格を動かす入口である。`memnive` のように、記憶の DB を 1 つのプロセスが開き続けるホストのためにある（[Core の設計判断](decisions.md)の 1）。
 
-- **開く。** `SharedPersona::open(dir, memory)` は、`dir` の `persona.db` だけを開き、なければ作る。`memory` は、ホストが開いた DB（`Arc<Core>`）である。`memory.db` は開かず、作らない。DB のプロセス間の排他は、ホストが持つ。新しい人格は、開いたあとに `import_seed` で Seed を取り込む。違う Seed をもう一度取り込むと、拒む。`persona.db` に記した Scope が、渡された DB に 1 つでもないときは、開かずに `UnknownScope` を返す。別の DB を渡されて、1 つの `persona.db` が 2 つの DB を指すのを防ぐ。まだ Scope を記していない人格では、DB の違いは分からない。開くと、SDK の環境（名前は `psynive-core`）を、その DB に登録する。
+- **開く。** `SharedPersona::open(dir, memory)` は、`dir` の `persona.db` だけを開き、なければ作る。`memory` は、ホストが開いた DB（`Arc<Core>`）である。`memory.db` は開かず、作らない。DB のプロセス間の排他は、ホストが持つ。新しい人格は、開いたあとに `import_seed` で Seed を取り込む。違う Seed をもう一度取り込むと、拒む。`persona.db` に記した Scope が、渡された DB に 1 つでもないときは、開かずに `UnknownScope` を返す。新しい Scope を作る前にも、同じことを確かめる。別の DB を渡されて、1 つの `persona.db` が 2 つの DB を指すのを防ぐ。まだ Scope を記していない人格では、DB の違いは分からない。1 つの人格のフォルダを 1 つの DB とだけ組にするのは、ホストの受け持ちである。開くと、SDK の環境（名前は `psynive-core`）を、その DB に登録する。
 - **Scope。** 会話、覚え書き、背景の分け方は、単体と同じである。Scope は、要るときに SDK が作る。名前は、`SHARED_SCOPE_PREFIX`（`psynive-`）に乱数の ID を付けた 40 字で、人格や相手の ID を含まない。どの Scope がこの人格のものかは、`persona.db` に記した Scope の ID だけで決める。名前が合っていても、記していない Scope は、この人格のものとして扱わない。
 - **ほかの Scope に触れない。** 同じ DB にある、ホストの Scope とほかの人格の Scope は、読まず、相手として数えず、検索せず、忘却の後片付けでも消さない。
 - **ホストに知らせること。** `scope_bindings` は、この人格の Scope の ID と用途（`ScopePurpose`: 会話とその相手、覚え書きとその相手、背景と共通か相手か）を返す。ホストは、書込みのあとにこれを読み、自分の設定に対応を持つ。予約の接頭辞の名前は、対応のないものも含めて、ほかの用途に使わない。

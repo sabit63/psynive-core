@@ -312,13 +312,7 @@ impl Psynive {
             policy: Policy::default(),
         };
         let cancel = Cancel::new();
-        if shared {
-            // An empty get_many checks the scope ID without reading originals.
-            // Reject a mismatched store before registering our environment.
-            for (_, id) in sdk.local_scopes(&cancel)? {
-                sdk.memory.get_many(id, &[], &cancel)?;
-            }
-        }
+        sdk.require_shared_scopes(&cancel)?;
         sdk.memory.register_environment(
             ENVIRONMENT,
             &EnvironmentInfo {
@@ -329,6 +323,17 @@ impl Psynive {
             &cancel,
         )?;
         Ok(sdk)
+    }
+
+    pub(crate) fn require_shared_scopes(&self, cancel: &Cancel) -> Result<()> {
+        if !self.shared {
+            return Ok(());
+        }
+        // An empty get_many checks each registered ID without reading originals.
+        for (_, id) in self.local_scopes(cancel)? {
+            self.memory.get_many(id, &[], cancel)?;
+        }
+        Ok(())
     }
 
     fn truncate_wal_after_delete(&self) {

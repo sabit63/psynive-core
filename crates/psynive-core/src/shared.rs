@@ -22,6 +22,7 @@ impl Psynive {
     // Physical names never grant access. An interruption before the local insert
     // may leave an empty reserved scope, which no persona will adopt.
     pub(super) fn create_shared_scope(&self, cancel: &Cancel) -> Result<ScopeId> {
+        self.require_shared_scopes(cancel)?;
         let name = format!("{SHARED_SCOPE_PREFIX}{}", Uuid::new_v4().simple());
         Ok(self.memory.create_scope(&name, &[], &[], cancel)?)
     }
