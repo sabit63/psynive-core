@@ -503,7 +503,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `prepare_turn_context_with_selection`、`Conversation::prepare_context_with_selection`、`Conversation::turn_with_selection` は、`earlier` の候補を古い順に `select` に渡す。`EarlierSelection.included` に ID がある候補だけを `earlier` に残し、`output` を結果と一緒に返す。`memories` と `said` からは、`recent` と選択後の `earlier` にある原文を除く。外した原文が `said` に入れば、その本文も文字予算に含める。
 
-会話用の Scope があり、問いに空白以外の文字があれば、その相手の会話用の Scope 全体から、原文を最大 20 件検索する。上の条件に合わないものと、`recent` か `earlier` にあるものを除き、検索の順に 5 件まで返す。検索しなければ、`semantic` は `NotRequested` である。会話の埋め込みを許した `Embedding` を渡すと意味でも検索し、それ以外は語の一致だけで検索する。原文の Vector は `run_vector_step` で作る。会話と背景の検索では、問いの Vector を使い回せるときは使い回す。類似度の下限は 5.8.1 による。
+会話用の Scope があり、問いに空白以外の文字があれば、その相手の会話用の Scope 全体から、原文を最大 20 件検索する。借りた DB の形では、外す会話が上位を占めてもほかの会話に届くように、最大 100 件検索する。上の条件に合わないものと、`recent` か `earlier` にあるものを除き、検索の順に 5 件まで返す。検索しなければ、`semantic` は `NotRequested` である。会話の埋め込みを許した `Embedding` を渡すと意味でも検索し、それ以外は語の一致だけで検索する。原文の Vector は `run_vector_step` で作る。会話と背景の検索では、問いの Vector を使い回せるときは使い回す。類似度の下限は 5.8.1 による。
 
 **係争と発言。** `ContextBelief` は、`scope`、`id`、`statement`、`is_seed`、`contested`、`exception_of`、`said` を持つ。仮説と棄てた考えは、応答の材料にも、外した考えの ID 一覧にも入れない。
 

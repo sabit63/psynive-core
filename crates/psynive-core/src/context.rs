@@ -731,11 +731,13 @@ impl Psynive {
         embedding: Option<Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<(Vec<Message>, SemanticSearch)> {
+        // The current session is dropped after the search, so look past its hits.
+        let limit = if self.shared { 100 } else { 20 };
         let output = self.memory.search(
             &originals_search(
                 vec![scope_id],
                 &input.query,
-                Some(20),
+                Some(limit),
                 input
                     .min_similarity
                     .or_else(|| embedding.and_then(|e| e.min_similarity)),

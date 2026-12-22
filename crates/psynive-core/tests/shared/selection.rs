@@ -82,6 +82,29 @@ fn current_session_is_excluded_before_search_and_evidence_limits() {
 }
 
 #[test]
+fn shared_search_looks_past_current_session_hits() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let old_text = format!("Beacon {}", "unrelated details ".repeat(200));
+    let old = save(&sdk, "old", 2, &old_text, "Noted");
+    let mut now = vec![save(&sdk, "now", 1, "continue", "ok")];
+    now.extend((1..=11).map(|n| save(&sdk, "now", 400_000_000 + n * 10, "Beacon", "Beacon")));
+
+    let ctx = sdk.prepare_turn_context(&input("now"), c).unwrap();
+
+    assert!(ctx.memories.iter().any(|message| message.input_id == old.0));
+    let now_ids: Vec<_> = now
+        .iter()
+        .flat_map(|&(user, reply)| [user, reply])
+        .collect();
+    assert!(
+        ctx.memories
+            .iter()
+            .all(|message| !now_ids.contains(&message.input_id))
+    );
+}
+
+#[test]
 fn selection_sees_fixed_material_and_measures_only_unselected_evidence() {
     let seed = Seed {
         revisable_beliefs: vec!["Check first.".into()],
