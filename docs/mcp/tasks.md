@@ -32,15 +32,7 @@ Phase 3 では、運用者が外部のスケジューラから `psynive-ops lear
 | --- | --- |
 | Windows Named Pipe | `crates/psynive-worker` のローカル IPC を Windows の名前付きパイプにも対応させる（現在は Unix のみ） |
 
-`memnive` への組み込み（[MCP の設計判断](decisions.md)の 8）は、次の順で作る。
-
-| 順 | 項目 | 残っていること |
-| --- | --- | --- |
-| 1 | 借りた DB で動く SDK | 外から渡された `memnive-core` の DB と、人格専用の Scope で、文脈、保存、覚え書き、忘却を通す。同じ DB のほかの Scope に触れない。単体の動きは変えない |
-| 2 | `memnive` の Hook と Worker | 人格を作る・結ぶ・止める入口、開始時の文脈の問い合わせ、終了時の 1 組の保存、`memory_forget` を呼んだターンの除外、予約した名前の Scope を作業の対象から外す線 |
-| 3 | `memnive` の道具 | Scope の ID ごとの対応を設定に持つ。`memory_read` で覚え書きと背景を読める範囲と、読ませる前の確かめ、覚え書きの保存、会話と覚え書きの忘却と下見。忘却の確認中の保存の停止、忘却の前に保存の待ちを片づけること |
-| 4 | 人格の Scope を守る線 | 決めた形は [MCP の設計判断](decisions.md)の 8 の「限界と、最初に外すもの」にある。SDK に、予約した名前の形を見分ける関数を足す。`memnive` に、人格のある家での復元と DB の入れ替えとサーバー化の拒否、`--discard-personas`、遠隔へ送る操作からの除外、遠隔で受けた忘却を手元の控えに効かせることを作る。SDK の生のエラー文は、本文を含みうるので、ログに出さない |
-| 5 | あとから足すもの | `persona.db` を含む復元、遠隔の構成（[sabit63/memnive#125](https://github.com/sabit63/memnive/issues/125)）、Codex と Antigravity CLI |
+`memnive` への組み込み（[MCP の設計判断](decisions.md)の 8）は、借りた DB で動く SDK、Hook と Worker、道具、人格の Scope を守る線まで作った。あとから足すのは、`persona.db` を含む復元、遠隔の構成（[sabit63/memnive#125](https://github.com/sabit63/memnive/issues/125)）、Codex と Antigravity CLI への対応である。
 
 人格が持ち続けるものの形（同じ 8）は、いまの実装と次の点で違う。
 
