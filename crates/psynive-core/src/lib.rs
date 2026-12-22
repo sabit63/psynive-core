@@ -79,7 +79,7 @@ pub use reflection::{
     ReflectionInputRejected, ReflectionMaterial, ReflectionProbe, ReflectionReply,
     ReflectionRequest, ReflectionResult, ReflectionRun, ReflectionStatus, ReflectionTooLarge,
 };
-pub use shared::{ContextDelivery, SHARED_SCOPE_PREFIX, ScopePurpose, SharedPersona};
+pub use shared::{ContextDelivery, ScopePurpose, SharedPersona, is_shared_scope_name};
 pub use value::{ValueState, ValueTrace};
 
 use memnive_core::{ConversationId, Core, EnvironmentId, EnvironmentInfo, SaveInput, ScopeId};

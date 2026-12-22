@@ -32,6 +32,21 @@ fn context(sdk: &SharedPersona, c: &Cancel) -> TurnContext {
     .unwrap()
 }
 
+#[test]
+fn shared_scope_name_format_is_exact() {
+    for name in [
+        "psynive-core",
+        "psynive-log-abc123",
+        "psynive-",
+        "psynive-0123456789abcdef0123456789abcde",
+        "psynive-0123456789abcdef0123456789abcdef0",
+        "psynive-0123456789abcdef0123456789abcdeF",
+        "psynive-0123456789abcdef0123456789abcdef-log-abc123",
+    ] {
+        assert!(!is_shared_scope_name(name), "{name}");
+    }
+}
+
 fn host_memory(core: &Core, name: &str, c: &Cancel) -> (ScopeId, InputId) {
     let scope = core.create_scope(name, &[], &[], c).unwrap();
     let id = core
@@ -130,7 +145,7 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
     ] {
         let &(scope, _) = bindings.iter().find(|(_, p)| p == &purpose).unwrap();
         let name = &all.iter().find(|s| s.id == scope).unwrap().name;
-        assert!(name.starts_with(SHARED_SCOPE_PREFIX) && name.len() <= 64);
+        assert!(is_shared_scope_name(name));
         assert!(core.get(scope, input, c).unwrap().is_some());
         assert!(
             other

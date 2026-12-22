@@ -12,8 +12,19 @@ use rusqlite::{OptionalExtension, params};
 use std::{path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
 
-/// Hosts should reserve this prefix, including names without a known binding.
-pub const SHARED_SCOPE_PREFIX: &str = "psynive-";
+// Shared persona scopes use this prefix followed by a UUID.
+const SHARED_SCOPE_PREFIX: &str = "psynive-";
+
+/// Whether a name has the format used for scopes created by shared personas.
+pub fn is_shared_scope_name(name: &str) -> bool {
+    let Some(suffix) = name.strip_prefix(SHARED_SCOPE_PREFIX) else {
+        return false;
+    };
+    suffix.len() == 32
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 /// Whether the host supplied persona context for the reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
