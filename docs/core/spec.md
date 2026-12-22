@@ -266,7 +266,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 | 用途 | 入口 | 動作 |
 |---|---|---|
-| 応答の材料 | `prepare_turn_context`、`prepare_turn_context_with_selection` | 単体と同じ材料を返す。埋め込みは使わない |
+| 応答の材料 | `prepare_turn_context`、`prepare_turn_context_with_selection` | 単体と同じ規則で材料を返す。ただし、指定の会話の原文は入れない（下の「応答の材料」）。埋め込みは使わない |
 | ターンの保存 | `commit_turn(partner, session, utterance, reply, delivery, cancel)` | 発言と応答を 1 組で保存し、痕跡を記す。発言、応答の順に 2 つの `InputId` を返す。人格の文脈を渡せたとホストが確かめたときは `ContextDelivery::Supplied`、渡せなかったときや分からないときは `ContextDelivery::NotSupplied` を渡す |
 | 内省 | `acquire_reflection_lease`、`commit_reflection_attempt` | 実行権を取って材料を作り、生成と確認の結果をまとめて確定する（5.9） |
 | まとめる手順 | `acquire_consolidation_lease`、`commit_consolidation_lease` | 実行権を取って材料を作り、生成の結果を確定する（5.4、5.9） |
@@ -281,6 +281,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 忘却の後片付け | `finish_forgetting`、`finish_all_forgetting` | 忘却済みの原文を、その相手の Scope から、またはこの人格のすべての Scope から消す |
 | 読む | `seed`、`list_partners`、`list_traces` | 単体と同じ。相手の一覧は、この人格の Scope と登録だけから集める |
 
+- **応答の材料。** ホストが今の会話を持っているので、指定の会話の発言と応答は、`recent`、`memories`、`said` のどれにも入れない。`recent` はいつも空である。検索の 5 件と、考えに添える 3 件は、外したあとから選ぶ。その会話から生まれた考えの文は返す。指定の会話が未登録でも、登録しない。
+  - `prepare_turn_context_with_selection` では、ホストが、前の会話の選び方に加えて、変わりうる考えに使える量と、考え 1 件（添える発言を含む）の長さを決める。どちらも、固定の考えと覚え書きを含む材料を見てから決められる。どの考えから残すか、例外と経験則を一緒に残すかは、5.6 の文字予算と同じである。固定の Seed の考えは、いつも残し、この量から引かない。長さを聞くときの考えには、効いている例外の関係を付けて渡す。選んだあとで経験則が落ちれば、返す材料ではその関係を外す。この入口では `TurnContextInput.belief_budget` を使わず、指定があれば `Error::Invalid("belief_budget")` を返す。
 - **ターンの記録。** 借りた DB の形だけが、`persona.db` の `shared_turn` に、保存の済んだターンを 1 組 1 行で持つ。本文がなくても組をたどれるように、相手、発言と応答の原文の ID、ホストの鍵 2 つ、終了時刻、文脈を渡せたかの印、本文の状態（`present`、`releasing`、`released`）を記す。分けて読む発言には、どこまで読んだかをバイト数（`read_bytes`、初めは 0）で持つ。終了時刻は応答の元の時刻で、同時刻なら表に書いた順とする。出所と痕跡と同じトランザクションで記し、呼び直しても最初の印を変えない。
 - **学び。** ホストは実行権を取り、人格を閉じたまま別のスレッドでモデルを呼び、同じ人格を開き直して結果を確定できる。まとめの結果も借りて確定し、エラーのときは同じ結果でやり直せる。呼出し中も保存と忘却を受け付ける。保存だけでは版は進まない。忘却で版が進むと、忘却前の材料から作った提案は確定のときに `StaleVersion` で却下する。
 - **期限で手放す仮説。** `release_turn_text` は、本文を残す組を決める前に、その相手に限った仮説と、内省が棄てた仮説（`Archived`）を調べる。その相手の内省済みの発言のうちいちばん新しいものが、最後に支持を結んだ発言より 90 日以上あとなら、仮説を消す。どちらも発言時刻で比べる。途中まで読んだ発言を最新の内省済みの発言には数えない。内省を待つ発言や、時間の経過だけでは期限は進まない。
@@ -497,7 +499,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `earlier` は、5.9 の「会話を選ぶ」の手順 4 と同じ規則で選ぶ。ただし、処理済みかを問わず、指定の会話の最初の痕跡より前から選ぶ。まだ痕跡がなければ、その相手の全痕跡から選ぶ。指定の会話は除く。選んだ発言と添える応答は、同じ原文をまとめ、発言時刻の古い順に並べる。同時刻なら内省の並びを保つ。文字予算で `recent` と `earlier` は縮めない。
 
-借りた DB の形では、本文を片づけた発言を `recent` の起点から外す。指定の会話に起点が残らなければ空である。`earlier` でも、3 会話と 20 発言を選ぶ前にその発言を外す。`said` の証拠の発言は片づけの対象外であり、添える原文がなければ `Error::UtteranceMissing` を返す。`search_memories` と `find_memories` に片づけた原文は出ない。その ID を `memory_context` に渡すと `Error::UtteranceMissing` を返す。
+借りた DB の形では、`recent` はいつも空で、指定の会話の原文を `memories` と `said` にも入れない（4 の「借りた DB で動く人格」）。`earlier` では、3 会話と 20 発言を選ぶ前に、本文を片づけた発言を外す。`said` の証拠の発言は片づけの対象外であり、添える原文がなければ `Error::UtteranceMissing` を返す。`search_memories` と `find_memories` に片づけた原文は出ない。その ID を `memory_context` に渡すと `Error::UtteranceMissing` を返す。
 
 `prepare_turn_context_with_selection`、`Conversation::prepare_context_with_selection`、`Conversation::turn_with_selection` は、`earlier` の候補を古い順に `select` に渡す。`EarlierSelection.included` に ID がある候補だけを `earlier` に残し、`output` を結果と一緒に返す。`memories` と `said` からは、`recent` と選択後の `earlier` にある原文を除く。外した原文が `said` に入れば、その本文も文字予算に含める。
 
