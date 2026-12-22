@@ -360,6 +360,29 @@ impl SharedPersona {
             .optional()?)
     }
 
+    /// Looks up the committed pair holding an original, even after text removal
+    /// or forgetting.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid partner ID or a database read failure.
+    pub fn turn_of_input(
+        &self,
+        partner: &str,
+        input: InputId,
+    ) -> Result<Option<(InputId, InputId)>> {
+        Psynive::validate_partner_id(partner)?;
+        Ok(self
+            .ready(&Cancel::new())?
+            .db
+            .query_row(
+                "SELECT utterance_id, reply_id FROM shared_turn
+                 WHERE partner_id = ? AND (utterance_id = ? OR reply_id = ?)",
+                (partner, input, input),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// Makes the partner's notes scope available through [Self::scope_bindings].
     ///
     /// # Errors

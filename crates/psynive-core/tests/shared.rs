@@ -645,6 +645,14 @@ fn shared_turn_keeps_first_delivery_and_completion_order_across_reopen() {
     assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), Some(a));
     assert_eq!(sdk.turn_inputs(PARTNER, "reply").unwrap(), None);
     assert_eq!(sdk.turn_inputs("bob", "user").unwrap(), None);
+    assert_eq!(sdk.turn_of_input(PARTNER, a.0).unwrap(), Some(a));
+    assert_eq!(sdk.turn_of_input(PARTNER, a.1).unwrap(), Some(a));
+    assert_eq!(sdk.turn_of_input("bob", a.0).unwrap(), None);
+    assert_eq!(
+        sdk.turn_of_input(PARTNER, InputId::from_bytes([0; 16]))
+            .unwrap(),
+        None
+    );
     assert_eq!(
         sdk.commit_turn(PARTNER, "session", first, REPLY, Supplied, c)
             .unwrap(),

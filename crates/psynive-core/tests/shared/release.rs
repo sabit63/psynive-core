@@ -114,6 +114,8 @@ fn disabled_keeps_twenty_and_released_ids_still_reach_forgetting() {
     let traces = sdk.list_traces("alice").unwrap();
     assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 10);
     assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 0);
+    assert_eq!(sdk.turn_of_input("alice", old[0].0).unwrap(), Some(old[0]));
+    assert_eq!(sdk.turn_of_input("alice", old[0].1).unwrap(), Some(old[0]));
     assert_eq!(originals(&sdk), ids(&kept));
     assert_eq!(traces, sdk.list_traces("alice").unwrap());
     assert!(traces.iter().all(|t| t.reviewed_at.is_none()));
@@ -160,6 +162,8 @@ fn disabled_keeps_twenty_and_released_ids_still_reach_forgetting() {
     assert_eq!((report.traces, report.memories), (1, 0));
     assert_eq!(sdk.finish_forgetting("alice", c).unwrap(), 0);
     assert_eq!(sdk.turn_inputs("alice", "u10").unwrap(), Some(old[0]));
+    assert_eq!(sdk.turn_of_input("alice", old[0].0).unwrap(), Some(old[0]));
+    assert_eq!(sdk.turn_of_input("alice", old[0].1).unwrap(), Some(old[0]));
 }
 
 fn forget_one(sdk: &SharedPersona, id: InputId) {

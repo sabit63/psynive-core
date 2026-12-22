@@ -272,7 +272,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | まとめる手順 | `acquire_consolidation_lease`、`commit_consolidation_lease` | 実行権を取って材料を作り、生成の結果を確定する（5.4、5.9） |
 | 内省の様子と再開 | `reflection_status`、`clear_reflection_failures` | 実行権、未処理数、止まった理由を読む。指定の相手の失敗回数、必要なバイト数、入力拒否の印を消す |
 | 片づけ | `release_turn_text(partner, learning_enabled, cancel)` | その相手の仮説のうち、期限に達したものを手放す。残す組を SDK が決め、ほかの組の発言と応答の原文を消す。今回新たに片づけた組の数（`usize`）を返す |
-| ターンの照会 | `turn_inputs(partner, utterance_key)` | 相手と発言の鍵から、保存の済んだ組の 2 つの `InputId` を返す。本文を消したあとも、忘却のあとも返す。該当する組がなければ `None` を返す |
+| ターンの照会 | `turn_inputs(partner, utterance_key)`、`turn_of_input(partner, input)` | 相手と、発言の鍵か、発言と応答のどちらかの `InputId` から、保存の済んだ組の 2 つの `InputId` を返す。本文を消したあとも、忘却のあとも返す。該当する組がなければ `None` を返す |
 | 覚え書きの準備 | `ensure_notes_scope(partner, cancel)` | 相手の覚え書きの Scope がなければ作り、その ID を返す。最初の覚え書きの前から `scope_bindings` に出る |
 | 覚え書きの保存 | `record_note(partner, text, occurred_at, cancel)` | 保存順で、その相手の忘却していない直前の覚え書きと本文が同じなら、書き込まずにその ID を返す。時刻は変えない。同じ文を 2 回、取り下げ、もう一度同じ文の順に渡すと、3 件が残る |
 | 背景の保存 | `record_background` | 単体と同じ |
