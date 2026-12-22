@@ -47,7 +47,6 @@ Phase 3 では、運用者が外部のスケジューラから `psynive-ops lear
 | 項目 | 残っていること |
 | --- | --- |
 | 文脈の量 | ホストがすでに持っている今の会話を、文脈に足し直さない。長い貼り付けのある発言で、文脈が膨らまないようにする |
-| 学び | 決めた形は [MCP の設計判断](decisions.md)の 8 にある。`memnive` に、人格ごとの許可（`personaLearning`）、`persona learning` の 4 つの入口（`on`、`off`、`status`、`retry`）、Provider を選び直すときの知らせ、静かになったあとに学ぶ Worker の処理と、学び終わるまで Worker を残す条件を作る。学びの確定のあと、オフにしたとき、いまの片づけの各所で、`release_turn_text` に学びがオンかどうかを渡す。設定を読めないときは片づけない。学びの途中で断られた片づけ（`Error::Leased`）は延期する |
 | 作業の Scope からの忘却 | 作業の Scope のないフォルダで、人格のターンを忘れる道を決める |
 
 将来のチャット基盤で複数ユーザーを受け持つ場合は、通信・認証層で相手ごとの `Conversation` と `Embedding` を解決して `Dispatcher` へ渡す。stdio MCP は引き続き 1 起動 1 人とする。
