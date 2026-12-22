@@ -32,12 +32,6 @@ Phase 3 では、運用者が外部のスケジューラから `psynive-ops lear
 | --- | --- |
 | Windows Named Pipe | `crates/psynive-worker` のローカル IPC を Windows の名前付きパイプにも対応させる（現在は Unix のみ） |
 
-`memnive` への組み込み（[MCP の設計判断](decisions.md)の 8）は、借りた DB で動く SDK、Hook と Worker、道具、文脈の量の上限、人格の Scope を守る線まで作った。あとから足すのは、`persona.db` を含む復元、遠隔の構成（[sabit63/memnive#125](https://github.com/sabit63/memnive/issues/125)）、Codex と Antigravity CLI への対応である。
-
-人格が持ち続けるものの形（同じ 8）は、いまの実装と次の点で違う。
-
-| 項目 | 残っていること |
-| --- | --- |
-| 人格の会話の忘却 | 人格がオンのどのフォルダでも、人格の会話を直接選んで忘れられるようにする（形は決めた） |
+`memnive` への組み込み（[MCP の設計判断](decisions.md)の 8）は、借りた DB で動く SDK、Hook と Worker、道具、文脈の量の上限、人格の Scope を守る線、人格の会話を直接選ぶ忘却まで作った。あとから足すのは、`persona.db` を含む復元、遠隔の構成（[sabit63/memnive#125](https://github.com/sabit63/memnive/issues/125)）、Codex と Antigravity CLI への対応である。
 
 将来のチャット基盤で複数ユーザーを受け持つ場合は、通信・認証層で相手ごとの `Conversation` と `Embedding` を解決して `Dispatcher` へ渡す。stdio MCP は引き続き 1 起動 1 人とする。
