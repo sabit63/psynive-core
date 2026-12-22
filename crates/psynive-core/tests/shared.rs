@@ -59,6 +59,46 @@ fn context(sdk: &SharedPersona, c: &Cancel) -> TurnContext {
 }
 
 #[test]
+fn shared_background_import_resumes_after_reopening_without_duplicates() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let c = &Cancel::new();
+    let global = NewBackground {
+        scope: BeliefScope::Global,
+        text: "Beacon manual".into(),
+        occurred_at: None,
+    };
+    let docs = [
+        global.clone(),
+        NewBackground {
+            occurred_at: Some(42),
+            ..global.clone()
+        },
+        NewBackground {
+            scope: BeliefScope::Partner(PARTNER.into()),
+            ..global
+        },
+    ];
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    let partial = sdk.record_backgrounds(&docs[..1], c).unwrap();
+    drop(sdk);
+
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    let ids = sdk.record_backgrounds(&docs, c).unwrap();
+    assert_eq!(ids.len(), docs.len());
+    assert_eq!(ids[..1], partial);
+    assert_eq!(sdk.record_backgrounds(&docs, c).unwrap(), ids);
+    let background = context(&sdk, c).background;
+    assert_eq!(background.len(), docs.len());
+    for (id, doc) in ids.iter().zip(&docs) {
+        let item = background.iter().find(|b| b.input_id == *id).unwrap();
+        assert_eq!(item.scope, doc.scope);
+        assert_eq!(item.occurred_at, doc.occurred_at);
+    }
+}
+
+#[test]
 fn shared_scope_name_format_is_exact() {
     for name in [
         "psynive-core",

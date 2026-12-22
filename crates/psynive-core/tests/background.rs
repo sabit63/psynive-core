@@ -4,6 +4,88 @@ use super::*;
 use BeliefScope::{Global, Partner};
 
 #[test]
+fn backgrounds_json_counts_inputs_and_keeps_first_occurrences() {
+    let parsed = BackgroundsJson::parse(
+        br#"[
+        {"text":"same"},
+        {"text":"same","partner_id":"memnive-user"},
+        {"text":"same"},
+        {"text":"same","occurred_at":"1970-01-01T09:00:00.042+09:00"},
+        {"text":"same","occurred_at":"1970-01-01T00:00:00.0429Z"},
+        {"text":"other"}
+    ]"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.input_count, 6);
+    let docs = parsed.backgrounds;
+    assert_eq!(docs.len(), 4);
+    assert_eq!(docs[0].scope, Global);
+    assert_eq!(docs[0].occurred_at, None);
+    assert_eq!(docs[1].scope, Partner("memnive-user".into()));
+    assert_eq!(docs[2].occurred_at, Some(42));
+    assert_eq!(docs[3].text, "other");
+}
+
+#[test]
+fn backgrounds_json_reports_original_index_and_reason_without_body() {
+    for (bad, reason) in [
+        (
+            r#"{"text":"PRIVATE","partner_id":"bad id"}"#,
+            "invalid partner_id",
+        ),
+        (
+            r#"{"text":"PRIVATE","occurred_at":"yesterday"}"#,
+            "invalid occurred_at",
+        ),
+        (
+            r#"{"text":"PRIVATE","occurred_at":"1969-12-31T23:59:59Z"}"#,
+            "before the Unix epoch",
+        ),
+        (
+            r#"{"text":"PRIVATE","partner_id":null}"#,
+            "expected a string",
+        ),
+        (
+            r#"{"text":"PRIVATE","occurred_at":null}"#,
+            "expected a string",
+        ),
+        (r#"{"text":"PRIVATE","extra":true}"#, "unknown field"),
+        (
+            r#"{"text":"PRIVATE","t\u0065xt":"other"}"#,
+            "duplicate field",
+        ),
+        (r#"{"text":"PRIVATE\u0000"}"#, "invalid text"),
+        (r#"{"text":""}"#, "invalid text"),
+        (r#"["PRIVATE"]"#, "expected a JSON object"),
+        (r#""PRIVATE""#, "expected a JSON object"),
+        (r#"{"text":"PRIVATE","partner_id":}"#, "expected value"),
+    ] {
+        let json = format!(r#"[{{"text":"a"}},{{"text":"a"}},{bad}]"#);
+        let error = BackgroundsJson::parse(json.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("background[2]: "), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert!(!error.contains("PRIVATE"), "{error}");
+    }
+    for json in [r#""PRIVATE""#, r#"{"text":"PRIVATE"}"#, "[] []"] {
+        let error = BackgroundsJson::parse(json.as_bytes()).unwrap_err();
+        assert!(!error.to_string().contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn backgrounds_json_limits_text_by_unicode_scalars() {
+    let text = "茶".repeat(1_048_576);
+    let json = format!(r#"[{{"text":"{text}"}}]"#);
+    let parsed = BackgroundsJson::parse(json.as_bytes()).unwrap();
+    assert_eq!(parsed.backgrounds[0].text, text);
+    let too_long = format!(r#"[{{"text":"{text}茶"}}]"#);
+    let error = BackgroundsJson::parse(too_long.as_bytes()).unwrap_err();
+    assert!(error.to_string().starts_with("background[0]: invalid text"));
+}
+
+#[test]
 fn background_preserves_scope_full_text_and_optional_time_without_conversations() {
     let dir = tempdir().unwrap();
     let sdk = Psynive::open(dir.path()).unwrap();

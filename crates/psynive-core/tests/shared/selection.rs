@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::semantic::FakeEmbedder;
 
 fn setup(seed: &Seed) -> (tempfile::TempDir, SharedPersona) {
     let dir = tempdir().unwrap();
@@ -20,6 +21,172 @@ fn input(session: &str) -> TurnContextInput {
 
 fn ids(messages: &[Message]) -> Vec<InputId> {
     messages.iter().map(|m| m.input_id).collect()
+}
+
+#[test]
+fn background_search_uses_only_permitted_vectors_and_respects_cache_policy() {
+    let dir = tempdir().unwrap();
+    let host = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), host.clone()).unwrap();
+    // No seed or partner exists. Building turn context would require a seed.
+    let c = &Cancel::new();
+    let doc = NewBackground {
+        scope: BeliefScope::Global,
+        text: "引っ越し".into(),
+        occurred_at: None,
+    };
+    let id = sdk.record_backgrounds(&[doc], c).unwrap()[0];
+    let (scope, _) = sdk
+        .scope_bindings(c)
+        .unwrap()
+        .into_iter()
+        .find(|(_, purpose)| matches!(purpose, ScopePurpose::Background(BeliefScope::Global)))
+        .unwrap();
+    let fake = FakeEmbedder::new();
+    host.run_vector_step(&[scope], &fake, &|_, _| true, &Default::default(), c)
+        .unwrap();
+
+    let host_records = || {
+        let scopes = host.list_scopes(c).unwrap();
+        let input = memnive_core::FindInput {
+            scope_ids: scopes.iter().map(|s| s.id).collect(),
+            ..Default::default()
+        };
+        (scopes, host.find(&input, c).unwrap().hits)
+    };
+    let before = host_records();
+    let changes = sdk.0.db.total_changes();
+    let mut request = SearchBackgroundsInput {
+        partner_id: "alice",
+        query: "住まい",
+        ..Default::default()
+    };
+    let mut embedding = all_materials(&fake);
+    embedding.materials.background = false;
+    for option in [None, Some(&embedding)] {
+        let result = sdk.search_backgrounds(&request, option, c).unwrap();
+        assert!(result.items.is_empty());
+        assert_eq!(result.semantic, SemanticSearch::NotRequested);
+    }
+
+    embedding.materials.background = true;
+    for (cache, expected) in [
+        (false, SemanticSearch::Used),
+        (true, SemanticSearch::Used),
+        (true, SemanticSearch::Cached),
+        (false, SemanticSearch::Used),
+        (true, SemanticSearch::Cached),
+    ] {
+        request.query_vector_cache = cache;
+        let result = sdk
+            .search_backgrounds(&request, Some(&embedding), c)
+            .unwrap();
+        assert_eq!(result.items[0].input_id, id);
+        assert_eq!(result.semantic, expected);
+    }
+    embedding.min_similarity = Some(0.95);
+    let strict = sdk
+        .search_backgrounds(&request, Some(&embedding), c)
+        .unwrap();
+    assert!(strict.items.is_empty());
+    request.min_similarity = Some(0.7);
+    let relaxed = sdk
+        .search_backgrounds(&request, Some(&embedding), c)
+        .unwrap();
+    assert_eq!(relaxed.items[0].input_id, id);
+    assert_eq!(sdk.0.db.total_changes(), changes);
+    assert_eq!(host_records(), before);
+}
+
+#[test]
+fn background_search_matches_the_context_limit_and_partner_scope() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let mut request = SearchBackgroundsInput {
+        partner_id: "alice",
+        query: "Beacon",
+        ..Default::default()
+    };
+    save(&sdk, "old", 1, "Beacon", "Reply");
+    sdk.record_note("alice", "Beacon", 2, c).unwrap();
+    sdk.record_background(&BeliefScope::Partner("bob".into()), "Beacon", None, None, c)
+        .unwrap();
+    let fake = FakeEmbedder::new();
+    let empty = sdk
+        .search_backgrounds(&request, Some(&all_materials(&fake)), c)
+        .unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.semantic, SemanticSearch::NotRequested);
+
+    for n in 0..7 {
+        let scope = if n % 2 == 0 {
+            BeliefScope::Global
+        } else {
+            BeliefScope::Partner("alice".into())
+        };
+        sdk.record_background(&scope, &format!("Beacon {n}"), None, None, c)
+            .unwrap();
+    }
+    let hits = sdk.search_backgrounds(&request, None, c).unwrap();
+    assert_eq!(hits.items.len(), 5);
+    assert_eq!(
+        hits.items,
+        sdk.prepare_turn_context(&input("now"), c)
+            .unwrap()
+            .background
+    );
+    request.query = "  ";
+    let blank = sdk
+        .search_backgrounds(&request, Some(&all_materials(&fake)), c)
+        .unwrap();
+    assert!(blank.items.is_empty());
+    assert_eq!(blank.semantic, SemanticSearch::NotRequested);
+}
+
+#[test]
+fn shared_background_keeps_lexical_hits_on_embedding_failure() {
+    struct Failing(ApiErrorKind);
+
+    impl Embedder for Failing {
+        fn target(&self) -> VectorTarget {
+            FakeEmbedder::new().target()
+        }
+
+        fn embed(&self, _: &[&str], _: &Cancel) -> std::result::Result<Vec<Vec<f32>>, ApiError> {
+            Err(self.0.into())
+        }
+    }
+
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let id = sdk
+        .record_background(&BeliefScope::Global, "Beacon manual", None, None, c)
+        .unwrap();
+    let request = SearchBackgroundsInput {
+        partner_id: "alice",
+        query: "Beacon",
+        ..Default::default()
+    };
+    for kind in [ApiErrorKind::Connection, ApiErrorKind::Timeout] {
+        let result = sdk
+            .search_backgrounds(&request, Some(&all_materials(&Failing(kind))), c)
+            .unwrap();
+        assert_eq!(result.items[0].input_id, id);
+        assert_eq!(result.semantic, SemanticSearch::Failed(kind.into()));
+    }
+    assert!(matches!(
+        sdk.search_backgrounds(
+            &request,
+            Some(&all_materials(&Failing(ApiErrorKind::Cancelled))),
+            c
+        ),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+    c.cancel();
+    assert!(matches!(
+        sdk.search_backgrounds(&request, None, c),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
 }
 
 #[test]

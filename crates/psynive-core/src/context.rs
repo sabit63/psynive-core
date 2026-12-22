@@ -190,6 +190,28 @@ pub struct Background {
     pub occurred_at: Option<i64>,
 }
 
+/// A background search independent of any session or turn.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SearchBackgroundsInput<'a> {
+    /// Include this partner's background alongside global documents.
+    pub partner_id: &'a str,
+    /// Text used for both lexical and optional semantic search.
+    pub query: &'a str,
+    /// Overrides the embedding's similarity floor, then the memory store's default.
+    pub min_similarity: Option<f64>,
+    /// Reuse and store query vectors in the host's in-memory cache. Defaults to false.
+    pub query_vector_cache: bool,
+}
+
+/// Results of [crate::SharedPersona::search_backgrounds].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchBackgroundsOutput {
+    /// Up to five matching documents in the same order as [TurnContext::background].
+    pub items: Vec<Background>,
+    /// Outcome of embedding the query, including failures with lexical results.
+    pub semantic: SemanticSearch,
+}
+
 /// A complete message with its original UTC Unix timestamp in milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -393,20 +415,24 @@ impl Psynive {
                 Some(scope) => self.note_messages(scope, cancel)?,
                 None => Vec::new(),
             },
-            background: Vec::new(),
+            background: self
+                .matching_background(
+                    &scopes.background,
+                    &SearchBackgroundsInput {
+                        partner_id: &input.partner_id,
+                        query: &input.query,
+                        min_similarity: input.min_similarity,
+                        query_vector_cache: true,
+                    },
+                    embedding,
+                    cancel,
+                )?
+                .items,
             recent: Vec::new(),
             earlier: Vec::new(),
             memories: Vec::new(),
             semantic: SemanticSearch::NotRequested,
         };
-        if has_query {
-            context.background = self.matching_background(
-                &scopes.background,
-                input,
-                embedding.filter(|e| e.materials.background).copied(),
-                cancel,
-            )?;
-        }
         if let Some(scope_id) = scopes.conversation {
             if !self.shared {
                 context.recent = self.recent_messages(scope_id, input, cancel)?;
@@ -465,28 +491,32 @@ impl Psynive {
             .background)
     }
 
-    fn matching_background(
+    pub(super) fn matching_background(
         &self,
         scopes: &HashMap<ScopeId, BeliefScope>,
-        input: &TurnContextInput,
-        embedding: Option<Embedding<'_>>,
+        input: &SearchBackgroundsInput<'_>,
+        embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
-    ) -> Result<Vec<Background>> {
-        if scopes.is_empty() {
-            return Ok(Vec::new());
+    ) -> Result<SearchBackgroundsOutput> {
+        if scopes.is_empty() || input.query.trim().is_empty() {
+            return Ok(SearchBackgroundsOutput {
+                items: Vec::new(),
+                semantic: SemanticSearch::NotRequested,
+            });
         }
-        let output = self.memory.search(
-            &originals_search(
-                scopes.keys().copied().collect(),
-                &input.query,
-                Some(5),
-                input
-                    .min_similarity
-                    .or_else(|| embedding.and_then(|e| e.min_similarity)),
-            ),
-            embedding.map(|e| e.embedder),
-            cancel,
-        )?;
+        let embedding = embedding.filter(|e| e.materials.background);
+        let mut search = originals_search(
+            scopes.keys().copied().collect(),
+            input.query,
+            Some(5),
+            input
+                .min_similarity
+                .or_else(|| embedding.and_then(|e| e.min_similarity)),
+        );
+        search.query_vector_cache = input.query_vector_cache;
+        let output = self
+            .memory
+            .search(&search, embedding.map(|e| e.embedder), cancel)?;
         let mut hits = Vec::new();
         for hit in output.hits {
             let SearchRecord::Memory { attributes, .. } = hit.record else {
@@ -497,7 +527,7 @@ impl Psynive {
             };
             hits.push((hit.scope_id, attributes.input_id, scope));
         }
-        Ok(self
+        let items = self
             .read_hits(hits, cancel)?
             .into_iter()
             .map(|(memory, scope)| Background {
@@ -506,7 +536,11 @@ impl Psynive {
                 text: memory.body,
                 occurred_at: memory.attributes.occurred_at,
             })
-            .collect())
+            .collect();
+        Ok(SearchBackgroundsOutput {
+            items,
+            semantic: output.semantic,
+        })
     }
 
     /// Embeds missing vectors in the partner and background scopes, one step at a time.

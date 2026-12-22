@@ -1,13 +1,13 @@
 use crate::Result;
 use psynive_core::{
-    BeliefScope, Cancel, GeneratorSettings, Learning, ModelsJson, NewBackground, Persona, Psynive,
-    Seed,
+    BackgroundsJson, BeliefScope, Cancel, GeneratorSettings, Learning, ModelsJson, NewBackground,
+    Persona, Psynive, Seed,
 };
 use serde::{
     Deserialize, Deserializer,
-    de::{Error as _, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
+    de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
-use std::{collections::HashSet, fmt, fs, marker::PhantomData};
+use std::{fmt, fs, marker::PhantomData};
 
 // Deserialize directly from the map so duplicate fields reach the struct's visitor.
 pub(super) struct Object<T>(pub(super) T);
@@ -66,16 +66,6 @@ pub(crate) fn read_seed(path: &str) -> Result<Seed> {
     })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Background {
-    text: String,
-    #[serde(default, deserialize_with = "present_string")]
-    partner_id: Option<String>,
-    #[serde(default, deserialize_with = "present_string")]
-    occurred_at: Option<String>,
-}
-
 // Missing fields default to None. An explicit null is not a string.
 pub(super) fn present_string<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -83,86 +73,11 @@ pub(super) fn present_string<'de, D: Deserializer<'de>>(
     String::deserialize(deserializer).map(Some)
 }
 
-impl Background {
-    fn into_document(self) -> Result<NewBackground> {
-        // Validate before the bulk write, while the original array index is known.
-        if let Some(id) = &self.partner_id
-            && (!(1..=40).contains(&id.len())
-                || !id
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')))
-        {
-            return Err("invalid partner_id".into());
-        }
-        if self.text.is_empty() || self.text.contains('\0') || self.text.chars().count() > 1_048_576
-        {
-            return Err("invalid text".into());
-        }
-        let occurred_at = self
-            .occurred_at
-            .as_deref()
-            .map(chrono::DateTime::parse_from_rfc3339)
-            .transpose()
-            .map_err(|error| format!("invalid occurred_at: {error}"))?
-            .map(|time| time.timestamp_millis());
-        if occurred_at.is_some_and(|time| time < 0) {
-            return Err("invalid occurred_at: before the Unix epoch".into());
-        }
-        Ok(NewBackground {
-            scope: self
-                .partner_id
-                .map_or(BeliefScope::Global, BeliefScope::Partner),
-            text: self.text,
-            occurred_at,
-        })
-    }
-}
-
-struct Backgrounds;
-
-impl<'de> Visitor<'de> for Backgrounds {
-    type Value = Vec<NewBackground>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of backgrounds")
-    }
-
-    fn visit_seq<S: SeqAccess<'de>>(
-        self,
-        mut seq: S,
-    ) -> std::result::Result<Self::Value, S::Error> {
-        let mut docs = Vec::new();
-        let mut seen = HashSet::new();
-        let mut index = 0;
-        loop {
-            let Some(Object(item)) = seq
-                .next_element::<Object<Background>>()
-                .map_err(|error| S::Error::custom(format!("background[{index}]: {error}")))?
-            else {
-                return Ok(docs);
-            };
-            let doc = item
-                .into_document()
-                .map_err(|error| S::Error::custom(format!("background[{index}]: {error}")))?;
-            let partner = match &doc.scope {
-                BeliefScope::Global => None,
-                BeliefScope::Partner(id) => Some(id.clone()),
-            };
-            if seen.insert((partner, doc.text.clone(), doc.occurred_at)) {
-                docs.push(doc);
-            }
-            index += 1;
-        }
-    }
-}
-
 pub(crate) fn backgrounds(path: &str) -> Result<Vec<NewBackground>> {
-    read_input(path, |bytes| {
-        let mut json = serde_json::Deserializer::from_slice(&bytes);
-        let docs = json.deserialize_seq(Backgrounds)?;
-        json.end()?;
-        Ok(docs)
-    })
+    read_input(
+        path,
+        |bytes| Ok(BackgroundsJson::parse(&bytes)?.backgrounds),
+    )
 }
 
 pub(crate) fn background_counts(docs: &[NewBackground]) -> String {

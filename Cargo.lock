@@ -1358,6 +1358,7 @@ dependencies = [
 name = "psynive-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "memnive-core",
  "reqwest",
  "rusqlite",

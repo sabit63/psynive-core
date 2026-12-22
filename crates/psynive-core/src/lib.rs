@@ -1,6 +1,7 @@
 //! Persistent persona seeds, conversations and experience traces.
 
 mod admin;
+mod backgrounds;
 mod belief;
 mod candidates;
 mod consolidation;
@@ -28,6 +29,7 @@ mod tests;
 mod value;
 
 pub use admin::{AdminChange, AdminEvent, AdminImpact, AdminOutcome, AdminRejection};
+pub use backgrounds::BackgroundsJson;
 pub use belief::{
     Belief, BeliefEvidence, BeliefId, BeliefScope, BeliefStatus, BeliefTrace, EvidenceTotals,
     Stance,
@@ -38,8 +40,8 @@ pub use consolidation::{
     ConsolidationResult, ConsolidationRun,
 };
 pub use context::{
-    Background, ContextBelief, EarlierSelection, Message, TurnContext, TurnContextInput,
-    VectorReport,
+    Background, ContextBelief, EarlierSelection, Message, SearchBackgroundsInput,
+    SearchBackgroundsOutput, TurnContext, TurnContextInput, VectorReport,
 };
 pub use conversation::{
     Confirmation, Conversation, KnowledgeSearch, MemoryFind, MemorySearch, Turn, TurnMessage, fence,

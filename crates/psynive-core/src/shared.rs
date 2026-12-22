@@ -2,10 +2,11 @@ mod release;
 
 use crate::{
     AcquireConsolidation, AcquireReflection, BeliefScope, Cancel, ConsolidationLease,
-    ConsolidationRun, ContextBelief, EarlierSelection, Error, FindMemoriesInput, ForgetCheck,
-    ForgetPreview, ForgetReport, InputId, LeaseOutcome, MemoryItem, MemoryPage, Psynive,
-    ReflectionAttempt, ReflectionRun, ReflectionStatus, Result, SearchMemoriesInput,
-    SearchMemoriesOutput, Seed, Trace, TurnContext, TurnContextInput, TurnMessage, validate_ids,
+    ConsolidationRun, ContextBelief, EarlierSelection, Embedding, Error, FindMemoriesInput,
+    ForgetCheck, ForgetPreview, ForgetReport, InputId, LeaseOutcome, MemoryItem, MemoryPage,
+    NewBackground, Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result,
+    SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput, SearchMemoriesOutput,
+    Seed, Trace, TurnContext, TurnContextInput, TurnMessage, validate_ids,
 };
 use memnive_core::{Core, ScopeId};
 use rusqlite::{OptionalExtension, params};
@@ -94,11 +95,12 @@ impl Psynive {
     }
 }
 
-/// One persona using a host-owned memory store, without embeddings.
+/// One persona using a host-owned memory store.
 ///
 /// Keep a separate directory per persona and restore it together with the store.
-/// Serialize operations for each persona and route all writes to its scopes through
-/// this handle. The host manages confirmation and pauses writes during forgetting.
+/// Serialize operations for each persona and save originals through this handle.
+/// The host can build vectors for [ScopePurpose::Background] scopes returned by
+/// [Self::scope_bindings]. It manages confirmation and pauses writes during forgetting.
 pub struct SharedPersona(pub(crate) Psynive);
 
 impl SharedPersona {
@@ -425,6 +427,40 @@ impl SharedPersona {
     ) -> Result<InputId> {
         self.ready(cancel)?
             .record_background(scope, text, occurred_at, dedupe_key, cancel)
+    }
+
+    /// Saves backgrounds in order using the same keys as [Psynive::record_backgrounds].
+    /// Retrying after a partial save returns the existing IDs for matching text and
+    /// timestamps within each scope.
+    ///
+    /// # Errors
+    /// Invalid scopes are rejected before saving. Cancellation or a storage error
+    /// can leave earlier items saved.
+    pub fn record_backgrounds(
+        &self,
+        backgrounds: &[NewBackground],
+        cancel: &Cancel,
+    ) -> Result<Vec<InputId>> {
+        self.ready(cancel)?.record_backgrounds(backgrounds, cancel)
+    }
+
+    /// Searches global and partner background without preparing a turn or registering a session.
+    ///
+    /// Only an embedding with `materials.background` enabled adds semantic matches.
+    /// Query embedding failures, including timeouts, retain lexical matches and
+    /// appear in [SearchBackgroundsOutput::semantic]. Blank queries return no hits.
+    ///
+    /// # Errors
+    /// Cancellation stops the whole search. Invalid input and store errors propagate.
+    pub fn search_backgrounds(
+        &self,
+        input: &SearchBackgroundsInput<'_>,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<SearchBackgroundsOutput> {
+        let sdk = self.ready(cancel)?;
+        let scopes = sdk.background_scopes(input.partner_id, cancel)?;
+        sdk.matching_background(&scopes, input, embedding, cancel)
     }
 
     pub fn search_memories(

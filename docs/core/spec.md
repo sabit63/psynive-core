@@ -237,6 +237,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 取り込む | `import_seed`、`seed` | Seed を取り込む。同じものの再送は通す。異なるものは `SeedMismatch`、取り込み前の読取りは `SeedMissing` である |
 | 入力の目安 | `Psynive::seed_fit` | Seed を検証し、会話、相手の考え、まとめの候補を含まない内省とまとめの入力のバイト数を `SeedFit`（`reflection_bytes`、`consolidation_bytes`）で返す。上限と照らすのはホストである |
 | 背景 | `record_background`、`record_backgrounds`、`forget_background` | 共通か、その相手の背景を追記し、`InputId` を返す。まとめて追記するときは相手の ID をすべて確かめてから保存し、文と時刻から作った重複防止のキーを渡す。同じ範囲に同じ文と時刻の背景があれば、その ID を返す。指定の背景を、記憶の側だけで削除する |
+| 背景のファイル | `BackgroundsJson::parse` | 背景の JSON（運用の仕様 2.1.2 の形）を検査し、入力の要素の数（`input_count`）と、同じ範囲・文・時刻をまとめたあとの背景（`backgrounds`）を返す。人格を開かず、何も保存しない。誤りは、0 から数えた位置（`background[3]` の形）と理由で返し、`text` の値は含めない（知らない欄の名前は理由に出る）。`psynive-ops` とホストが同じ検査を使う |
 | 背景の知識 | `run_knowledge_step`、`search_knowledge` | 背景から知識グラフを作る。証拠を読める Claim を検索する |
 | Vector | `run_vector_step` | 許した会話、背景と背景由来の知識を、1 回分だけ埋め込む。埋め込みの前に忘却の後片付けをする（5.10）。`VectorReport` に作業がなかったか、呼出し回数、保存件数、失敗の印を付けた件数、呼出し全体の失敗があればその理由を返す |
 | 内省の運用 | `reflection_status`、`clear_reflection_failures` | 未処理の総数と、相手別の失敗回数、必要なバイト数、入力拒否の印、有効なリースを読む。指定した相手の失敗回数、必要なバイト数と印を消す |
@@ -266,7 +267,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 | 用途 | 入口 | 動作 |
 |---|---|---|
-| 応答の材料 | `prepare_turn_context`、`prepare_turn_context_with_selection` | 単体と同じ規則で材料を返す。ただし、指定の会話の原文は入れない（下の「応答の材料」）。埋め込みは使わない |
+| 応答の材料 | `prepare_turn_context`、`prepare_turn_context_with_selection` | 単体と同じ規則で材料を返す。ただし、指定の会話の原文は入れない（下の「応答の材料」）。埋め込みは使わず、背景も会話も語の一致だけで探す |
 | ターンの保存 | `commit_turn(partner, session, utterance, reply, delivery, cancel)` | 発言と応答を 1 組で保存し、痕跡を記す。発言、応答の順に 2 つの `InputId` を返す。人格の文脈を渡せたとホストが確かめたときは `ContextDelivery::Supplied`、渡せなかったときや分からないときは `ContextDelivery::NotSupplied` を渡す |
 | 内省 | `acquire_reflection_lease`、`commit_reflection_attempt` | 実行権を取って材料を作り、生成と確認の結果をまとめて確定する（5.9） |
 | まとめる手順 | `acquire_consolidation_lease`、`commit_consolidation_lease` | 実行権を取って材料を作り、生成の結果を確定する（5.4、5.9） |
@@ -275,7 +276,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | ターンの照会 | `turn_inputs(partner, utterance_key)`、`turn_of_input(partner, input)` | 相手と、発言の鍵か、発言と応答のどちらかの `InputId` から、保存の済んだ組の 2 つの `InputId` を返す。本文を消したあとも、忘却のあとも返す。該当する組がなければ `None` を返す |
 | 覚え書きの準備 | `ensure_notes_scope(partner, cancel)` | 相手の覚え書きの Scope がなければ作り、その ID を返す。最初の覚え書きの前から `scope_bindings` に出る |
 | 覚え書きの保存 | `record_note(partner, text, occurred_at, cancel)` | 保存順で、その相手の忘却していない直前の覚え書きと本文が同じなら、書き込まずにその ID を返す。時刻は変えない。同じ文を 2 回、取り下げ、もう一度同じ文の順に渡すと、3 件が残る |
-| 背景の保存 | `record_background` | 単体と同じ |
+| 背景の保存 | `record_background`、`record_backgrounds` | 単体と同じ。まとめて保存するときも、時刻と文から同じ重複防止のキーを作るので、途中で止まった保存を同じ入力でやり直すと、保存済みの背景は元の `InputId` を返す |
+| 背景を探す | `search_backgrounds(input, embedding, cancel)` | 共通の背景とその相手の背景から、問いに合う背景を最大 5 件と、問いの埋め込みの結果（`SemanticSearch`）を返す（下の「背景を意味でも探す」） |
 | 記憶を引く | `search_memories`、`find_memories`、`memory_context` | 単体と同じ規則（5.6.1）で、この人格の Scope から読む |
 | 忘却 | `forget_preview`、`forget_execute_checked` | 影響を調べ、下見と一致するときだけ消す |
 | 忘却の後片付け | `finish_forgetting`、`finish_all_forgetting` | 忘却済みの原文を、その相手の Scope から、またはこの人格のすべての Scope から消す |
@@ -303,7 +305,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
   - DB を前の時点に戻すときは、`persona.db` も 1 組で戻す。
   - 環境を登録するたびに自分の控えを作り直すホストは、人格を開いたあとにも作り直す。
   - ハンドルを捨てれば、SDK は DB への参照を持たない。
-- **ないもの。** 背景の知識グラフ、埋め込み、人格のフォルダの作成・削除・リセット、`Conversation` の入口は、借りた DB の形にはない。単体で育てた人格を移す入口もない。
+- **背景を意味でも探す。** 借りた DB の形では、SDK は Vector を作らない。ホストが、`scope_bindings` の返す背景の Scope（`ScopePurpose::Background`）に対して、自分の巡回で Vector を作る。会話と覚え書きの Scope は対象にしない。`search_backgrounds` は、背景を許した `Embedding`（`materials.background`）を受け取ったときだけ、語の一致に意味の一致を足す。渡さなければ語の一致だけで探す。近さの下限は、入力、`Embedding`、`memnive-core` の既定の順に決める。問いの Vector をホストのメモリ上のキャッシュに置くかどうかは、入力の `query_vector_cache` で選び、既定では置かない。問いの埋め込みが失敗したとき（時間切れを含む）は、語の一致の結果を返し、`semantic` に失敗を返す。`Cancel` が立つと、検索の全体を `Cancelled` で止める。問いが空白だけのときと、背景の Scope がないときは、何も返さず、埋め込みも呼ばない。この入口は、相手も会話も登録せず、何も書き込まない。応答の材料（`prepare_turn_context`）とは別の呼出しなので、ホストは、語の一致で材料を得たあとに、残りの時間で意味の一致を足せる。
+- **ないもの。** 背景の知識グラフ、会話と覚え書きの埋め込み、SDK による Vector の作成、人格のフォルダの作成・削除・リセット、`Conversation` の入口は、借りた DB の形にはない。単体で育てた人格を移す入口もない。
 - **内省の入力が大きすぎるとき。** 発言を分けても 1 片に必要な大きさを取れなければ（5.9）、その相手の内省を止める。その入力に使った本文を片づけても、必要なバイト数の控えは残る。同じ上限でその相手の内省を再開するには、ホストが内省の失敗の記録を消す必要がある。
 - **残りうるもの。** Scope を作った直後、`persona.db` に記す前に止まると、空の予約名の Scope が DB に残る。SDK は、それを引き取らない。
 - **DB 全体に及ぶもの。** ターンの保存の前に、重複よけの鍵がどの Scope にあるかを `memnive-core` に尋ねる。この照会は DB のすべての Scope を対象にし、原文は読まない。鍵には、その Scope の ID を混ぜてあり、ホストの鍵とは一致しない。覚え書きを保存順に読む速さは、DB 全体の原文の量に左右されうる。量の多い DB では、測っていない。
