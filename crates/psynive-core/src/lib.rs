@@ -79,7 +79,9 @@ pub use reflection::{
     ReflectionInputRejected, ReflectionMaterial, ReflectionProbe, ReflectionReply,
     ReflectionRequest, ReflectionResult, ReflectionRun, ReflectionStatus, ReflectionTooLarge,
 };
-pub use shared::{ContextDelivery, ScopePurpose, SharedPersona, is_shared_scope_name};
+pub use shared::{
+    ContextDelivery, ScopePurpose, SharedPersona, SharedTurnSelection, is_shared_scope_name,
+};
 pub use value::{ValueState, ValueTrace};
 
 use memnive_core::{ConversationId, Core, EnvironmentId, EnvironmentInfo, SaveInput, ScopeId};
@@ -734,6 +736,17 @@ impl Psynive {
         )?)
     }
 
+    fn stored_conversation(&self, partner: &str, session: &str) -> Result<Option<ConversationId>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT conversation_id FROM session WHERE partner_id = ? AND session_id = ?",
+                [partner, session],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     fn session(
         &self,
         partner: &str,
@@ -756,15 +769,7 @@ impl Psynive {
             id
         };
         // Persist the conversation before save because it participates in deduplication.
-        let conversation = self
-            .db
-            .query_row(
-                "SELECT conversation_id FROM session WHERE partner_id = ? AND session_id = ?",
-                [partner, session],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = conversation {
+        if let Some(id) = self.stored_conversation(partner, session)? {
             return Ok((scope, id));
         }
         let id = ConversationId::from_bytes(*Uuid::new_v4().as_bytes());

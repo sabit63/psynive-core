@@ -14,32 +14,6 @@ fn setup() -> (tempfile::TempDir, Arc<Core>, SharedPersona) {
     (dir, core, sdk)
 }
 
-fn save(
-    sdk: &SharedPersona,
-    session: &str,
-    at: i64,
-    text: &str,
-    reply: &str,
-) -> (InputId, InputId) {
-    sdk.commit_turn(
-        "alice",
-        session,
-        TurnMessage {
-            text,
-            occurred_at: at,
-            dedupe_key: Some(&format!("u{at}")),
-        },
-        TurnMessage {
-            text: reply,
-            occurred_at: at + 1,
-            dedupe_key: Some(&format!("r{at}")),
-        },
-        Supplied,
-        &Cancel::new(),
-    )
-    .unwrap()
-}
-
 fn acquire(sdk: &SharedPersona, limit: u32) -> ReflectionLease {
     let result = sdk
         .acquire_reflection_lease(limit, TTL, &Cancel::new())

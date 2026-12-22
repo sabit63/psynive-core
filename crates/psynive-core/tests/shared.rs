@@ -18,11 +18,37 @@ const REPLY: TurnMessage<'_> = TurnMessage {
     dedupe_key: Some("reply"),
 };
 
+fn save(
+    sdk: &SharedPersona,
+    session: &str,
+    at: i64,
+    text: &str,
+    reply: &str,
+) -> (InputId, InputId) {
+    sdk.commit_turn(
+        "alice",
+        session,
+        TurnMessage {
+            text,
+            occurred_at: at,
+            dedupe_key: Some(&format!("u{at}")),
+        },
+        TurnMessage {
+            text: reply,
+            occurred_at: at + 1,
+            dedupe_key: Some(&format!("r{at}")),
+        },
+        Supplied,
+        &Cancel::new(),
+    )
+    .unwrap()
+}
+
 fn context(sdk: &SharedPersona, c: &Cancel) -> TurnContext {
     sdk.prepare_turn_context(
         &TurnContextInput {
             partner_id: PARTNER.into(),
-            session_id: "session".into(),
+            session_id: "next".into(),
             query: "Beacon".into(),
             belief_budget: None,
             min_similarity: None,
@@ -119,7 +145,7 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
     assert!(sdk.list_partners(c).unwrap().is_empty());
     assert!(sdk.scope_bindings(c).unwrap().is_empty());
     let empty = context(&sdk, c);
-    assert!(empty.notes.is_empty() && empty.background.is_empty() && empty.recent.is_empty());
+    assert!(empty.notes.is_empty() && empty.background.is_empty() && empty.earlier.is_empty());
     let utterance = message("Beacon first");
     let pair = sdk
         .commit_turn(PARTNER, "session", utterance, REPLY, Supplied, c)
@@ -161,7 +187,7 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
     assert_eq!(sdk.scope_bindings(c).unwrap(), bindings);
     let next = context(&sdk, c);
     assert_eq!(
-        next.recent
+        next.earlier
             .iter()
             .map(|m| (m.input_id, m.occurred_at))
             .collect::<Vec<_>>(),
@@ -264,10 +290,21 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
             .iter()
             .all(|m| m.input_id != id)
     );
+    let after = context(&sdk, c);
+    assert!(after.earlier.is_empty());
+    assert_eq!(
+        after
+            .memories
+            .iter()
+            .map(|m| m.input_id)
+            .collect::<Vec<_>>(),
+        [reply]
+    );
     interrupt_after_commit(&mut sdk.0, PARTNER, &[note, reply]);
     drop(sdk);
     let sdk = SharedPersona::open(&dir, core.clone()).unwrap();
-    assert!(context(&sdk, c).notes.is_empty());
+    let pending = context(&sdk, c);
+    assert!(pending.notes.is_empty() && pending.memories.is_empty());
     // Even a stale tombstone pointing outside this persona must never cause
     // the recovery sweep to delete another owner's original.
     for hidden in [foreign, work[0].1] {
@@ -422,7 +459,7 @@ fn shared_turn_requires_both_keys_and_recovers_after_provenance_rollback() {
     let before = originals();
     assert_eq!(before.len(), 2);
     assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), None);
-    assert!(context(&sdk, c).recent.is_empty());
+    assert!(context(&sdk, c).earlier.is_empty());
     assert!(sdk.list_traces(PARTNER).unwrap().is_empty());
     sdk.0
         .db
@@ -460,7 +497,7 @@ fn shared_turn_requires_both_keys_and_recovers_after_provenance_rollback() {
     assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), Some(pair));
     let (id, _) = pair;
     assert_eq!(originals(), before);
-    assert_eq!(context(&sdk, c).recent.len(), 2);
+    assert_eq!(context(&sdk, c).earlier.len(), 2);
     let traces = sdk.list_traces(PARTNER).unwrap();
     assert_eq!(traces.len(), 1);
     assert_eq!(traces[0].input_id, id);
@@ -820,6 +857,7 @@ fn notes_scope_precedes_notes_and_only_the_latest_surviving_text_is_reused() {
 
 mod learning;
 mod release;
+mod selection;
 
 #[test]
 fn shared_open_rejects_the_format_without_release_indexes_and_view() {

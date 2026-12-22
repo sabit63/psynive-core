@@ -120,18 +120,9 @@ fn disabled_keeps_twenty_and_released_ids_still_reach_forgetting() {
     assert_eq!(sdk.0.evolution_event_count().unwrap(), 0);
     assert_eq!(sdk.0.reflection_status().unwrap().pending_traces, 21);
     assert!(sdk.memory_context("bob", other.1, 0, 0, c).is_ok());
-    assert!(
-        sdk.prepare_turn_context(&input("old"), c)
-            .unwrap()
-            .recent
-            .is_empty()
-    );
-    assert!(
-        sdk.prepare_turn_context(&input("current"), c)
-            .unwrap()
-            .earlier
-            .is_empty()
-    );
+    let context = sdk.prepare_turn_context(&input("current"), c).unwrap();
+    assert!(context.earlier.is_empty());
+    assert!(context.memories.is_empty());
     let search = SearchMemoriesInput {
         partner_id: "alice".into(),
         query: "Question1".into(),
@@ -348,9 +339,9 @@ fn completion_order_and_surviving_anchors_precede_session_and_message_limits() {
     pair(&sdk, "mixed", 25, 100, "gone", Supplied);
     assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 6);
     assert_eq!(originals(&sdk), ids(&kept));
-    let recent = sdk.prepare_turn_context(&input("mixed"), c).unwrap().recent;
+    let window = sdk.memory_context("alice", kept[0].0, 1, 1, c).unwrap();
     assert_eq!(
-        recent.iter().map(|m| m.input_id).collect::<Vec<_>>(),
+        window.iter().map(|m| m.input_id).collect::<Vec<_>>(),
         [kept[0].0, kept[0].1]
     );
     let earlier = sdk.prepare_turn_context(&input("new"), c).unwrap().earlier;
@@ -365,12 +356,14 @@ fn an_unexpectedly_missing_anchor_is_never_treated_as_released() {
     let missing = turns(&sdk, "first", 1..=1)[0];
     let scope = sdk.0.scope("alice").unwrap().unwrap();
     sdk.0.memory.forget(scope, &[missing.0], c).unwrap();
-    for session in ["first", "next"] {
-        assert!(matches!(
-            sdk.prepare_turn_context(&input(session), c),
-            Err(Error::UtteranceMissing)
-        ));
-    }
+    assert!(matches!(
+        sdk.prepare_turn_context(&input("next"), c),
+        Err(Error::UtteranceMissing)
+    ));
+    assert!(matches!(
+        sdk.memory_context("alice", missing.0, 0, 0, c),
+        Err(Error::UtteranceMissing)
+    ));
     assert!(matches!(
         sdk.0.prepare_reflection("alice", u32::MAX, c),
         Err(Error::UtteranceMissing)

@@ -2,8 +2,8 @@ mod release;
 
 use crate::{
     AcquireConsolidation, AcquireReflection, BeliefScope, Cancel, ConsolidationLease,
-    ConsolidationRun, EarlierSelection, Error, FindMemoriesInput, ForgetCheck, ForgetPreview,
-    ForgetReport, InputId, LeaseOutcome, MemoryItem, MemoryPage, Message, Psynive,
+    ConsolidationRun, ContextBelief, EarlierSelection, Error, FindMemoriesInput, ForgetCheck,
+    ForgetPreview, ForgetReport, InputId, LeaseOutcome, MemoryItem, MemoryPage, Psynive,
     ReflectionAttempt, ReflectionRun, ReflectionStatus, Result, SearchMemoriesInput,
     SearchMemoriesOutput, Seed, Trace, TurnContext, TurnContextInput, TurnMessage, validate_ids,
 };
@@ -32,6 +32,17 @@ pub enum ContextDelivery {
     Supplied,
     /// Includes turns for which the host cannot confirm delivery.
     NotSupplied,
+}
+
+/// Host choices for [SharedPersona::prepare_turn_context_with_selection].
+#[derive(Debug, Clone)]
+pub struct SharedTurnSelection<T, F> {
+    /// Earlier messages to keep and the output to return with the context.
+    pub earlier: EarlierSelection<T>,
+    /// Space left for revisable and learned beliefs after counting fixed material.
+    pub belief_budget: usize,
+    /// Measures one candidate including its evidence, in the same units as the budget.
+    pub belief_len: F,
 }
 
 struct TurnMatch {
@@ -190,6 +201,7 @@ impl SharedPersona {
             .clear_reflection_failures(partner_id)
     }
 
+    /// Prepares reply material without originals from the host's current session.
     pub fn prepare_turn_context(
         &self,
         input: &TurnContextInput,
@@ -199,14 +211,37 @@ impl SharedPersona {
             .prepare_turn_context(input, None, cancel)
     }
 
-    pub fn prepare_turn_context_with_selection<T>(
+    /// Selects earlier messages and budgets beliefs without repeating the current session.
+    ///
+    /// `select` sees the persona, only the fixed seed beliefs, notes, background and
+    /// chronological `earlier` candidates. It runs once even when there are no candidates.
+    /// The SDK then attaches evidence excluding the selected messages and calls
+    /// `belief_len` once per remaining candidate belief, including active exception
+    /// links. A link is cleared in the result if its rule does not fit.
+    /// Both callbacks run with the persona open. Avoid I/O and side effects.
+    ///
+    /// # Errors
+    /// Returns `Error::Invalid("belief_budget")` if the input specifies a budget.
+    pub fn prepare_turn_context_with_selection<T, F>(
         &self,
         input: &TurnContextInput,
         cancel: &Cancel,
-        select: impl FnOnce(&[Message]) -> EarlierSelection<T>,
-    ) -> Result<(TurnContext, T)> {
+        select: impl FnOnce(&TurnContext) -> SharedTurnSelection<T, F>,
+    ) -> Result<(TurnContext, T)>
+    where
+        F: FnMut(&ContextBelief) -> usize,
+    {
+        if input.belief_budget.is_some() {
+            return Err(Error::Invalid("belief_budget"));
+        }
         self.ready(cancel)?
-            .prepare_turn_context_with_selection(input, None, cancel, select)
+            .prepare_context(input, None, cancel, |context| {
+                let choice = select(context);
+                (
+                    choice.earlier,
+                    Some((choice.belief_budget, choice.belief_len)),
+                )
+            })
     }
 
     /// Commits both messages and the first delivery report for this turn.
