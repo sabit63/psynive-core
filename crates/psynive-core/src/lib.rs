@@ -21,6 +21,7 @@ mod models;
 mod persona;
 mod proposal;
 mod reflection;
+mod shared;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
@@ -78,6 +79,9 @@ pub use reflection::{
     ReflectionInputRejected, ReflectionMaterial, ReflectionProbe, ReflectionReply,
     ReflectionRequest, ReflectionResult, ReflectionRun, ReflectionStatus, ReflectionTooLarge,
 };
+pub use shared::{
+    ContextDelivery, ScopePurpose, SharedPersona, SharedTurnSelection, is_shared_scope_name,
+};
 pub use value::{ValueState, ValueTrace};
 
 use memnive_core::{ConversationId, Core, EnvironmentId, EnvironmentInfo, SaveInput, ScopeId};
@@ -85,10 +89,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, config::DbConfig, 
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-// Each memory database belongs to one local SDK environment.
+// SDK writes use the same environment in both storage modes.
 const ENVIRONMENT: EnvironmentId =
     EnvironmentId::from_bytes(uuid::uuid!("593e21e9-4397-427f-84d6-d2eeafe8e3f3").into_bytes());
 
@@ -152,9 +157,13 @@ impl Default for Policy {
     }
 }
 
+const STANDALONE_VERSION: i32 = 1;
+const SHARED_VERSION: i32 = 0x5053_0004;
+
 /// One persona and its partners' memories.
 pub struct Psynive {
-    memory: Core,
+    memory: Arc<Core>,
+    shared: bool,
     db: Connection,
     seed: OnceCell<Seed>,
     policy: Policy,
@@ -177,31 +186,42 @@ impl Psynive {
 
     /// Opens or creates both databases in the given directory.
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_store(dir, None)
+    }
+
+    fn open_store(dir: &Path, memory: Option<Arc<Core>>) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(Error::Io)?;
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let db = Connection::open_with_flags(dir.join("persona.db"), flags)?;
-        Self::from_connection(dir, db)
+        Self::from_connection(dir, db, memory)
     }
 
-    fn from_connection(dir: &Path, mut db: Connection) -> Result<Self> {
-        const VERSION: i32 = 1;
-        fn check_schema(db: &Connection) -> Result<i32> {
+    fn from_connection(dir: &Path, mut db: Connection, memory: Option<Arc<Core>>) -> Result<Self> {
+        // A standalone SDK (including older versions) must never attach memory.db
+        // to a persona whose input IDs belong to a host database.
+        let shared = memory.is_some();
+        let version = if shared {
+            SHARED_VERSION
+        } else {
+            STANDALONE_VERSION
+        };
+        let check_schema = |db: &Connection| -> Result<i32> {
             let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let fresh = found == 0 && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*')",
                 [],
                 |row| row.get::<_, bool>(0),
             )?;
-            if !fresh && found != VERSION {
+            if !fresh && found != version {
                 return Err(Error::UnsupportedSchema {
                     found,
-                    expected: VERSION,
+                    expected: version,
                 });
             }
             Ok(found)
-        }
+        };
 
         // Earlier version 1 databases may lack some of these indexes.
         fn has_required_indexes(db: &Connection) -> rusqlite::Result<bool> {
@@ -229,7 +249,10 @@ impl Psynive {
         // Keep STAT4 from re-preparing range queries for each bound value.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         let found = check_schema(&db)?;
-        let memory = Core::open(dir.join("memory.db"))?;
+        let memory = match memory {
+            Some(core) => core,
+            None => Arc::new(Core::open(dir.join("memory.db"))?),
+        };
         db.pragma_update(None, "foreign_keys", true)?;
         db.pragma_update(None, "secure_delete", true)?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -241,7 +264,7 @@ impl Psynive {
                 return Err(Error::Invalid("persona.db journal_mode"));
             }
         }
-        if found != VERSION
+        if found != version
             || !db.column_exists(None, "recorded_input", "owner")?
             || !db.column_exists(None, "forgotten_input", "memory_cleaned")?
             || !db.table_exists(None, "reflection_input_rejected")?
@@ -251,7 +274,7 @@ impl Psynive {
         {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let found = check_schema(&tx)?;
-            if found == VERSION
+            if found == version
                 && tx.table_exists(None, "recorded_input")?
                 && tx.column_exists(None, "recorded_input", "speaker")?
                 && !tx.column_exists(None, "recorded_input", "owner")?
@@ -259,7 +282,7 @@ impl Psynive {
                 tx.execute_batch("ALTER TABLE recorded_input RENAME COLUMN speaker TO owner")?;
             }
             // Recheck under the write lock before creating the partial index.
-            if found == VERSION
+            if found == version
                 && tx.table_exists(None, "forgotten_input")?
                 && !tx.column_exists(None, "forgotten_input", "memory_cleaned")?
             {
@@ -269,27 +292,45 @@ impl Psynive {
                 )?;
             }
             tx.execute_batch(include_str!("schema.sql"))?;
-            if found != VERSION {
-                tx.pragma_update(None, "user_version", VERSION)?;
+            if found != version {
+                if shared {
+                    tx.execute_batch(include_str!("shared.sql"))?;
+                }
+                tx.pragma_update(None, "user_version", version)?;
             }
             tx.commit()?;
         }
 
-        memory.register_environment(
+        let sdk = Self {
+            memory,
+            shared,
+            db,
+            seed: OnceCell::new(),
+            policy: Policy::default(),
+        };
+        let cancel = Cancel::new();
+        sdk.require_shared_scopes(&cancel)?;
+        sdk.memory.register_environment(
             ENVIRONMENT,
             &EnvironmentInfo {
                 name: "psynive-core".into(),
                 os: std::env::consts::OS.into(),
                 os_version: "unknown".into(),
             },
-            &Cancel::new(),
+            &cancel,
         )?;
-        Ok(Self {
-            memory,
-            db,
-            seed: OnceCell::new(),
-            policy: Policy::default(),
-        })
+        Ok(sdk)
+    }
+
+    pub(crate) fn require_shared_scopes(&self, cancel: &Cancel) -> Result<()> {
+        if !self.shared {
+            return Ok(());
+        }
+        // An empty get_many checks each registered ID without reading originals.
+        for (_, id) in self.local_scopes(cancel)? {
+            self.memory.get_many(id, &[], cancel)?;
+        }
+        Ok(())
     }
 
     fn truncate_wal_after_delete(&self) {
@@ -455,12 +496,7 @@ impl Psynive {
         if names.is_empty() {
             return Ok(Vec::new());
         }
-        let mut scopes: HashMap<_, _> = self
-            .memory
-            .list_scopes(cancel)?
-            .into_iter()
-            .map(|scope| (scope.name, scope.id))
-            .collect();
+        let mut scopes: HashMap<_, _> = self.local_scopes(cancel)?.into_iter().collect();
         backgrounds
             .iter()
             .zip(names)
@@ -534,13 +570,12 @@ impl Psynive {
     }
 
     fn named_scope(&self, name: &str, create: bool, cancel: &Cancel) -> Result<Option<ScopeId>> {
-        if let Some(scope) = self
-            .memory
-            .list_scopes(cancel)?
+        if let Some((_, id)) = self
+            .local_scopes(cancel)?
             .into_iter()
-            .find(|s| s.name == name)
+            .find(|(n, _)| n == name)
         {
-            return Ok(Some(scope.id));
+            return Ok(Some(id));
         }
         if !create {
             return Ok(None);
@@ -549,6 +584,18 @@ impl Psynive {
     }
 
     fn create_named_scope(&self, name: &str, cancel: &Cancel) -> Result<ScopeId> {
+        if self.shared {
+            let id = self.create_shared_scope(cancel)?;
+            self.db.execute(
+                "INSERT INTO shared_material(name, scope_id) VALUES (?, ?)",
+                (name, id),
+            )?;
+            return Ok(id);
+        }
+        self.create_standalone_scope(name, cancel)
+    }
+
+    fn create_standalone_scope(&self, name: &str, cancel: &Cancel) -> Result<ScopeId> {
         match self.memory.create_scope(name, &[], &[], cancel) {
             Ok(id) => Ok(id),
             Err(memnive_core::Error::ScopeConflict) => Ok(self
@@ -667,9 +714,9 @@ impl Psynive {
             cancel.check()?;
             partners.insert(id?);
         }
-        for scope in self.memory.list_scopes(cancel)? {
+        for (name, _) in self.local_scopes(cancel)? {
             cancel.check()?;
-            if let Some((kind, id)) = scope.name.split_once('-')
+            if let Some((kind, id)) = name.split_once('-')
                 && matches!(kind, "partner" | "background" | "notes")
                 && Self::validate_partner_id(id).is_ok()
             {
@@ -689,6 +736,17 @@ impl Psynive {
         )?)
     }
 
+    fn stored_conversation(&self, partner: &str, session: &str) -> Result<Option<ConversationId>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT conversation_id FROM session WHERE partner_id = ? AND session_id = ?",
+                [partner, session],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     fn session(
         &self,
         partner: &str,
@@ -699,19 +757,10 @@ impl Psynive {
         let scope = if let Some(id) = self.scope(partner)? {
             id
         } else {
-            let name = format!("partner-{partner}");
-            let id = match self.memory.create_scope(&name, &[], &[], cancel) {
-                Ok(id) => id,
-                // A crash can leave a committed scope without its local mapping.
-                Err(memnive_core::Error::ScopeConflict) => {
-                    self.memory
-                        .list_scopes(cancel)?
-                        .into_iter()
-                        .find(|s| s.name == name)
-                        .ok_or(memnive_core::Error::ScopeConflict)?
-                        .id
-                }
-                Err(e) => return Err(e.into()),
+            let id = if self.shared {
+                self.create_shared_scope(cancel)?
+            } else {
+                self.create_standalone_scope(&format!("partner-{partner}"), cancel)?
             };
             self.db.execute(
                 "INSERT INTO partner(partner_id, scope_id) VALUES (?, ?)",
@@ -720,15 +769,7 @@ impl Psynive {
             id
         };
         // Persist the conversation before save because it participates in deduplication.
-        let conversation = self
-            .db
-            .query_row(
-                "SELECT conversation_id FROM session WHERE partner_id = ? AND session_id = ?",
-                [partner, session],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(id) = conversation {
+        if let Some(id) = self.stored_conversation(partner, session)? {
             return Ok((scope, id));
         }
         let id = ConversationId::from_bytes(*Uuid::new_v4().as_bytes());

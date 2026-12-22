@@ -9,8 +9,10 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Deserializer};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
+use std::sync::LazyLock;
 
 struct ReflectionWindow {
+    read_bytes: usize,
     targets: Vec<TraceId>,
     conversation: Vec<ConversationMessage>,
     earlier: Vec<EarlierUtterance>,
@@ -38,7 +40,9 @@ pub struct ReflectionMaterial {
     request: ReflectionRequest,
     read_inputs: Vec<InputId>,
     linked: Vec<(BeliefId, TraceId, Stance)>,
+    linked_values: Vec<(String, TraceId)>,
     handles: Box<Handles>,
+    piece: Option<Piece>,
 }
 
 impl ReflectionMaterial {
@@ -73,13 +77,22 @@ impl ReflectionMaterial {
     /// Reads a reply in the request's response schema, under the same rules as reflection,
     /// into a proposal with these targets, read inputs and base version.
     pub fn proposal(&self, reply: &str) -> std::result::Result<Proposal, String> {
+        let linked_values = if self.piece.is_some() {
+            &self.linked_values[..]
+        } else {
+            &[]
+        };
         let mut proposal = parse_proposal(
             reply,
             &self.targets,
             &self.linked,
+            linked_values,
             &self.handles,
             self.base_version,
         )?;
+        if self.piece.is_some_and(|piece| piece.more) {
+            proposal.reviewed_trace_ids.clear();
+        }
         proposal.read_inputs.clone_from(&self.read_inputs);
         Ok(proposal)
     }
@@ -117,12 +130,161 @@ struct ReflectionView<'a> {
     targets: &'a [TraceId],
 }
 
+const CONTEXT_BYTES: usize = 4096;
+const MIN_PIECE_BYTES: usize = 4096;
+const OMISSION: &str = "\n[omitted]\n";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Piece {
+    pub trace: TraceId,
+    pub start: usize,
+    pub end: usize,
+    pub more: bool,
+}
+
+fn continuation(before: bool, after: bool) -> String {
+    format!("- continuesBefore: {before}\n- continuesAfter: {after}\n")
+}
+
+// The fixed part includes the entire request except the target's fenced text.
+// A short final piece still needs the same budget, not padding in the input.
+fn fit_piece(
+    trace: TraceId,
+    text: &str,
+    start: usize,
+    fixed: usize,
+    limit: usize,
+) -> std::result::Result<Option<Piece>, usize> {
+    let remaining = &text[start..];
+    let flags = continuation(start != 0, true).len();
+    let prefix = &remaining[..remaining.floor_char_boundary(MIN_PIECE_BYTES.min(remaining.len()))];
+    let minimum = fixed
+        + flags
+        + usize::from(prefix.len() == remaining.len())
+        + markdown::text_bytes(prefix)
+        + MIN_PIECE_BYTES
+        - prefix.len();
+    // A short unsplit message may need less space than the minimum piece.
+    // Never scan a large original to measure a request that cannot fit.
+    if start == 0 && fixed + remaining.len() <= minimum.max(limit) {
+        let whole = fixed + markdown::text_bytes(remaining);
+        if whole <= limit {
+            return Ok(None);
+        }
+        if limit < minimum {
+            return Err(whole.min(minimum));
+        }
+    }
+    if limit < minimum {
+        return Err(minimum);
+    }
+    let budget = limit - fixed - flags;
+    let part = memnive_core::first_piece(remaining, |candidate| {
+        // "false" on the last piece costs one more byte than "true".
+        candidate.len() <= budget
+            && markdown::text_bytes(candidate) + usize::from(candidate.len() == remaining.len())
+                <= budget
+    })
+    .ok_or(minimum)?;
+    let end = start + part.len();
+    Ok(Some(Piece {
+        trace,
+        start,
+        end,
+        more: end < text.len(),
+    }))
+}
+
+impl ReflectionWindow {
+    fn earlier_bodies(&mut self) -> impl Iterator<Item = &mut String> {
+        self.earlier
+            .iter_mut()
+            .flat_map(|item| {
+                item.preceding
+                    .iter_mut()
+                    .chain([&mut item.utterance])
+                    .chain(&mut item.following)
+            })
+            .map(|m| &mut m.text)
+    }
+
+    fn excerpt_context(&mut self) {
+        self.earlier_bodies().for_each(excerpt);
+        for message in &mut self.conversation {
+            if !message.trace.is_some_and(|id| self.targets.contains(&id)) {
+                excerpt(&mut message.text);
+            }
+        }
+    }
+
+    fn body_bytes(&mut self) -> usize {
+        self.earlier_bodies().map(|s| s.len()).sum::<usize>()
+            + self
+                .conversation
+                .iter()
+                .map(|m| m.text.len())
+                .sum::<usize>()
+    }
+
+    fn shrink(&mut self) -> bool {
+        if !self.earlier.is_empty() {
+            self.earlier.remove(0);
+        } else if self.targets.len() > 1 {
+            self.targets.pop();
+            // Equal timestamps can order targets differently in the conversation.
+            if let Some(last) = self
+                .conversation
+                .iter()
+                .rposition(|message| message.trace.is_some_and(|id| self.targets.contains(&id)))
+            {
+                self.conversation.truncate(last + 2);
+                self.read_inputs.truncate(self.conversation.len());
+            }
+        } else if self.targets.len() == 1
+            && self
+                .conversation
+                .first()
+                .is_some_and(|message| message.trace != Some(self.targets[0]))
+        {
+            self.conversation.remove(0);
+            self.read_inputs.remove(0);
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+fn excerpt(text: &mut String) {
+    if text.len() > CONTEXT_BYTES {
+        let remaining = CONTEXT_BYTES - OMISSION.len();
+        let head = text.floor_char_boundary(remaining / 2);
+        let tail = text.ceil_char_boundary(text.len() - remaining.div_ceil(2));
+        *text = format!("{}{OMISSION}{}", &text[..head], &text[tail..]);
+    }
+}
+
 impl ReflectionView<'_> {
     fn render(&self) -> (String, Handles) {
+        self.render_with_piece(None)
+    }
+
+    fn render_with_piece(&self, piece: Option<Piece>) -> (String, Handles) {
         let mut out = String::from(markdown::TITLE);
         let mut handles = Handles::default();
         out.push('\n');
         markdown::fields(&mut out, &[("persona", Some(&self.seed.name))]);
+        if self.conversation.iter().any(|item| item.speaker == "host")
+            || self.earlier.iter().any(|item| {
+                item.preceding
+                    .iter()
+                    .chain(&item.following)
+                    .any(|reply| reply.speaker == "host")
+            })
+        {
+            out.push('\n');
+            out.push_str(include_str!("../prompts/shared_reflection.md"));
+        }
         out.push_str("\n## values\n");
         for value in self
             .seed
@@ -174,13 +336,19 @@ impl ReflectionView<'_> {
                 out.push_str("\n### context\n\n");
             }
             markdown::fields(out, &[("speaker", Some(speaker))]);
+            let visible = if let Some(part) = piece.filter(|part| trace == Some(part.trace)) {
+                out.push_str(&continuation(part.start != 0, part.more));
+                &text[part.start..part.end]
+            } else {
+                text
+            };
             out.push('\n');
-            markdown::text(out, text);
+            markdown::text(out, visible);
         };
         out.push_str("\n## earlier\n");
         for item in self.earlier {
             if let Some(reply) = &item.preceding {
-                message(&mut out, None, "persona", &reply.text);
+                message(&mut out, None, &reply.speaker, &reply.text);
             }
             message(
                 &mut out,
@@ -189,7 +357,7 @@ impl ReflectionView<'_> {
                 &item.utterance.text,
             );
             if let Some(reply) = &item.following {
-                message(&mut out, None, "persona", &reply.text);
+                message(&mut out, None, &reply.speaker, &reply.text);
             }
         }
         out.push_str("\n## conversation\n");
@@ -208,10 +376,20 @@ impl ReflectionView<'_> {
 const EARLIER_SESSION_LIMIT: usize = 3;
 const EARLIER_UTTERANCE_LIMIT: usize = 20;
 
+#[cfg(test)]
 pub(super) fn earlier_sql(bounded: bool, reviewed_only: bool, session_count: usize) -> String {
-    let mut select = String::from(
+    earlier_sql_from("experience_trace", bounded, reviewed_only, session_count)
+}
+
+fn earlier_sql_from(
+    traces: &str,
+    bounded: bool,
+    reviewed_only: bool,
+    session_count: usize,
+) -> String {
+    let mut select = format!(
         "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
-         FROM experience_trace t WHERE partner_id = ?1
+         FROM {traces} t WHERE partner_id = ?1
            AND EXISTS (SELECT 1 FROM recorded_input r
                        WHERE r.input_id = t.input_id AND r.partner_id = ?1)
            AND NOT EXISTS (SELECT 1 FROM forgotten_input f WHERE f.input_id = t.input_id)",
@@ -476,18 +654,18 @@ pub enum ReflectionResult {
 
 /// Opaque result of generating an original request and, when needed, its
 /// short check. Bound to the material and lease used for generation.
-pub struct ReflectionAttempt<'a> {
-    material: &'a ReflectionMaterial,
-    token: Option<&'a str>,
+pub struct ReflectionAttempt {
+    material: ReflectionMaterial,
+    token: Option<String>,
     model_id: String,
     pub(crate) primary: LeaseOutcome,
     probe: Option<ProbeOutcome>,
 }
 
-impl<'a> ReflectionAttempt<'a> {
+impl ReflectionAttempt {
     pub(crate) fn generate(
-        material: &'a ReflectionMaterial,
-        token: Option<&'a str>,
+        material: ReflectionMaterial,
+        token: Option<String>,
         generator: &dyn ReflectionGenerator,
         allow_probe: bool,
         cancel: &Cancel,
@@ -541,10 +719,29 @@ impl<'a> ReflectionAttempt<'a> {
     }
 }
 
+const REFLECTION_INSTRUCTIONS: &str = include_str!("../prompts/reflection_instructions.md");
+
+// Replace the conversation descriptions and speaker rules together. Keep
+// the rest of the instructions identical and reuse the result across calls.
+static SHARED_REFLECTION_INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
+    let mut instructions = REFLECTION_INSTRUCTIONS.to_owned();
+    let start = instructions
+        .find("- `## earlier`")
+        .expect("reflection earlier section");
+    let end = instructions
+        .find("\nRules for `m` handles")
+        .expect("reflection handle rules");
+    instructions.replace_range(
+        start..end,
+        include_str!("../prompts/shared_reflection_speakers.md"),
+    );
+    instructions
+});
+
 impl ReflectionRequest {
     pub(crate) fn reflection(input: String, target_utterances: u32, open_beliefs: u32) -> Self {
         Self {
-            instructions: include_str!("../prompts/reflection_instructions.md"),
+            instructions: REFLECTION_INSTRUCTIONS,
             input,
             response_schema: include_str!("../prompts/reflection_schema.json"),
             target_utterances,
@@ -566,9 +763,13 @@ pub struct SeedFit {
 impl Psynive {
     /// Returns all pending work, failure counts, input sizes and provider rejections.
     pub fn reflection_status(&self) -> Result<ReflectionStatus> {
+        self.finish_releases(&Cancel::new())?;
         let tx = self.db.unchecked_transaction()?;
         let pending_traces = tx.query_row(
-            "SELECT count(*) FROM experience_trace WHERE reviewed_at IS NULL",
+            &format!(
+                "SELECT count(*) FROM {} WHERE reviewed_at IS NULL",
+                self.text_traces()
+            ),
             [],
             |row| row.get::<_, i64>(0),
         )? as usize;
@@ -684,6 +885,7 @@ impl Psynive {
         cancel: &Cancel,
     ) -> Result<Option<PreparedReflection>> {
         crate::validate_id("partner_id", partner_id)?;
+        self.finish_releases(cancel)?;
         let base_version = self.state_version()?;
         let Some(first) = self.pending_partner_first(partner_id)? else {
             return Ok(None);
@@ -735,19 +937,16 @@ impl Psynive {
             }
             PreparedReflection::Ready(material) => material,
         };
-        let attempt = ReflectionAttempt::generate(&material, None, generator, true, cancel);
+        let attempt = ReflectionAttempt::generate(material, None, generator, true, cancel);
         self.commit_reflection_attempt(&attempt).map(Some)
     }
 
     /// Commit once. On cancellation before a call, first release the lease
     /// and persist any original call that already completed.
-    pub fn commit_reflection_attempt(
-        &self,
-        attempt: &ReflectionAttempt<'_>,
-    ) -> Result<ReflectionRun> {
+    pub fn commit_reflection_attempt(&self, attempt: &ReflectionAttempt) -> Result<ReflectionRun> {
         let run = self.finish_reflection(
-            attempt.material,
-            attempt.token,
+            &attempt.material,
+            attempt.token.as_deref(),
             &attempt.primary,
             &attempt.model_id,
             attempt.probe.as_ref(),
@@ -766,6 +965,7 @@ impl Psynive {
         cancel: &Cancel,
         excluded_partners: &[&str],
     ) -> Result<Option<PreparedReflection>> {
+        self.finish_releases(cancel)?;
         let base_version = self.state_version()?;
         let count_failure =
             |partner_id: &str| self.record_reflection_failure(partner_id, base_version);
@@ -910,7 +1110,7 @@ impl Psynive {
                     Ok(proposal) => {
                         // An operation can fail after earlier writes. Keep only the rejection record.
                         let savepoint = tx.savepoint()?;
-                        match self.apply_in_transaction(&savepoint, &proposal)? {
+                        match self.apply_in_transaction(&savepoint, &proposal, material.piece)? {
                             ApplyOutcome::Rejected(reason) => {
                                 savepoint.finish()?;
                                 ReflectionResult::Rejected(reason)
@@ -986,20 +1186,21 @@ impl Psynive {
 
     fn pending_partner_first(&self, partner_id: &str) -> Result<Option<Trace>> {
         Ok(self.db.query_row(
-            "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
-             FROM experience_trace WHERE partner_id = ? AND reviewed_at IS NULL
-             ORDER BY occurred_at, trace_id LIMIT 1",
+            &format!("SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
+             FROM {traces} WHERE partner_id = ? AND reviewed_at IS NULL
+             ORDER BY occurred_at, trace_id LIMIT 1", traces = self.text_traces()),
             [partner_id],
             read_trace,
         ).optional()?)
     }
 
     fn pending_partner_batch(&self, first: &Trace) -> Result<Vec<Trace>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare(&format!(
             "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
-             FROM experience_trace WHERE partner_id = ? AND session_id = ? AND reviewed_at IS NULL
+             FROM {traces} WHERE partner_id = ? AND session_id = ? AND reviewed_at IS NULL
              ORDER BY occurred_at, trace_id LIMIT 20",
-        )?;
+            traces = self.text_traces()
+        ))?;
         Ok(stmt
             .query_map(
                 rusqlite::params![first.partner_id, first.session_id],
@@ -1017,13 +1218,7 @@ impl Psynive {
         seed: crate::Seed,
         cancel: &Cancel,
     ) -> Result<PreparedReflection> {
-        let ReflectionWindow {
-            targets,
-            mut conversation,
-            mut earlier,
-            mut read_inputs,
-        } = self.reflection_window(first, batch, cancel)?;
-        let mut targets = targets;
+        let mut window = self.reflection_window(first, batch, cancel)?;
         let open = self.open_beliefs(&first.partner_id)?;
         let mut beliefs: Vec<_> = open
             .beliefs
@@ -1032,69 +1227,83 @@ impl Psynive {
                 b.status != BeliefStatus::Hypothesis || b.is_seed || b.scope != BeliefScope::Global
             })
             .collect();
-        let render = |beliefs: &[Belief],
-                      earlier: &[EarlierUtterance],
-                      conversation: &[ConversationMessage],
-                      targets: &[TraceId]| {
+        let render = |window: &ReflectionWindow, beliefs: &[Belief], piece| {
             ReflectionView {
                 seed: &seed,
                 beliefs,
-                earlier,
-                conversation,
-                targets,
+                earlier: &window.earlier,
+                conversation: &window.conversation,
+                targets: &window.targets,
             }
-            .render()
+            .render_with_piece(piece)
         };
-        let (input, mut handles) = render(&beliefs, &earlier, &conversation, &targets);
         let Ok(open_beliefs) = beliefs.len().try_into() else {
             return Err(Error::ReflectionInputTooLarge);
         };
-        let mut request = ReflectionRequest::reflection(input, targets.len() as u32, open_beliefs);
-        let mut fits = request.size() <= input_limit_bytes as usize;
-        while !fits && !earlier.is_empty() {
-            cancel.check()?;
-            earlier.remove(0);
-            (request.input, handles) = render(&beliefs, &earlier, &conversation, &targets);
-            fits = request.size() <= input_limit_bytes as usize;
+        let mut request = ReflectionRequest::reflection(String::new(), 0, open_beliefs);
+        if self.shared {
+            request.instructions = &SHARED_REFLECTION_INSTRUCTIONS;
         }
-        while !fits && targets.len() > 1 {
-            cancel.check()?;
-            targets.pop();
-            // Equal timestamps can order targets differently in the conversation.
-            if let Some(last) = conversation
-                .iter()
-                .rposition(|message| message.trace.is_some_and(|id| targets.contains(&id)))
+        let limit = input_limit_bytes as usize;
+        let message_budget = limit.saturating_sub(request.size());
+        let mut capped = false;
+        let mut handles = Handles::default();
+        // A raised limit may fit the entire suffix and the unabridged reply.
+        let mut piece = if window.read_bytes > 0 {
+            let target = window.conversation.first().ok_or(Error::UtteranceMissing)?;
+            if target.trace != Some(first.trace_id)
+                || window.read_bytes >= target.text.len()
+                || !target.text.is_char_boundary(window.read_bytes)
             {
-                conversation.truncate((last + 2).min(conversation.len()));
-                read_inputs.truncate(conversation.len());
+                return Err(Error::Invalid("reflection read position"));
             }
-            request.target_utterances = targets.len() as u32;
-            (request.input, handles) = render(&beliefs, &earlier, &conversation, &targets);
-            fits = request.size() <= input_limit_bytes as usize;
-        }
-        while !fits
-            && targets.len() == 1
-            && !conversation.is_empty()
-            && !conversation[0]
-                .trace
-                .is_some_and(|id| targets.contains(&id))
-        {
+            Some(Piece {
+                trace: first.trace_id,
+                start: window.read_bytes,
+                end: target.text.len(),
+                more: false,
+            })
+        } else {
+            None
+        };
+        let reserve = piece.map_or(0, |part| {
+            MIN_PIECE_BYTES.saturating_sub(part.end - part.start)
+        });
+        let fits = loop {
+            // Skip the full render if the raw bodies already exceed the limit.
+            if !self.shared || window.body_bytes() - window.read_bytes <= message_budget {
+                (request.input, handles) = render(&window, &beliefs, piece);
+                if request.size() + reserve <= limit {
+                    break true;
+                }
+            }
             cancel.check()?;
-            conversation.remove(0);
-            read_inputs.remove(0);
-            (request.input, handles) = render(&beliefs, &earlier, &conversation, &targets);
-            fits = request.size() <= input_limit_bytes as usize;
-        }
-        for item in &earlier {
-            if let Some(reply) = &item.preceding {
-                read_inputs.push(reply.input_id);
+            if self.shared && !capped {
+                window.excerpt_context();
+                capped = true;
+            } else if !window.shrink() {
+                break false;
+            } else if self.shared {
+                // A removed target can still be present as context.
+                window.excerpt_context();
             }
-            read_inputs.push(item.utterance.input_id);
-            if let Some(reply) = &item.following {
-                read_inputs.push(reply.input_id);
-            }
-        }
+        };
+        request.target_utterances = window.targets.len() as u32;
         if !fits {
+            // Measure the fixed part once per belief set. Only the chosen
+            // prefix is written to the final request.
+            let mut target = if self.shared {
+                let message = window
+                    .conversation
+                    .first_mut()
+                    .ok_or(Error::UtteranceMissing)?;
+                if message.trace != Some(first.trace_id) {
+                    return Err(Error::UtteranceMissing);
+                }
+                Some(std::mem::take(&mut message.text))
+            } else {
+                None
+            };
             let replaced: HashSet<_> = beliefs.iter().filter_map(|b| b.replaces).collect();
             let mut candidates: Vec<_> = beliefs
                 .iter()
@@ -1111,26 +1320,56 @@ impl Psynive {
                 })
                 .collect();
             candidates.sort_unstable();
-            for (_, _, id) in candidates {
+            let mut candidates = candidates.into_iter();
+            loop {
                 cancel.check()?;
-                beliefs.retain(|b| b.id.0 != id);
-                (request.input, handles) = render(&beliefs, &earlier, &conversation, &targets);
-                request.open_beliefs -= 1;
-                fits = request.size() <= input_limit_bytes as usize;
-                if fits {
+                (request.input, handles) = render(&window, &beliefs, None);
+                let required_bytes = if let Some(text) = &mut target {
+                    let fixed = request.size() - markdown::text_bytes("");
+                    match fit_piece(first.trace_id, text, window.read_bytes, fixed, limit) {
+                        Ok(selected) => {
+                            piece = selected;
+                            window.conversation[0].text = std::mem::take(text);
+                            (request.input, handles) = render(&window, &beliefs, piece);
+                            debug_assert!(request.size() <= limit);
+                            break;
+                        }
+                        Err(required) => required,
+                    }
+                } else if request.size() <= limit {
                     break;
-                }
+                } else {
+                    request.size()
+                };
+                let Some((_, _, id)) = candidates.next() else {
+                    return Ok(PreparedReflection::InputTooLarge {
+                        partner_id: first.partner_id.clone(),
+                        session_id: first.session_id.clone(),
+                        targets: window.targets,
+                        required_bytes,
+                    });
+                };
+                beliefs.retain(|b| b.id.0 != id);
+                request.open_beliefs -= 1;
             }
         }
-        if !fits {
-            return Ok(PreparedReflection::InputTooLarge {
-                partner_id: first.partner_id.clone(),
-                session_id: first.session_id.clone(),
-                targets,
-                required_bytes: request.size(),
-            });
+        let ReflectionWindow {
+            targets,
+            earlier,
+            mut read_inputs,
+            ..
+        } = window;
+        for item in &earlier {
+            if let Some(reply) = &item.preceding {
+                read_inputs.push(reply.input_id);
+            }
+            read_inputs.push(item.utterance.input_id);
+            if let Some(reply) = &item.following {
+                read_inputs.push(reply.input_id);
+            }
         }
         let linked = self.existing_reflection_links(&targets, &earlier)?;
+        let linked_values = self.existing_reflection_value_links(&targets)?;
         Ok(PreparedReflection::Ready(ReflectionMaterial {
             partner_id: first.partner_id.clone(),
             session_id: first.session_id.clone(),
@@ -1140,7 +1379,9 @@ impl Psynive {
             request,
             read_inputs,
             linked,
+            linked_values,
             handles: Box::new(handles),
+            piece,
         }))
     }
 
@@ -1176,16 +1417,34 @@ impl Psynive {
         Ok(linked)
     }
 
+    fn existing_reflection_value_links(
+        &self,
+        targets: &[TraceId],
+    ) -> Result<Vec<(String, TraceId)>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT value_id FROM value_trace WHERE trace_id = ?")?;
+        let mut linked = Vec::new();
+        for trace_id in targets {
+            linked.extend(
+                stmt.query_map([trace_id.0], |row| row.get(0))?
+                    .map(|row| row.map(|value_id| (value_id, *trace_id)))
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            );
+        }
+        Ok(linked)
+    }
+
     fn pending_batch(
         &self,
         input_limit_bytes: u32,
         excluded_partners: &[&str],
     ) -> Result<Vec<Trace>> {
-        let mut stmt = self.db.prepare(
+        let mut stmt = self.db.prepare(&format!(
             "SELECT trace_id, partner_id, session_id, input_id, occurred_at, weight, reviewed_at
-             FROM experience_trace
+             FROM {traces}
              WHERE reviewed_at IS NULL AND (partner_id, session_id) = (
-                SELECT partner_id, session_id FROM experience_trace
+                SELECT partner_id, session_id FROM {traces}
                 WHERE reviewed_at IS NULL AND partner_id NOT IN (
                     SELECT partner_id FROM reflection_input_rejected
                 ) AND partner_id NOT IN (
@@ -1196,7 +1455,8 @@ impl Psynive {
                 ORDER BY occurred_at, trace_id LIMIT 1
              )
              ORDER BY occurred_at, trace_id LIMIT 20",
-        )?;
+            traces = self.text_traces()
+        ))?;
         Ok(stmt
             .query_map(
                 rusqlite::params![
@@ -1215,6 +1475,26 @@ impl Psynive {
         batch: &[Trace],
         cancel: &Cancel,
     ) -> Result<ReflectionWindow> {
+        // A late save may sort ahead of a partially read turn. Never include
+        // that turn as a fresh target in another batch.
+        let mut read_bytes = 0;
+        let mut batch = batch;
+        if self.shared {
+            let mut progress = self
+                .db
+                .prepare_cached("SELECT read_bytes FROM shared_turn WHERE utterance_id = ?")?;
+            for (index, trace) in batch.iter().enumerate() {
+                let offset: i64 = progress.query_row([trace.input_id], |row| row.get(0))?;
+                if offset != 0 {
+                    if index == 0 {
+                        read_bytes = usize::try_from(offset)
+                            .map_err(|_| Error::Invalid("reflection read position"))?;
+                    }
+                    batch = &batch[..index.max(1)];
+                    break;
+                }
+            }
+        }
         let scope_id = self
             .scope(&first.partner_id)?
             .ok_or(Error::UtteranceMissing)?;
@@ -1224,8 +1504,8 @@ impl Psynive {
                 &ConversationContextInput {
                     scope_id,
                     input_id: first.input_id,
-                    before: 10,
-                    after: 50,
+                    before: if read_bytes == 0 { 10 } else { 0 },
+                    after: if read_bytes == 0 { 50 } else { 1 },
                     known_at: None,
                 },
                 cancel,
@@ -1257,20 +1537,43 @@ impl Psynive {
                 speaker: if memory.attributes.speaker.as_deref() == Some(&first.partner_id) {
                     "partner"
                 } else {
-                    "persona"
+                    self.reflection_reply_speaker(memory.attributes.input_id)?
                 },
                 text: memory.body,
             });
             read_inputs.push(memory.attributes.input_id);
         }
-        let earlier =
-            self.earlier_utterances(scope_id, &first.partner_id, &first.session_id, true, cancel)?;
+        let mut earlier = if read_bytes == 0 {
+            self.earlier_utterances(scope_id, &first.partner_id, &first.session_id, true, cancel)?
+        } else {
+            Vec::new()
+        };
+        for item in &mut earlier {
+            for reply in item.preceding.iter_mut().chain(&mut item.following) {
+                reply.speaker = self.reflection_reply_speaker(reply.input_id)?.into();
+            }
+        }
         Ok(ReflectionWindow {
+            read_bytes,
             targets,
             conversation,
             earlier,
             read_inputs,
         })
+    }
+
+    fn reflection_reply_speaker(&self, id: InputId) -> Result<&'static str> {
+        if self.shared
+            && self
+                .db
+                .prepare_cached(
+                    "SELECT 1 FROM shared_turn WHERE reply_id = ? AND context_supplied = 0",
+                )?
+                .exists([id])?
+        {
+            return Ok("host");
+        }
+        Ok("persona")
     }
 
     fn earlier_reply(&self, partner: &str, memory: Option<Memory>) -> Result<Option<Message>> {
@@ -1387,9 +1690,12 @@ impl Psynive {
         {
             // Before the session's first trace (or if it has none), every trace
             // belongs to another session.
-            let mut stmt =
-                self.db
-                    .prepare_cached(&earlier_sql(start.is_some(), reviewed_only, 0))?;
+            let mut stmt = self.db.prepare_cached(&earlier_sql_from(
+                self.text_traces(),
+                start.is_some(),
+                reviewed_only,
+                0,
+            ))?;
             let mut rows = match start {
                 Some((at, id)) => stmt.query((partner, at, id))?,
                 None => stmt.query([partner])?,
@@ -1412,9 +1718,12 @@ impl Psynive {
 
         // Resume strictly before the prefix so no trace is validated twice.
         // Keep reading if a selected trace has no usable memory.
-        let mut stmt = self
-            .db
-            .prepare_cached(&earlier_sql(true, reviewed_only, sessions.len()))?;
+        let mut stmt = self.db.prepare_cached(&earlier_sql_from(
+            self.text_traces(),
+            true,
+            reviewed_only,
+            sessions.len(),
+        ))?;
         let params = rusqlite::params![partner, last.occurred_at, last.trace_id.0];
         let ids = sessions.keys().map(|id| id as &dyn rusqlite::ToSql);
         let remaining = stmt.query_map(
@@ -1435,7 +1744,12 @@ impl Psynive {
             }
             let contexts = self.earlier_contexts(scope_id, partner, &batch, &sessions, cancel)?;
             for (trace, context) in batch.into_iter().zip(contexts) {
-                let Some(context) = context else { continue };
+                let Some(context) = context else {
+                    if self.shared {
+                        return Err(Error::UtteranceMissing);
+                    }
+                    continue;
+                };
                 let newest = sessions.entry(trace.session_id).or_default();
                 let mut memories = context.memories.into_iter();
                 let previous = if context.anchor == 1 {
@@ -1599,6 +1913,7 @@ fn parse_proposal(
     text: &str,
     targets: &[TraceId],
     linked: &[(BeliefId, TraceId, Stance)],
+    linked_values: &[(String, TraceId)],
     handles: &Handles,
     base_version: u64,
 ) -> std::result::Result<Proposal, String> {
@@ -1691,6 +2006,7 @@ fn parse_proposal(
         operations.push(Operation::ArchiveBelief { belief_id });
     }
     let mut value_groups: Vec<(String, Vec<Link>)> = Vec::new();
+    let mut submitted_values = HashSet::new();
     for Object(item) in response.values {
         let value = handles
             .values
@@ -1699,6 +2015,11 @@ fn parse_proposal(
         let evidence = link(&item.message, &item.stance)?;
         if !targets.contains(&evidence.trace_id) {
             return Err(format!("message {} is not a target", item.message));
+        }
+        let pair = (value.clone(), evidence.trace_id);
+        let duplicate = !submitted_values.insert(pair.clone());
+        if !duplicate && linked_values.contains(&pair) {
+            continue;
         }
         if let Some((_, links)) = value_groups.iter_mut().find(|(id, _)| id == value) {
             links.push(evidence);

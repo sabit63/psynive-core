@@ -172,13 +172,13 @@ impl Psynive {
             let owner = BeliefScope::Partner(partner.to_owned());
             let shared_name = background_name(&BeliefScope::Global)?;
             let partner_name = background_name(&owner)?;
-            for scope in self.memory.list_scopes(cancel)? {
-                if targets.notes && scope.name == note_name {
-                    scopes.notes = Some(scope.id);
-                } else if targets.background && scope.name == shared_name {
-                    scopes.background.insert(scope.id, BeliefScope::Global);
-                } else if targets.background && scope.name == partner_name {
-                    scopes.background.insert(scope.id, owner.clone());
+            for (name, id) in self.local_scopes(cancel)? {
+                if targets.notes && name == note_name {
+                    scopes.notes = Some(id);
+                } else if targets.background && name == shared_name {
+                    scopes.background.insert(id, BeliefScope::Global);
+                } else if targets.background && name == partner_name {
+                    scopes.background.insert(id, owner.clone());
                 }
             }
         }

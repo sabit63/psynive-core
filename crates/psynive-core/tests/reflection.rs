@@ -1414,6 +1414,7 @@ fn replacement_is_required_in_replies_and_only_sent_when_present() {
 mod failures;
 mod material;
 mod read_inputs;
+mod retention;
 
 #[test]
 fn forgetting_reply_during_generation_invalidates_reflection() {

@@ -91,6 +91,15 @@ impl TurnMessage<'_> {
         Ok(())
     }
 
+    pub(super) fn validate_pair(self, reply: TurnMessage<'_>) -> Result<()> {
+        self.validate("message")?;
+        reply.validate("text")?;
+        if self.dedupe_key.is_some() && self.dedupe_key == reply.dedupe_key {
+            return Err(memnive_core::Error::Conflict.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn save_input(
         self,
         scope_id: ScopeId,
@@ -141,6 +150,94 @@ impl Embedder for PrecomputedEmbedder {
 
     fn embed(&self, _: &[&str], _: &Cancel) -> std::result::Result<Vec<Vec<f32>>, ApiError> {
         self.result.clone()
+    }
+}
+
+// dedupe_scopes looks across the store. Keep host keys private to their scope.
+fn shared_turn_key(scope: ScopeId, key: &[u8]) -> Vec<u8> {
+    [b"psynive\0".as_slice(), scope.as_bytes(), key].concat()
+}
+
+impl Psynive {
+    pub(super) fn save_pair(
+        &self,
+        partner: &str,
+        session_id: &str,
+        utterance: TurnMessage<'_>,
+        reply: TurnMessage<'_>,
+        cancel: &Cancel,
+    ) -> Result<(InputId, InputId)> {
+        let (tx, message_id, reply_id) =
+            self.record_pair(partner, session_id, utterance, reply, cancel)?;
+        tx.commit()?;
+        Ok((message_id, reply_id))
+    }
+
+    // Leave provenance uncommitted so a shared persona can record the turn atomically.
+    pub(super) fn record_pair(
+        &self,
+        partner: &str,
+        session_id: &str,
+        utterance: TurnMessage<'_>,
+        reply: TurnMessage<'_>,
+        cancel: &Cancel,
+    ) -> Result<(rusqlite::Transaction<'_>, InputId, InputId)> {
+        let name = self.seed()?.name;
+        crate::validate_distinct_partner(partner, &name)?;
+        // A shared save writes both originals together, even if provenance later
+        // rolls back. Reject a partial retry before session() can register a new ID.
+        let shared_retry = if self.shared
+            && let Some(scope) = self.scope(partner)?
+        {
+            let (Some(u), Some(r)) = (utterance.dedupe_key, reply.dedupe_key) else {
+                return Err(Error::Invalid("dedupe_key"));
+            };
+            let keys = [u, r].map(|key| shared_turn_key(scope, key.as_bytes()));
+            let scopes = self.memory.dedupe_scopes(&keys, cancel)?;
+            let known = scopes[0].contains(&scope);
+            if known != scopes[1].contains(&scope) {
+                return Err(memnive_core::Error::Conflict.into());
+            }
+            known
+        } else {
+            false
+        };
+        let (scope, session) = self.session(partner, session_id, cancel)?;
+        let mut inputs = [
+            utterance.save_input(scope, session, partner.to_owned(), "utterance"),
+            reply.save_input(scope, session, name, "turn"),
+        ];
+        // A conflict in save_many would skip only that side. With one writer
+        // per persona, save on a known key can only match or reject it.
+        for input in &mut inputs {
+            let Some(key) = &mut input.dedupe_key else {
+                continue;
+            };
+            let known = if self.shared {
+                *key = shared_turn_key(scope, key);
+                shared_retry
+            } else {
+                self.memory.dedupe_scopes(&[key], cancel)?[0].contains(&scope)
+            };
+            if known {
+                let id = self.memory.save(input, cancel)?;
+                if self.is_forgotten(id)? {
+                    return Err(Error::Forgotten);
+                }
+            }
+        }
+        let saved = self.memory.save_many(&inputs, cancel)?;
+        let id = |outcome: &SaveManyOutcome| match outcome {
+            SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(*id),
+            SaveManyOutcome::Conflict => Err(memnive_core::Error::Conflict),
+            SaveManyOutcome::Invalid(invalid) => Err(memnive_core::Error::Invalid(*invalid)),
+        };
+        let message_id = id(&saved[0])?;
+        let reply_id = id(&saved[1])?;
+        let tx = self.record_input(message_id, partner, "partner")?;
+        self.insert_owner(&tx, reply_id, partner, "persona")?;
+        self.insert_trace(&tx, partner, session_id, message_id, utterance.occurred_at)?;
+        Ok((tx, message_id, reply_id))
     }
 }
 
@@ -420,51 +517,12 @@ impl Conversation {
         reply: TurnMessage<'_>,
         cancel: &Cancel,
     ) -> Result<bool> {
-        utterance.validate("message")?;
-        reply.validate("text")?;
-        if utterance.dedupe_key.is_some() && utterance.dedupe_key == reply.dedupe_key {
-            return Err(memnive_core::Error::Conflict.into());
-        }
+        utterance.validate_pair(reply)?;
         let sdk = self.database(false, cancel)?;
         if self.mode != Mode::Normal {
             return Ok(false);
         }
-        crate::validate_distinct_partner(&self.partner, &self.seed.name)?;
-        let (scope, session) = sdk.session(&self.partner, &self.session, cancel)?;
-        let inputs = [
-            utterance.save_input(scope, session, self.partner.clone(), "utterance"),
-            reply.save_input(scope, session, self.seed.name.clone(), "turn"),
-        ];
-        // A conflict in save_many would skip only that side. Under the exclusive
-        // memory handle, save on a known key can only match or reject it.
-        for input in &inputs {
-            if let Some(key) = &input.dedupe_key
-                && sdk.memory.dedupe_scopes(&[key], cancel)?[0].contains(&scope)
-            {
-                let id = sdk.memory.save(input, cancel)?;
-                if sdk.is_forgotten(id)? {
-                    return Err(Error::Forgotten);
-                }
-            }
-        }
-        let saved = sdk.memory.save_many(&inputs, cancel)?;
-        let id = |outcome: &SaveManyOutcome| match outcome {
-            SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(*id),
-            SaveManyOutcome::Conflict => Err(memnive_core::Error::Conflict),
-            SaveManyOutcome::Invalid(invalid) => Err(memnive_core::Error::Invalid(*invalid)),
-        };
-        let message_id = id(&saved[0])?;
-        let reply_id = id(&saved[1])?;
-        let tx = sdk.record_input(message_id, &self.partner, "partner")?;
-        sdk.insert_owner(&tx, reply_id, &self.partner, "persona")?;
-        sdk.insert_trace(
-            &tx,
-            &self.partner,
-            &self.session,
-            message_id,
-            utterance.occurred_at,
-        )?;
-        tx.commit()?;
+        sdk.save_pair(&self.partner, &self.session, utterance, reply, cancel)?;
         Ok(true)
     }
 

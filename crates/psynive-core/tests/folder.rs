@@ -148,6 +148,45 @@ fn opening_recovers_a_hot_rollback_journal() {
     assert_eq!(persona.operate(Psynive::seed).unwrap(), seed());
 }
 
+fn leave_hot_rollback_journal(dir: &std::path::Path) {
+    let path = dir.join("persona.db");
+    let journal = dir.join("persona.db-journal");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("PRAGMA journal_mode = DELETE; BEGIN IMMEDIATE; DELETE FROM persona;")
+        .unwrap();
+    db.cache_flush().unwrap();
+    let dirty = fs::read(&path).unwrap();
+    let undo = fs::read(&journal).unwrap();
+    drop(db);
+    fs::write(&path, dirty).unwrap();
+    fs::write(&journal, undo).unwrap();
+}
+
+#[test]
+fn force_delete_recovers_hot_journal_and_rejects_shared_personas() {
+    let (_root, home, sdk) = setup_persona();
+    drop(sdk);
+    let dir = home.persona_dir("aoi").unwrap();
+    leave_hot_rollback_journal(&dir);
+    Persona::delete(&home, "aoi", true).unwrap();
+    assert!(!dir.exists());
+
+    let root = tempdir().unwrap();
+    let home = Home::resolve(Some(root.path())).unwrap();
+    let dir = home.persona_dir("shared").unwrap();
+    let core = std::sync::Arc::new(Core::open(root.path().join("host.db")).unwrap());
+    let shared = SharedPersona::open(&dir, core).unwrap();
+    shared.import_seed(&seed()).unwrap();
+    drop(shared);
+    leave_hot_rollback_journal(&dir);
+
+    assert!(matches!(
+        Persona::delete(&home, "shared", true),
+        Err(Error::UnsupportedSchema { .. })
+    ));
+    assert!(dir.is_dir());
+}
+
 #[test]
 fn opening_accepts_a_clean_read_only_persona_database() {
     let (_root, home, sdk) = setup_persona();

@@ -1,6 +1,6 @@
 # MCP の残タスク
 
-実装済みの動きは [MCP の仕様](spec.md) に、設計判断と理由は [MCP の設計判断](decisions.md) の 6・7 節にある。
+実装済みの動きは [MCP の仕様](spec.md) に、設計判断と理由は [MCP の設計判断](decisions.md) の 6・7・8 節にある。
 
 ## 1. 実装済みの項目（Core・MCP サーバー）
 
@@ -13,6 +13,8 @@
 - **文脈の形**: 1 つの文（Markdown テキスト）のまま維持。
 - **複数ユーザー向けの内部層分け**: `Dispatcher` を `Server` のトランスポート・ログから分離。
 - **Hook 連携（Phase 0）**は Codex・Claude Code・Antigravity CLI に対応した。`--hook-managed` と `hook` を組み合わせ、ホストの会話ごとに文脈を注入し、Stop で発言と応答を保存する。忘却による保存停止をプロセス間で共有し、未送信分は役割別のキーと元の時刻で再送する。
+
+- **作業フォルダによらない人格**: 既定の人格（`init --default`、`default.v1.json`）と、解決の結果を返す `resolve`。Hook は、`memnive` の忘却ツールを呼んだターンも保存から外す。
 
 Core では Phase 1 として、`Conversation` の問いの埋め込みと `Learner` の知識抽出中に両 DB を閉じるようにした。発言と応答を 1 回のオープンで保存する `Conversation::commit_turn` も追加した。既存の Hook が使う個別の保存 API も引き続き使える。
 
@@ -29,5 +31,7 @@ Phase 3 では、運用者が外部のスケジューラから `psynive-ops lear
 | 項目 | 残っていること |
 | --- | --- |
 | Windows Named Pipe | `crates/psynive-worker` のローカル IPC を Windows の名前付きパイプにも対応させる（現在は Unix のみ） |
+
+`memnive` への組み込み（[MCP の設計判断](decisions.md)の 8）は、借りた DB で動く SDK、Hook と Worker、道具、文脈の量の上限、人格の Scope を守る線、人格の会話を直接選ぶ忘却まで作った。あとから足すのは、`persona.db` を含む復元、遠隔の構成（[sabit63/memnive#125](https://github.com/sabit63/memnive/issues/125)）、Codex と Antigravity CLI への対応である。
 
 将来のチャット基盤で複数ユーザーを受け持つ場合は、通信・認証層で相手ごとの `Conversation` と `Embedding` を解決して `Dispatcher` へ渡す。stdio MCP は引き続き 1 起動 1 人とする。

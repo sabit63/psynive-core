@@ -2,7 +2,7 @@ use crate::{
     BeliefScope, Cancel, Error, Home, LearningLeaseInfo, ModelsJson, Psynive, Result, Seed,
 };
 use memnive_core::{Core, Error as MemoryError, FindInput, FindRecord};
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags, ffi};
 use std::{
     collections::HashSet,
     fs, io,
@@ -226,7 +226,7 @@ impl Psynive {
                 return Err(error.into());
             }
         };
-        Self::from_connection(dir, db)
+        Self::from_connection(dir, db, None)
     }
 }
 
@@ -320,6 +320,18 @@ fn inspect_database<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) 
     url.set_query(Some("immutable=1"));
     let db = Connection::open_with_flags(url.as_str(), flags | OpenFlags::SQLITE_OPEN_URI)?;
     read(&db)
+}
+
+fn reject_shared(db: &Connection) -> Result<()> {
+    let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    // Protect the entire shared namespace, including versions this SDK cannot open.
+    if found >> 16 == crate::SHARED_VERSION >> 16 {
+        return Err(Error::UnsupportedSchema {
+            found,
+            expected: crate::STANDALONE_VERSION,
+        });
+    }
+    Ok(())
 }
 
 fn lease(db: &Connection) -> Result<Option<LearningLeaseInfo>> {
@@ -434,6 +446,7 @@ impl Persona {
         }
         let mut active_lease = None;
         let seed = inspect_database(&dir, |db| {
+            reject_shared(db)?;
             active_lease = lease(db).ok().flatten();
             let seed = seed_from(db)?;
             if !reset.is_some_and(|options| options.drop_backgrounds) {
@@ -441,6 +454,10 @@ impl Persona {
             }
             Ok(seed)
         });
+        // A shared store is never a candidate, even for damaged-folder removal.
+        if let Err(error @ Error::UnsupportedSchema { .. }) = seed {
+            return Err(error);
+        }
         let seed_name = if reset.is_some() {
             Ok(seed?.name)
         } else {
@@ -460,6 +477,23 @@ impl Persona {
     /// Force bypasses both the learning lease and the memory lock.
     pub fn delete(home: &Home, id: &str, force: bool) -> Result<DeleteReport> {
         let (dir, kind, guard) = locked_target(home, id, exclusive_lock)?;
+        // A directory in place of persona.db cannot hold a shared schema.
+        // Leave it to removal_lock so force can still remove a damaged folder.
+        if (kind.is_dir() || (kind.is_symlink() && dir.is_dir()))
+            && !dir.join("persona.db").is_dir()
+        {
+            match inspect_database(&dir, reject_shared) {
+                Ok(()) | Err(Error::SeedMissing) => {}
+                Err(Error::Sqlite(error))
+                    if error.sqlite_extended_error_code()
+                        == Some(ffi::SQLITE_READONLY_ROLLBACK) =>
+                {
+                    reject_shared(&open_database(&dir)?)?;
+                }
+                Err(Error::Sqlite(error)) if corrupt(error.sqlite_error_code()) => {}
+                Err(error) => return Err(error),
+            }
+        }
         if kind.is_dir() {
             let lock = removal_lock(&dir, force)?;
             let backup = dir.with_file_name(format!(".deleting-{}", uuid::Uuid::new_v4()));
@@ -504,13 +538,17 @@ impl Persona {
         }
         cancel.check()?;
         let db = open_database(&dir)?;
+        reject_shared(&db)?;
         let seed = seed_from(&db)?;
         if !options.force && lease(&db)?.is_some() {
             return Err(Error::Leased);
         }
         drop(db);
         let (lock, backgrounds) = if options.drop_backgrounds {
-            (removal_lock(&dir, options.force)?, Vec::new())
+            (
+                removal_lock(&dir, options.force)?.map(std::sync::Arc::new),
+                Vec::new(),
+            )
         } else {
             let sdk = Psynive::open_existing(&dir)?;
             // Recheck after acquiring memory.db in case a worker just finished preparation.
@@ -599,16 +637,16 @@ impl Psynive {
 
     fn all_backgrounds(&self, cancel: &Cancel) -> Result<Vec<NewBackground>> {
         let mut backgrounds = Vec::new();
-        for scope in self.memory.list_scopes(cancel)? {
-            let owner = if scope.name == "background" {
+        for (name, scope_id) in self.local_scopes(cancel)? {
+            let owner = if name == "background" {
                 BeliefScope::Global
-            } else if let Some(partner) = scope.name.strip_prefix("background-") {
+            } else if let Some(partner) = name.strip_prefix("background-") {
                 BeliefScope::Partner(partner.into())
             } else {
                 continue;
             };
             let mut query = FindInput {
-                scope_ids: vec![scope.id],
+                scope_ids: vec![scope_id],
                 limit: Some(100),
                 ..Default::default()
             };
@@ -620,7 +658,7 @@ impl Psynive {
                     };
                     let item = self
                         .memory
-                        .get(scope.id, attributes.input_id, cancel)?
+                        .get(scope_id, attributes.input_id, cancel)?
                         .ok_or(Error::Invalid("background"))?;
                     backgrounds.push(NewBackground {
                         scope: owner.clone(),

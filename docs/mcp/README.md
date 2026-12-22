@@ -9,6 +9,8 @@ psynive の人格を汎用エージェントに MCP で載せるサーバーと�
 | [decisions.md](decisions.md) | MCP サーバーとスキルの設計判断、採らなかった形 |
 | [tasks.md](tasks.md) | MCP にまだつないでいない応答の材料と、サーバーで決めること |
 
+`memnive` に載せた形の[構成図](architecture.svg)は、[architecture.py](architecture.py) から生成する。
+
 ## 関連する領域
 
 - 家の解決（`Home`）と会話の入口（`Conversation`）は [Core の仕様の 4](../core/spec.md#4-入口) にある。

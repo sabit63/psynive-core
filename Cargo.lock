@@ -1171,7 +1171,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "memnive-core"
 version = "0.1.2"
-source = "git+https://github.com/sabit63/memnive-core?rev=fbe821597c1f3cd8a06df9f584ef9ae9efe3d19b#fbe821597c1f3cd8a06df9f584ef9ae9efe3d19b"
+source = "git+https://github.com/sabit63/memnive-core?rev=ec29c12088feb50ed3eb227e578f0a355be5aa39#ec29c12088feb50ed3eb227e578f0a355be5aa39"
 dependencies = [
  "base64",
  "chrono",
@@ -1196,7 +1196,7 @@ dependencies = [
 [[package]]
 name = "memnive-ipadic"
 version = "0.1.2"
-source = "git+https://github.com/sabit63/memnive-core?rev=fbe821597c1f3cd8a06df9f584ef9ae9efe3d19b#fbe821597c1f3cd8a06df9f584ef9ae9efe3d19b"
+source = "git+https://github.com/sabit63/memnive-core?rev=ec29c12088feb50ed3eb227e578f0a355be5aa39#ec29c12088feb50ed3eb227e578f0a355be5aa39"
 dependencies = [
  "flate2",
  "lindera-dictionary",

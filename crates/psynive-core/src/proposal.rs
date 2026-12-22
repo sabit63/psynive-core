@@ -174,7 +174,7 @@ impl Psynive {
     /// error if the transaction fails.
     pub fn apply_proposal(&self, proposal: &Proposal) -> Result<ApplyOutcome> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let outcome = self.apply_in_transaction(&tx, proposal)?;
+        let outcome = self.apply_in_transaction(&tx, proposal, None)?;
         match outcome {
             ApplyOutcome::Applied { .. } => tx.commit()?,
             ApplyOutcome::Rejected(_) => tx.rollback()?,
@@ -186,6 +186,7 @@ impl Psynive {
         &self,
         tx: &rusqlite::Connection,
         proposal: &Proposal,
+        piece: Option<crate::reflection::Piece>,
     ) -> Result<ApplyOutcome> {
         use ApplyOutcome::Rejected;
         let proposal_id = proposal.id.0.as_bytes();
@@ -212,7 +213,13 @@ impl Psynive {
         let mut lookup = tx.prepare(
             "SELECT partner_id, reviewed_at IS NOT NULL FROM experience_trace WHERE trace_id = ?",
         )?;
-        for id in &proposal.reviewed_trace_ids {
+        // A partial piece is a valid target for evidence but does not yet
+        // belong in the event's list of completed reviews.
+        let targets = match &piece {
+            Some(part) => std::slice::from_ref(&part.trace),
+            None => &proposal.reviewed_trace_ids[..],
+        };
+        for id in targets {
             if !seen.insert(*id) {
                 return Ok(Rejected(Rejection::DuplicateReviewTrace));
             }
@@ -492,6 +499,16 @@ impl Psynive {
             [],
             |r| r.get(0),
         )?;
+        if let Some(part) = piece {
+            let updated = tx.execute(
+                "UPDATE shared_turn SET read_bytes = ? WHERE read_bytes = ? AND text_state = 'present'
+                 AND utterance_id = (SELECT input_id FROM experience_trace WHERE trace_id = ?)",
+                params![part.end as i64, part.start as i64, part.trace.0],
+            )?;
+            if updated != 1 {
+                return Ok(Rejected(Rejection::StaleMaterial));
+            }
+        }
         let mut mark =
             tx.prepare("UPDATE experience_trace SET reviewed_at = ? WHERE trace_id = ?")?;
         for id in &proposal.reviewed_trace_ids {

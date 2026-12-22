@@ -25,7 +25,7 @@ pub(super) const SAID_MESSAGES: &str = "
     SELECT l.pos, t.input_id FROM ledgers l
     CROSS JOIN belief_trace b ON b.belief_id = l.belief_id
     CROSS JOIN experience_trace t ON t.trace_id = b.trace_id
-    WHERE t.partner_id = ?2
+    WHERE t.partner_id = ?2 AND t.session_id IS NOT ?3
       AND EXISTS (SELECT 1 FROM recorded_input r WHERE r.input_id = t.input_id AND r.partner_id = ?2)
       AND NOT EXISTS (SELECT 1 FROM forgotten_input f WHERE f.input_id = t.input_id)
     ORDER BY l.pos, t.occurred_at DESC, t.trace_id DESC";
@@ -211,72 +211,72 @@ pub(super) fn message(memory: Memory) -> Result<Message> {
     })
 }
 
+fn belief_chars(belief: &ContextBelief) -> usize {
+    belief.statement.chars().count()
+        + belief
+            .said
+            .iter()
+            .map(|m| m.text.chars().count())
+            .sum::<usize>()
+}
+
 impl TurnContext {
     fn apply_belief_budget(
         &mut self,
         mut remaining: usize,
         fixed_count: usize,
         last_support: &HashMap<BeliefId, i64>,
-        active_exception_of: &HashMap<BeliefId, BeliefId>,
+        mut measure: impl FnMut(&ContextBelief) -> usize,
     ) {
-        let mut candidates = Vec::new();
-        for (index, belief) in self.beliefs.iter().enumerate() {
-            let size = belief.statement.chars().count()
-                + belief
-                    .said
-                    .iter()
-                    .map(|m| m.text.chars().count())
-                    .sum::<usize>();
-            if index < fixed_count {
-                remaining = remaining.saturating_sub(size);
-            } else {
-                candidates.push((belief.id, size));
-            }
-        }
-        if candidates.iter().map(|(_, size)| size).sum::<usize>() <= remaining {
+        let beliefs = &self.beliefs[fixed_count..];
+        let mut candidates: Vec<_> = beliefs.iter().map(|b| (b.id, measure(b))).collect();
+        if candidates
+            .iter()
+            .try_fold(remaining, |left, (_, size)| left.checked_sub(*size))
+            .is_some()
+        {
             return;
         }
         candidates.sort_unstable_by_key(|(id, _)| (Reverse(last_support.get(id)), id.0));
         let mut pending: HashMap<_, _> = candidates.iter().copied().collect();
         let mut exceptions = HashMap::<_, Vec<_>>::new();
-        for &(id, _) in &candidates {
-            if let Some(&rule) = active_exception_of.get(&id) {
-                exceptions.entry(rule).or_default().push(id);
+        for belief in beliefs {
+            if let Some(rule) = belief.exception_of {
+                exceptions.entry(rule).or_default().push(belief.id);
             }
         }
         // Each exception has one earlier rule, so a group visits each ID at most once.
         let mut group = Vec::new();
-        for (id, _) in candidates {
+        'candidate: for (id, _) in candidates {
             if !pending.contains_key(&id) {
                 continue;
             }
             group.clear();
             group.push(id);
-            let mut total = 0;
+            let mut left = remaining;
             let mut index = 0;
             while let Some(&member) = group.get(index) {
-                total += pending[&member];
-                if total > remaining {
-                    break;
-                }
+                let Some(next) = left.checked_sub(pending[&member]) else {
+                    continue 'candidate;
+                };
+                left = next;
                 if let Some(children) = exceptions.get(&member) {
                     group.extend(children.iter().filter(|id| pending.contains_key(id)));
                 }
                 index += 1;
             }
-            if total <= remaining {
-                remaining -= total;
-                for member in &group {
-                    pending.remove(member);
-                }
+            remaining = left;
+            for member in &group {
+                pending.remove(member);
             }
         }
         // The view lists budget candidates in ID order.
-        self.beliefs.retain(|b| {
+        self.beliefs.retain_mut(|b| {
             if pending.contains_key(&b.id) {
                 self.omitted.push(b.id);
                 return false;
             }
+            b.exception_of = b.exception_of.filter(|rule| !pending.contains_key(rule));
             true
         });
     }
@@ -312,6 +312,25 @@ impl Psynive {
         cancel: &Cancel,
         select: impl FnOnce(&[Message]) -> EarlierSelection<T>,
     ) -> Result<(TurnContext, T)> {
+        self.prepare_context(input, embedding, cancel, |context| {
+            let budget = input.belief_budget.map(|limit| {
+                let fixed = context.beliefs.iter().map(belief_chars).sum::<usize>();
+                (limit.saturating_sub(fixed), belief_chars)
+            });
+            (select(&context.earlier), budget)
+        })
+    }
+
+    pub(super) fn prepare_context<T, F>(
+        &self,
+        input: &TurnContextInput,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+        select: impl FnOnce(&TurnContext) -> (EarlierSelection<T>, Option<(usize, F)>),
+    ) -> Result<(TurnContext, T)>
+    where
+        F: FnMut(&ContextBelief) -> usize,
+    {
         let persona = self.seed()?.into_persona(self, |v| ContextValue {
             statement: v.statement,
             rigidity: v.rigidity,
@@ -322,13 +341,12 @@ impl Psynive {
         let open = self.open_beliefs(&input.partner_id)?;
         let mut withheld = Vec::new();
         let mut replaced = Vec::new();
-        let mut beliefs = Vec::new();
-        // Fixed seeds come first in import order and stay at the front of the view.
-        let mut fixed_count = 0;
+        let mut fixed_beliefs = Vec::new();
+        let mut candidates = Vec::new();
         for b in open.beliefs {
             let fixed = b.is_seed && !b.revisable;
-            if fixed {
-                fixed_count += 1;
+            let beliefs = if fixed {
+                &mut fixed_beliefs
             } else {
                 if !matches!(b.status, BeliefStatus::Active | BeliefStatus::Contested) {
                     continue;
@@ -341,7 +359,8 @@ impl Psynive {
                     replaced.push(b.id);
                     continue;
                 }
-            }
+                &mut candidates
+            };
             beliefs.push(ContextBelief {
                 scope: b.scope,
                 id: b.id,
@@ -366,7 +385,7 @@ impl Psynive {
             traits: persona.traits,
             values: persona.values,
             voice: persona.voice,
-            beliefs,
+            beliefs: fixed_beliefs,
             replaced,
             withheld,
             omitted: Vec::new(),
@@ -388,27 +407,25 @@ impl Psynive {
                 cancel,
             )?;
         }
-        let output = if let Some(scope_id) = scopes.conversation {
-            context.recent = self.recent_messages(scope_id, input, cancel)?;
+        if let Some(scope_id) = scopes.conversation {
+            if !self.shared {
+                context.recent = self.recent_messages(scope_id, input, cancel)?;
+            }
             context.earlier =
                 self.earlier_messages(scope_id, &input.partner_id, &input.session_id, cancel)?;
-            let selection = select(&context.earlier);
-            context
-                .earlier
-                .retain(|m| selection.included.contains(&m.input_id));
+        }
+        let (selection, budget) = select(&context);
+        context
+            .earlier
+            .retain(|m| selection.included.contains(&m.input_id));
+        if let Some(scope_id) = scopes.conversation {
             let included: HashSet<_> = context
                 .recent
                 .iter()
                 .chain(&context.earlier)
                 .map(|m| m.input_id)
                 .collect();
-            self.said_messages(
-                scope_id,
-                &input.partner_id,
-                &mut context.beliefs[fixed_count..],
-                &included,
-                cancel,
-            )?;
+            self.said_messages(scope_id, input, &mut candidates, &included, cancel)?;
             if has_query {
                 (context.memories, context.semantic) = self.matching_messages(
                     scope_id,
@@ -418,19 +435,10 @@ impl Psynive {
                     cancel,
                 )?;
             }
-            selection.output
-        } else {
-            select(&[]).output
-        };
-        cancel.check()?;
-        if let Some(budget) = input.belief_budget {
-            context.apply_belief_budget(
-                budget,
-                fixed_count,
-                &open.last_support,
-                &open.active_exception_of,
-            );
         }
+        cancel.check()?;
+        let fixed_count = context.beliefs.len();
+        context.beliefs.extend(candidates);
         if !open.active_exception_of.is_empty() {
             let visible: HashSet<_> = context.beliefs.iter().map(|b| b.id).collect();
             for belief in &mut context.beliefs {
@@ -441,7 +449,10 @@ impl Psynive {
                     .filter(|rule| visible.contains(rule));
             }
         }
-        Ok((context, output))
+        if let Some((remaining, measure)) = budget {
+            context.apply_belief_budget(remaining, fixed_count, &open.last_support, measure);
+        }
+        Ok((context, selection.output))
     }
 
     pub(super) fn background_scopes(
@@ -571,8 +582,18 @@ impl Psynive {
     }
 
     fn note_messages(&self, scope_id: ScopeId, cancel: &Cancel) -> Result<Vec<Message>> {
-        let mut position = None;
         let mut notes = Vec::new();
+        self.for_each_note(scope_id, cancel, |note| notes.push(note))?;
+        Ok(notes)
+    }
+
+    pub(super) fn for_each_note(
+        &self,
+        scope_id: ScopeId,
+        cancel: &Cancel,
+        mut visit: impl FnMut(Message),
+    ) -> Result<()> {
+        let mut position = None;
         loop {
             let page = self
                 .memory
@@ -585,7 +606,7 @@ impl Psynive {
             let forgotten = self.forgotten_inputs(&ids)?;
             for memory in page.memories {
                 if !forgotten.contains(&memory.attributes.input_id) {
-                    notes.push(Message {
+                    visit(Message {
                         input_id: memory.attributes.input_id,
                         speaker: memory.attributes.speaker.unwrap_or_default(),
                         text: memory.body,
@@ -601,7 +622,7 @@ impl Psynive {
                 break;
             }
         }
-        Ok(notes)
+        Ok(())
     }
 
     fn recent_messages(
@@ -613,8 +634,11 @@ impl Psynive {
         let anchor = self
             .db
             .query_row(
-                "SELECT input_id FROM experience_trace WHERE partner_id = ? AND session_id = ?
+                &format!(
+                    "SELECT input_id FROM {} WHERE partner_id = ? AND session_id = ?
                  ORDER BY occurred_at DESC, trace_id DESC LIMIT 1",
+                    self.text_traces()
+                ),
                 [&input.partner_id, &input.session_id],
                 |row| row.get(0),
             )
@@ -653,7 +677,7 @@ impl Psynive {
     fn said_messages(
         &self,
         scope_id: ScopeId,
-        partner_id: &str,
+        input: &TurnContextInput,
         beliefs: &mut [ContextBelief],
         included: &HashSet<InputId>,
         cancel: &Cancel,
@@ -664,7 +688,9 @@ impl Psynive {
         }
         let ids: Vec<_> = beliefs.iter().map(|b| b.id).collect();
         let mut statement = self.db.prepare_cached(SAID_MESSAGES)?;
-        let mut rows = statement.query((serde_json::to_string(&ids)?, partner_id))?;
+        let excluded = self.shared.then_some(&input.session_id);
+        let mut rows =
+            statement.query((serde_json::to_string(&ids)?, &input.partner_id, excluded))?;
         let mut selected = vec![Vec::new(); beliefs.len()];
         while let Some(row) = rows.next()? {
             let said = &mut selected[row.get::<_, u32>(0)? as usize];
@@ -705,11 +731,13 @@ impl Psynive {
         embedding: Option<Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<(Vec<Message>, SemanticSearch)> {
+        // The current session is dropped after the search, so look past its hits.
+        let limit = if self.shared { 100 } else { 20 };
         let output = self.memory.search(
             &originals_search(
                 vec![scope_id],
                 &input.query,
-                Some(20),
+                Some(limit),
                 input
                     .min_similarity
                     .or_else(|| embedding.and_then(|e| e.min_similarity)),
@@ -717,11 +745,21 @@ impl Psynive {
             embedding.map(|e| e.embedder),
             cancel,
         )?;
+        // Replies have no trace, but both sides carry the stored conversation ID.
+        let excluded = if self.shared {
+            self.stored_conversation(&input.partner_id, &input.session_id)?
+        } else {
+            None
+        };
         let ids: Vec<_> = output
             .hits
             .into_iter()
             .filter_map(|hit| match hit.record {
-                SearchRecord::Memory { attributes, .. } => Some(attributes.input_id),
+                SearchRecord::Memory { attributes, .. }
+                    if excluded.is_none() || attributes.conversation_id != excluded =>
+                {
+                    Some(attributes.input_id)
+                }
                 _ => None,
             })
             .collect();
