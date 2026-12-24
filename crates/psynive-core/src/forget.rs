@@ -1,6 +1,7 @@
 use crate::{BeliefId, Cancel, Error, InputId, Psynive, Result, TraceId, history::ForgetCounts};
 use memnive_core::ScopeId;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,63 @@ pub struct ForgetCheck {
     note_inputs: Vec<InputId>,
     read_links: HashSet<(BeliefId, TraceId)>,
     value_links: HashSet<(String, i64)>,
+}
+
+impl ForgetCheck {
+    /// Stable SHA-256 digest of the deletion plan, independent of selection and set order.
+    ///
+    /// Bind this digest and the persona and partner identities into the host's confirmation
+    /// MAC. Recompute the preview, verify the MAC, then pass that preview's check to
+    /// [Psynive::forget_execute_checked] to detect changes during confirmation.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        // A new plan field must also be considered for the confirmation digest.
+        let Self {
+            inputs,
+            note_inputs,
+            traces,
+            beliefs,
+            belief_links,
+            read_links,
+            value_links,
+        } = self;
+        let mut hash = Sha256::new();
+        hash.update(b"psynive/forget-check/v1\0");
+        // forget_plan sorts the four ID lists. Encode each field in a fixed order
+        // with u64 counts, raw UUIDs and big-endian integers, independent of usize.
+        for ids in [inputs, note_inputs] {
+            hash.update((ids.len() as u64).to_be_bytes());
+            for id in ids {
+                hash.update(id.as_bytes());
+            }
+        }
+        hash.update((traces.len() as u64).to_be_bytes());
+        for id in traces {
+            hash.update(id.0.to_be_bytes());
+        }
+        hash.update((beliefs.len() as u64).to_be_bytes());
+        for id in beliefs {
+            hash.update(id.0.to_be_bytes());
+        }
+        for links in [belief_links, read_links] {
+            let mut pairs: Vec<_> = links.iter().map(|(b, t)| (b.0, t.0)).collect();
+            pairs.sort_unstable();
+            hash.update((pairs.len() as u64).to_be_bytes());
+            for (belief, trace) in pairs {
+                hash.update(belief.to_be_bytes());
+                hash.update(trace.to_be_bytes());
+            }
+        }
+        let mut values: Vec<_> = value_links.iter().collect();
+        values.sort_unstable();
+        hash.update((values.len() as u64).to_be_bytes());
+        for (value, trace) in values {
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value.as_bytes());
+            hash.update(trace.to_be_bytes());
+        }
+        hash.finalize().into()
+    }
 }
 
 pub(crate) const UNCLEANED_INPUTS: &str =
@@ -523,4 +581,27 @@ impl Psynive {
         tx.commit()?;
         Ok(())
     }
+}
+
+#[test]
+fn forget_digest_v1_covers_all_fields_in_canonical_order() {
+    let a = InputId::from_bytes([1; 16]);
+    let b = InputId::from_bytes([2; 16]);
+    let check = ForgetCheck {
+        inputs: vec![a, b],
+        note_inputs: vec![b],
+        traces: vec![TraceId(3)],
+        beliefs: vec![BeliefId(4)],
+        belief_links: HashSet::from([(BeliefId(4), TraceId(5)), (BeliefId(4), TraceId(3))]),
+        read_links: HashSet::from([(BeliefId(8), TraceId(9)), (BeliefId(6), TraceId(7))]),
+        value_links: HashSet::from([("心".into(), 7), ("a".into(), 3)]),
+    };
+    assert_eq!(
+        check.digest(),
+        [
+            0x60, 0x2c, 0x35, 0x11, 0xc2, 0xb1, 0xfe, 0xd3, 0x7f, 0x95, 0x9b, 0x74, 0x8a, 0xeb,
+            0xbe, 0x42, 0x3f, 0xfd, 0xce, 0x86, 0x1d, 0x54, 0x7e, 0x15, 0xf8, 0xcb, 0x07, 0x1e,
+            0x2f, 0x70, 0xc2, 0xab
+        ]
+    );
 }

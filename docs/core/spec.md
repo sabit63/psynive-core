@@ -4,7 +4,7 @@
 対象は、`crates/psynive-core/src/` の Rust SDK と、[内省とまとめの指示文・返答スキーマ](../../crates/psynive-core/prompts/)である。
 
 - 設計の理由は[Core の設計判断](decisions.md)に、測った結果は[測った結果](experiments.md)にある。
-- 運用のコマンドは[運用の仕様](../operation/spec.md)に、MCP サーバーは[MCP の仕様](../mcp/spec.md)にある。
+- 運用のコマンドは[運用の仕様](../operation/spec.md)にある。
 
 ## 目次
 
@@ -45,7 +45,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - **作業をまたぐ範囲。** 同じ相手との会話は、どの作業フォルダのものも、同じ経験として扱う。会話に、作業や場の区別はない。ホストの AI が外の記憶を読んでも、SDK はそれを取り込まない（[Core の設計判断](decisions.md)の 1）。
 - **版は、2 種類ある。** `persona.db` のスキーマは版 1 である。`Psynive::open` は、`user_version` が 0 でユーザーの表がない DB を版 1 で初期化する。以前の版 1 では、必要に応じて `recorded_input.speaker` を `owner` に改名し、`forgotten_input.memory_cleaned`（既定 0）、入力拒否の表（`reflection_input_rejected`、`reflection_probe`）、不足した索引を補う。既存の DB は版 1 だけを開き、それ以外は `Error::UnsupportedSchema` を返す。人格の状態の版は、`state_version` である。
 - **人格の DB の設定。** `Psynive::open` は `persona.db` が WAL モードでないときだけ `PRAGMA journal_mode = WAL` を実行し、接続ごとに待ち時間（`busy_timeout`）5 秒、問い合わせ計画の安定化（QPSG）、`synchronous = FULL`、`foreign_keys = ON`、`secure_delete = ON` を設定する。新しく作る表はすべて `STRICT` とし、複合主キーまたは整数以外の主キーを持つ表には `WITHOUT ROWID` も付ける。既存の版 1 の表は、このために作り直さない。
-- **識別子。** 人格の `persona_id` は `[a-z0-9][a-z0-9_-]{0,39}` に限る。形が違えば `Error::Invalid("persona_id")` を返す。`Seed.name` は人格の ID とは別で、同じ名前の人格を別の ID で作れる。相手の `partner_id` と、会話の `session_id` は、英小文字、数字、`_`、`-` の 1〜40 字である。会話は、相手と会話の ID の組で区別する。原文は `InputId` で指す。`TraceId` と `BeliefId` は、人格の DB ごとの整数である。削除後も、使い回さない。相手の ID が人格の名前と同じなら、発言も応答も保存せず、`Error::Invalid("partner_id")` を返す。原文は話し手を名前で持ち、その名前のまま、応答用の文脈と MCP サーバーに渡る。同じ名前だと、だれの発言かを区別できないためである。内省には、話し手を相手か人格かで渡す（5.9）。
+- **識別子。** 人格の `persona_id` は `[a-z0-9][a-z0-9_-]{0,39}` に限る。形が違えば `Error::Invalid("persona_id")` を返す。`Seed.name` は人格の ID とは別で、同じ名前の人格を別の ID で作れる。相手の `partner_id` と、会話の `session_id` は、英小文字、数字、`_`、`-` の 1〜40 字である。会話は、相手と会話の ID の組で区別する。原文は `InputId` で指す。`TraceId` と `BeliefId` は、人格の DB ごとの整数である。削除後も、使い回さない。相手の ID が人格の名前と同じなら、発言も応答も保存せず、`Error::Invalid("partner_id")` を返す。原文は話し手を名前で持ち、その名前のまま、応答用の文脈に入る。同じ名前だと、だれの発言かを区別できないためである。内省には、話し手を相手か人格かで渡す（5.9）。
 - **時刻。** 発言と覚え書きの `occurred_at` は、ホストが渡す。背景の `occurred_at` は、任意である。作成や処理の時刻は、SDK が DB の時計で記録する。単位は、UTC の Unix ミリ秒である。
 - **モデルの呼出しは、拡張である。** ホストは、用途ごとにモデルと有効・無効を指定できる（5.8.1）。応答の生成は、ホストが担う。
 
@@ -101,26 +101,25 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 ## 4. 入口
 
-家を扱う `Home` と、人格を扱う 4 つの入口がある。MCP サーバー、運用の道具、ホストの独自の道具は、どれも同じ入口を使う。
+家を扱う `Home` と、人格を扱う 3 つの入口がある。
 
 | 入口 | 受け持つもの | DB |
 |---|---|---|
 | `Home` | 家の解決、人格のパスと一覧（`PersonaEntry`） | 一覧で Seed を読む。`memory.db` の排他は取らない |
-| `Conversation` | 1 つの人格の、1 人の相手との、1 つの会話。忘却の確認の途中の状態を持つ | 操作のたびに開いて閉じる |
 | `Persona` | 1 つの人格のフォルダ。作成、削除、リセット、学び、`Psynive` の操作 | 操作のたびに開いて閉じる |
 | `Psynive` | 人格全体を扱う、信頼されたホストの入口 | 開いているあいだ、`memory.db` を排他で持つ |
 | `SharedPersona` | ホストの DB を借りる人格。会話の保存と読取り、学び、忘却、片づけ | `persona.db` を開く。記憶の DB はホストが開いたまま持つ |
 
-相手の識別はホストが担い、記憶を引く AI に相手の ID を自由に選ばせない。応答のために読むのは、その相手に渡せる材料に限る。`Conversation` は、開いたときの相手の材料だけを読み、運用の操作を持たない。学びや点検では相手をまたぐ材料も扱う。そこで得た材料を応答に使わない。
+相手の識別はホストが担い、記憶を引く AI に相手の ID を自由に選ばせない。応答のために読むのは、その相手に渡せる材料に限る。学びや点検では相手をまたぐ材料も扱う。そこで得た材料を応答に使わない。
 
 公開する型は [lib.rs](../../crates/psynive-core/src/lib.rs) にまとめている。`Result<T>` の失敗は `Error` である。`Invalid` は不正な欄、`Memory`、`Sqlite`、`Json`、`Io` は元のエラーを持つ。`is_in_use()` が真なのは `Memory(memnive_core::Error::InUse)` だけで、学びの実行権を取れない `Leased` や確定待ちを打ち切った `CommitInUse` とは区別する。提案や人の操作の却下は、各操作の戻り値で理由を返す。
 
 ### 人格のフォルダ
 
-`Persona`、`Conversation`、運用の CLI は、家と人格の ID で指す。低い層の `Psynive::open(dir)` はパスを受ける。人格は `<home>/personas/<id>/` に置く。フォルダ名だけが ID である。
+`Persona` と運用の CLI は、家と人格の ID で指す。低い層の `Psynive::open(dir)` はパスを受ける。人格は `<home>/personas/<id>/` に置く。フォルダ名だけが ID である。
 
 - `Home::resolve` は、明示のパス、環境変数 `PSYNIVE_HOME`、利用者のホームの `.psynive` の順で家を決める。選んだ値が空か、利用者のホームが必要なときに求められなければ失敗する。相対パスは、そのときの作業フォルダを基に絶対パスにする。作業フォルダを家の代わりにはしない。
-- `Home::dir` は家を、`Home::persona_dir` は ID に対応するフォルダを返す。どちらもフォルダを作らない。`Persona::dir` と `Conversation::dir` は人格のフォルダを返す。
+- `Home::dir` は家を、`Home::persona_dir` は ID に対応するフォルダを返す。どちらもフォルダを作らない。`Persona::dir` は人格のフォルダを返す。
 - `Home::list` は `personas/` 直下の、ID の形に合う名前だけを昇順で返す。各項目は ID と、Seed の名前か読めない理由を持つ。`memory.db` の排他は取らない。家や `personas/` がなければ、何も作らずに空を返す。
 
 | 用途 | `Persona` の入口 | すること |
@@ -136,63 +135,15 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 - `force` が偽の `delete` と `reset` は、内省・まとめ・埋め込みのリースに加え、`memory.db` の排他を取って共通・全相手の背景の知識抽出リースも調べる。有効なものがあれば `Error::Leased` を返す。背景を消す場合も同じである。
 - `create` は、`<home>/personas/` の中の仮のフォルダに背景と Seed をこの順に取り込み、2 つの DB を閉じてから、名前を変えて公開する。失敗と取消しでは、その ID で公開しない。残った仮のフォルダは ID の形に合わないので、Seed があっても一覧に出ず、ID でも開けない。Unix では、家、`personas/`、仮のフォルダを 0700 で作る。既にあるフォルダの権限は変えない。
-- `operate` と会話の各操作で 2 つの DB を開く間は `personas/.<id>.lock` の共有ロックを取る。`create` の公開、`delete` の退避、`reset` の入れ替えには排他ロックを取る。ロックファイルは人格の削除後も残り、`Home::list` には出ない。また、既存の人格を開く経路は欠けたフォルダや DB を自動作成しない。
-- 人格のフォルダがなければ `PersonaMissing` を返す。フォルダがあっても、`Persona::open` と `Conversation::open` は `persona.db` か Seed がなければ、`operate` は `persona.db` がなければ、何も作らずに `SeedMissing` を返す。打ち間違えた ID で、新しい人格を作らないためである。`Psynive::open` は、なければ作る。
-- `Persona::open`、`Conversation::open`、`Home::list` が使う `read_seed` は、既存の `persona.db` を読み書き可能な形（`SQLITE_OPEN_READ_WRITE`）で開き、すぐに `PRAGMA query_only = ON` を設定する。これにより、強制終了で残ったロールバックジャーナルから SQLite が最初の読み出し時に復旧できる。一覧を読むだけの `Home::list`（`psynive-ops ls`）でも、この復旧で DB に書き込むことがある。開くときに `SQLITE_CANTOPEN` または `SQLITE_READONLY` になれば、読み取り専用で開き直す。復旧には書き込み権限が要る。
-- `open`、`operate`、`Conversation::open` と会話の各操作は、`memory.db` が中身のあるファイルでなければ（ないか、空か、フォルダなど）、作らずに `MemoryMissing` を返す。両方がなければ `SeedMissing` が先である。作り直すと、`persona.db` の痕跡が指す原文のない記憶で、会話と学びが続き、欠けに気づけない。あとで元の `memory.db` を戻すと、その間の会話が失われる。
+- `operate` で 2 つの DB を開く間は `personas/.<id>.lock` の共有ロックを取る。`create` の公開、`delete` の退避、`reset` の入れ替えには排他ロックを取る。ロックファイルは人格の削除後も残り、`Home::list` には出ない。また、既存の人格を開く経路は欠けたフォルダや DB を自動作成しない。
+- 人格のフォルダがなければ `PersonaMissing` を返す。フォルダがあっても、`Persona::open` は `persona.db` か Seed がなければ、`operate` は `persona.db` がなければ、何も作らずに `SeedMissing` を返す。打ち間違えた ID で、新しい人格を作らないためである。`Psynive::open` は、なければ作る。
+- `Persona::open`、`Home::list` が使う `read_seed` は、既存の `persona.db` を読み書き可能な形（`SQLITE_OPEN_READ_WRITE`）で開き、すぐに `PRAGMA query_only = ON` を設定する。これにより、強制終了で残ったロールバックジャーナルから SQLite が最初の読み出し時に復旧できる。一覧を読むだけの `Home::list`（`psynive-ops ls`）でも、この復旧で DB に書き込むことがある。開くときに `SQLITE_CANTOPEN` または `SQLITE_READONLY` になれば、読み取り専用で開き直す。復旧には書き込み権限が要る。
+- `Persona::open` と `operate` は、`memory.db` が中身のあるファイルでなければ（ないか、空か、フォルダなど）、作らずに `MemoryMissing` を返す。両方がなければ `SeedMissing` が先である。作り直すと、`persona.db` の痕跡が指す原文のない記憶で、会話と学びが続き、欠けに気づけない。あとで元の `memory.db` を戻すと、その間の会話が失われる。
 - `learner` は、ファイルか節がないとき、節が `null` か `enabled` が偽のときは、キーを引かずに `None` を返す。ファイル全体の書式とキーの重複は先に調べる（5.8.1）。キーは、ホストが渡す関数で引く。`Learner::step` は 1 回分を進める。内省・まとめ（5.9）と背景の知識抽出（5.8.2）の生成中も、Vector の学習（5.8.1）で保存用の埋め込みを呼び出す間も、両 DB を閉じる。仕事がなければ `LearnStep::Idle` を返す。知識では、`vector` の節も読み、背景の埋め込みを組む。その節が未設定か無効か、背景を許していなければ、埋め込みなしで進む。組み立てに失敗すれば、その失敗を `warning` に持つ。どちらでも、Entity の同一性の判断を省く（5.8.2）。
 
-### 相手との会話の入口
+### ホストの役割
 
-`Conversation::open(&home, persona_id, partner_id, session_id)` は、人格と相手と会話の ID を検査し、Seed を読む。操作のたびに DB を開いて閉じる。開くたびに、フォルダの Seed が開いたときと同じかを確かめ、違えば `SeedMismatch` を返す。最初の操作と、忘却の操作では、その相手の忘却の後片付け（5.10）をする。時刻は、ホストが UTC の Unix ミリ秒で渡す。
-
-| 入口 | すること |
-|---|---|
-| `seed` | 開いたときの `Seed` を参照する |
-| `load_embedding` | Seed を照合し、`models.json` の `vector` 節から任意の `HttpEmbedding` を組み立てる（`memory.db` の排他は取らない。ファイル不在、`null`、`enabled: false` は `None`） |
-| `set_belief_budget` | `turn` 系と `prepare_context` 系で渡す文字予算を設定する（既定は `None`） |
-| `turn` | 相手の発言を保存し、`Turn` にそれを問いにした `context`（`TurnContext`）と保存したか（`saved`）を返す。文字予算は設定値を使い、類似度の下限と `Embedding` は渡さない |
-| `turn_with_dedupe_key` | `turn` と同じ処理に、任意の重複防止のキーを渡せる。発言の保存後に文脈の取得に失敗しても、同じキー（`dedupe_key`）、発言（`message`）、時刻（`now`）で再試行すれば発言と痕跡は重複しない。同じキーで発言か時刻を変えると、記憶の側が `Conflict` を返す |
-| `turn_with_options` | `turn_with_dedupe_key` に、任意の `Embedding` も渡せる |
-| `turn_with_selection` | `turn_with_options` に、前の会話から原文を選ぶ `select` も渡せる。`Turn` と `select` の出力を返す（5.6） |
-| `prepare_context` | 新しいターンを始め、相手の発言を保存せずに、設定した文字予算と任意の `Embedding` で `TurnContext` だけを返す |
-| `prepare_context_with_selection` | `prepare_context` にも同じ `select` を渡せる。`TurnContext` と `select` の出力を返す（5.6） |
-| `commit_turn` | 発言と応答をそれぞれ `TurnMessage`（本文、時刻、任意の `dedupe_key`）で受ける。両方を検証し、各 DB を 1 回だけ開いて保存する。保存停止中は書き込まずに偽を返す |
-| `record_utterance` | 保存の停止を解除せず、相手の発言だけを任意の `dedupe_key` 付きで保存し、保存したかを返す |
-| `reply`、`reply_with_dedupe_key` | 人格の応答を任意の `dedupe_key` 付きで保存し、保存したかを返す。発言と応答は同じ相手の Scope を共有するため、別のキーを渡す。同じキーで本文か時刻を変えると `Conflict` を返す |
-| `search_memories` | `MemorySearch` と任意の `Embedding` で、その相手に渡せる原文を一致の順に引く（`query` の空白や範囲外の `min_similarity` は `Invalid`） |
-| `find_memories`、`find_memories_more` | `MemoryFind` で一致する原文を新しい順に引く。SDK の cursor をハンドル内の不透明な UUID に包んで返し、同じ条件の再試行では同じ UUID を返す。忘却の実行成功時に控えを消し、`CursorExpired` は `Invalid("cursor")` に写す |
-| `memory_context` | その相手の会話の原文と前後（各 0〜50。超えれば `Invalid("window")`）を会話の順に読む |
-| `search_knowledge` | `KnowledgeSearch` と任意の `Embedding` で、共通とその相手の背景から作った知識グラフの Claim を引く |
-| `remember` | 覚え書きを追記する。その相手の最新の覚え書きと同じ文なら、保存しない |
-| `forget_search`、`forget_search_more` | 忘却の候補を探し（`find_forget_candidates`）、示した候補を覚える |
-| `forget_preview` | 示した候補に限り、`Confirmation`（下見、対象の候補、確認札）を返す |
-| `forget_execute` | 確認札を照らし合わせ、下見と一致するときだけ消す（`forget_execute_checked`） |
-| `forget_cancel` | 忘却を取りやめる。取りやめる忘却があったかを返す |
-| `begin_search`、`begin_preview` | 引数を読む前に保存を止める。`begin_preview` だけが以前の札も消す |
-| `finish_forgetting` | 引数を読めなかったときにも、Seed を照合して後片付けをする。保存の状態や札は変えない |
-
-下見の直前に、選んだ ID がすでに忘却されていないかを確かめる。1 件でも忘却されていれば、該当する候補をすべて会話の控えから外し、抜粋も確認札も渡さずに `Error::Forgotten` を返す。
-
-**意味の検索。** `turn_with_options`、`prepare_context`、`search_memories`、`search_knowledge` は入力と Seed を確かめ、相手に見える検索対象のうち `materials` で許された会話か背景の Scope があるときだけ、両 DB を閉じて問いを埋め込む。開き直すときに競合したら、埋め込みの結果を保持したまま最大 500 ミリ秒間、DB を開く操作だけを再試行する。開き直して Seed と対象を確かめ、語の一致と意味の検索に使う。埋め込みの失敗時も取消しを除いて語の一致で検索する。
-
-`turn_with_options` は発言を保存する前に埋め込みの要否を決める。保存と文脈の取得は同じ DB ハンドルで行う。開き直せなければ発言は残らない。保存後に文脈の取得が失敗したときは `turn_with_dedupe_key` と同じ再送規則に従う。
-
-**ターンの一括保存。** `commit_turn` は各 DB で発言と応答をまとめて確定する。両 DB の確定の間で中断した場合や、発言だけを先に保存した場合は、役割ごとに異なるキーと元の本文・時刻で再送する。保存済みのキーで本文か時刻を変えると `Conflict` を返す。
-
-**確認札。** 札は、原文の ID の集合と、下見の照合用の `check` に結ぶ。発行から 0 ミリ秒以上 3,600,000 ミリ秒未満に 1 回限り使える。札と対象と期限が合えば、消す前に使い切る。次の下見と取りやめでも失効する。札が無効なら `InvalidConfirmation`、消える範囲が変われば何も消さずに `ForgetChanged` を返す。途中で失敗したら、後片付けを試みてから `ForgetFailed` を返す。札は同意の証明ではない。相手に確かめるのは、ホストである。
-
-**保存を止める範囲。** 候補を探すか下見をしてから、実行の成功か取りやめのあとの次の `turn` 系または `prepare_context` 系までは、次のとおりにする。保存してから消すと、中断したときに、忘却の頼みの文が残るためである。`select` は保存を止めている間も呼ぶ。
-
-| 入口 | 忘却の途中 | 実行の成功か取りやめのあと |
-|---|---|---|
-| `turn` 系 | 発言を保存せずに文脈を返す | 保存を戻し、発言を保存する |
-| `prepare_context` 系 | 文脈を返す | 保存を戻し、文脈を返す |
-| `commit_turn`、`record_utterance`、`reply`、`reply_with_dedupe_key` | 保存しない | 同じ |
-| `remember` | `ForgetActive` | `ForgetEnding` |
-| `search_memories`、`find_memories`、`find_memories_more`、`memory_context`、`search_knowledge` | 読取りのみ（保存の状態や忘却候補を変えない） | 同じ |
-
-途中の状態は、`Conversation` の中にだけある。閉じれば消える。別プロセスで動く Hook から `Conversation::open` する場合は、ホスト側で忘却の進行状態と保存除外を共有する必要がある。
+ホストは、相手と会話の ID を指定し、忘却の確認中は保存を止める。単体では `Psynive` で発言と応答を個別に保存する。ホストの DB を借りる場合は `SharedPersona::commit_turn` に 2 つの `TurnMessage` を渡す。
 
 材料を文にするのは、アダプタである。`fence` は、本文の中で最も長く続く backtick より長い（3 つ以上の）フェンスを返す。発言をこれで囲めば、本文が見出しを偽れない。
 
@@ -226,6 +177,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 内省 | `run_reflection_step` | 1 つの会話から、モデルに提案させ、検査して適用する |
 | 経験則の材料 | `prepare_consolidation`、`apply_consolidation_reply` | まとめる手順と同じ入力を、モデルを呼ばずに返す。ホストのモデルの返答を、同じ規則で適用する |
 | 経験則 | `run_consolidation_step` | 相手ごとの考えを、人格自身の経験則にまとめる |
+| まとめの待機確認 | `consolidation_status(input_limit_bytes, cancel)` | DB に書き込まず、実行権の有無と入力の状態を `ConsolidationStatus` で返す（5.9） |
 | 実行権の取得 | `acquire_reflection_lease`、`acquire_consolidation_lease` | 入力上限、貸出し期間、`Cancel` を渡し、`AcquireReflection` または `AcquireConsolidation` を返す（5.9） |
 | 生成後の確定 | `commit_reflection_attempt`、`commit_reflection_lease`、`commit_consolidation_lease` | 確認を含む `ReflectionAttempt`、または単独の `LeaseOutcome` を確定する（5.9） |
 
@@ -259,7 +211,9 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `SharedPersona` は、ホストが開いている `memnive-core` の DB を借りて、1 つの人格を動かす入口である。`memnive` のように、記憶の DB を 1 つのプロセスが開き続けるホストのためにある（[Core の設計判断](decisions.md)の 1）。
 
-- **開く。** `SharedPersona::open(dir, memory)` は、`dir` の `persona.db` だけを開き、なければ作る。`memory` は、ホストが開いた DB（`Arc<Core>`）である。`memory.db` は開かず、作らない。DB のプロセス間の排他は、ホストが持つ。新しい人格は、開いたあとに `import_seed` で Seed を取り込む。違う Seed をもう一度取り込むと、拒む。`persona.db` に記した Scope が、渡された DB に 1 つでもないときは、開かずに `UnknownScope` を返す。新しい Scope を作る前にも、同じことを確かめる。別の DB を渡されて、1 つの `persona.db` が 2 つの DB を指すのを防ぐ。まだ Scope を記していない人格では、DB の違いは分からない。1 つの人格のフォルダを 1 つの DB とだけ組にするのは、ホストの受け持ちである。開くと、SDK の環境（名前は `psynive-core`）を、その DB に登録する。
+![memnive と SharedPersona の構成例](shared.svg)
+
+- **開く。** `SharedPersona::open(dir, memory)` は、`dir` の `persona.db` だけを開き、なければ作る。`memory` は、ホストが開いた DB（`Arc<Core>`）である。`memory.db` は開かず、作らない。DB のプロセス間の排他は、ホストが持つ。新しい人格は、開いたあとに `import_seed` で Seed を取り込む。違う Seed をもう一度取り込むと、拒む。`persona.db` に記した Scope が、渡された DB に 1 つでもないときは、開かずに `UnknownScope` を返す。新しい Scope を作る前にも、同じことを確かめる。別の DB を渡されて、1 つの `persona.db` が 2 つの DB を指すのを防ぐ。まだ Scope を記していない人格では、DB の違いは分からない。1 つの人格のフォルダを 1 つの DB とだけ組にするのは、ホストの受け持ちである。開くと、SDK の環境（名前は `psynive-core`）を、その DB に登録する。環境 ID は単体と共通で、公開定数 `psynive_core::ENVIRONMENT`（`memnive_core::EnvironmentId`）から取得できる。
 - **Scope。** 会話、覚え書き、背景の分け方は、単体と同じである。Scope は、要るときに SDK が作る。名前は、`psynive-` に乱数の ID（32 桁の小文字の 16 進）を付けた 40 字で、人格や相手の ID を含まない。どの Scope がこの人格のものかは、`persona.db` に記した Scope の ID だけで決める。名前が合っていても、記していない Scope は、この人格のものとして扱わない。
 - **ほかの Scope に触れない。** 同じ DB にある、ホストの Scope とほかの人格の Scope は、読まず、相手として数えず、検索せず、忘却の後片付けでも消さない。
 - **ホストに知らせること。** `scope_bindings` は、この人格の Scope の ID と用途（`ScopePurpose`: 会話とその相手、覚え書きとその相手、背景と共通か相手か）を返す。ホストは、Scope の作成や書込みのあとにこれを読み、自分の設定に対応を持つ。SDK が作る Scope の名前の形は、`is_shared_scope_name` で見分ける。この形の名前は、対応のないものも含めて、ほかの用途に使わない。
@@ -270,6 +224,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 応答の材料 | `prepare_turn_context`、`prepare_turn_context_with_selection` | 単体と同じ規則で材料を返す。ただし、指定の会話の原文は入れない（下の「応答の材料」）。埋め込みは使わず、背景も会話も語の一致だけで探す |
 | ターンの保存 | `commit_turn(partner, session, utterance, reply, delivery, cancel)` | 発言と応答を 1 組で保存し、痕跡を記す。発言、応答の順に 2 つの `InputId` を返す。人格の文脈を渡せたとホストが確かめたときは `ContextDelivery::Supplied`、渡せなかったときや分からないときは `ContextDelivery::NotSupplied` を渡す |
 | 内省 | `acquire_reflection_lease`、`commit_reflection_attempt` | 実行権を取って材料を作り、生成と確認の結果をまとめて確定する（5.9） |
+| まとめの待機確認 | `consolidation_status(input_limit_bytes, cancel)` | DB に書き込まず、実行権の有無と入力の状態を `ConsolidationStatus` で返す（5.9） |
 | まとめる手順 | `acquire_consolidation_lease`、`commit_consolidation_lease` | 実行権を取って材料を作り、生成の結果を確定する（5.4、5.9） |
 | 内省の様子と再開 | `reflection_status`、`clear_reflection_failures` | 実行権、未処理数、止まった理由を読む。指定の相手の失敗回数、必要なバイト数、入力拒否の印を消す |
 | 片づけ | `release_turn_text(partner, learning_enabled, cancel)` | その相手の仮説のうち、期限に達したものを手放す。残す組を SDK が決め、ほかの組の発言と応答の原文を消す。今回新たに片づけた組の数（`usize`）を返す |
@@ -294,7 +249,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
   - `learning_enabled` は、呼ぶたびにホストが渡す。真なら、途中まで読んだ組も含めて内省を待つ組をすべて残し、待つ組がある間は内省済みの新しい 20 組も残す。失敗などで内省が止まっていても同じである。偽なら、内省を待たずに片づける。
   - 発言か応答の片方だけを忘却したターンは、どちらの 20 組にも数えない。残った原文は、新しい組が 20 組そろって範囲を外れたら片づける。残った発言が証拠に結ばれているか、内省を待っているときは、上と同じ規則で残す。
   - 本文の片づけだけでは版は進まない。出所、痕跡、残った考えや価値観についての読取りの記録と証拠の結びつき、ターンの行、内省の失敗の記録は残す。内省の処理済みの印を付けず、学びの履歴も増やさない。
-- **片づけの中断。** 先にこの人格の途中の忘却を終える。学びのリースが有効なら `Error::Leased` を返す。期限の切れたリースは回収する。`persona.db` で仮説の削除と版の更新、対象の組に `releasing` を記す処理を 1 トランザクションで確定し、借りた DB から両方の原文を消してから `released` にする。途中で止まったら、次に開くとき、または同じハンドルで次の操作をするときに、読取りや学びに先立って削除と状態の更新を終える。再開した分は新たに片づけた数に含めない。
+- **片づけの中断。** 先にこの人格の途中の忘却を終える。学びのリースが有効なら `Error::Leased` を返す。期限の切れたリースは回収する。`persona.db` で仮説の削除と版の更新、対象の組に `releasing` を記す処理を 1 トランザクションで確定し、借りた DB から両方の原文を消してから `released` にする。途中で止まったら、次に開くとき、または同じハンドルで次の操作をするときに、読取りや学びに先立って削除と状態の更新を終える。`consolidation_status` は片づけを再開せず、考えと証拠だけで待機状態を調べる。再開した分は新たに片づけた数に含めない。
 - **ターンの鍵。** 発言と応答には、空でない別々の `dedupe_key` が要る。欠けているか空なら `Error::Invalid("dedupe_key")` を返す。鍵は相手ごとに発言と応答で共用し、原文が消えてもほかのターンには使えない。鍵は忘却のあとも `persona.db` に残るため、発言や応答の内容を含まない不透明な識別子を使う。
   - 同じ組を呼び直すと、本文があるときは元の内容や時刻との一致を確かめる。本文を消した組は、発言と応答の鍵がそれぞれ一致すれば、書き込まずに元の ID を返す。片方でも忘却した組は `Error::Forgotten` を返す。
   - 鍵が片方だけ合う、発言と応答が逆である、別々の組の鍵を合わせる、本文があるのに内容が違うなどの衝突には `Error::Memory(memnive_core::Error::Conflict)` を返す。
@@ -306,7 +261,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
   - 環境を登録するたびに自分の控えを作り直すホストは、人格を開いたあとにも作り直す。
   - ハンドルを捨てれば、SDK は DB への参照を持たない。
 - **背景を意味でも探す。** 借りた DB の形では、SDK は Vector を作らない。ホストが、`scope_bindings` の返す背景の Scope（`ScopePurpose::Background`）に対して、自分の巡回で Vector を作る。会話と覚え書きの Scope は対象にしない。`search_backgrounds` は、背景を許した `Embedding`（`materials.background`）を受け取ったときだけ、語の一致に意味の一致を足す。渡さなければ語の一致だけで探す。近さの下限は、入力、`Embedding`、`memnive-core` の既定の順に決める。問いの Vector をホストのメモリ上のキャッシュに置くかどうかは、入力の `query_vector_cache` で選び、既定では置かない。問いの埋め込みが失敗したとき（時間切れを含む）は、語の一致の結果を返し、`semantic` に失敗を返す。`Cancel` が立つと、検索の全体を `Cancelled` で止める。問いが空白だけのときと、背景の Scope がないときは、何も返さず、埋め込みも呼ばない。この入口は、相手も会話も登録せず、何も書き込まない。応答の材料（`prepare_turn_context`）とは別の呼出しなので、ホストは、語の一致で材料を得たあとに、残りの時間で意味の一致を足せる。
-- **ないもの。** 背景の知識グラフ、会話と覚え書きの埋め込み、SDK による Vector の作成、人格のフォルダの作成・削除・リセット、`Conversation` の入口は、借りた DB の形にはない。単体で育てた人格を移す入口もない。
+- **ないもの。** 背景の知識グラフ、会話と覚え書きの埋め込み、SDK による Vector の作成、人格のフォルダの作成・削除・リセットは、借りた DB の形にはない。単体で育てた人格を移す入口もない。
 - **内省の入力が大きすぎるとき。** 発言を分けても 1 片に必要な大きさを取れなければ（5.9）、その相手の内省を止める。その入力に使った本文を片づけても、必要なバイト数の控えは残る。同じ上限でその相手の内省を再開するには、ホストが内省の失敗の記録を消す必要がある。
 - **残りうるもの。** Scope を作った直後、`persona.db` に記す前に止まると、空の予約名の Scope が DB に残る。SDK は、それを引き取らない。
 - **DB 全体に及ぶもの。** ターンの保存の前に、重複よけの鍵がどの Scope にあるかを `memnive-core` に尋ねる。この照会は DB のすべての Scope を対象にし、原文は読まない。鍵には、その Scope の ID を混ぜてあり、ホストの鍵とは一致しない。覚え書きを保存順に読む速さは、DB 全体の原文の量に左右されうる。量の多い DB では、測っていない。
@@ -507,7 +462,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 借りた DB の形では、`recent` はいつも空で、指定の会話の原文を `memories` と `said` にも入れない（4 の「借りた DB で動く人格」）。`earlier` は、指定の会話の最初の痕跡で区切らず、指定の会話を除いた、その相手の全痕跡から選ぶ。指定の会話が始まったあとに、ほかの会話で話されたターンも入る。内省の `earlier` は区切ったままである。`earlier` では、3 会話と 20 発言を選ぶ前に、本文を片づけた発言を外す。`said` の証拠の発言は片づけの対象外であり、添える原文がなければ `Error::UtteranceMissing` を返す。`search_memories` と `find_memories` に片づけた原文は出ない。その ID を `memory_context` に渡すと `Error::UtteranceMissing` を返す。
 
-`prepare_turn_context_with_selection`、`Conversation::prepare_context_with_selection`、`Conversation::turn_with_selection` は、`earlier` の候補を古い順に `select` に渡す。`EarlierSelection.included` に ID がある候補だけを `earlier` に残し、`output` を結果と一緒に返す。`memories` と `said` からは、`recent` と選択後の `earlier` にある原文を除く。外した原文が `said` に入れば、その本文も文字予算に含める。
+`Psynive::prepare_turn_context_with_selection` は、`earlier` の候補を古い順に `select` に渡す。`EarlierSelection.included` に ID がある候補だけを `earlier` に残し、`output` を結果と一緒に返す。`memories` と `said` からは、`recent` と選択後の `earlier` にある原文を除く。外した原文が `said` に入れば、その本文も文字予算に含める。
 
 会話用の Scope があり、問いに空白以外の文字があれば、その相手の会話用の Scope 全体から、原文を最大 20 件検索する。借りた DB の形では、外す会話が上位を占めてもほかの会話に届くように、最大 100 件検索する。上の条件に合わないものと、`recent` か `earlier` にあるものを除き、検索の順に 5 件まで返す。検索しなければ、`semantic` は `NotRequested` である。会話の埋め込みを許した `Embedding` を渡すと意味でも検索し、それ以外は語の一致だけで検索する。原文の Vector は `run_vector_step` で作る。会話と背景の検索では、問いの Vector を使い回せるときは使い回す。類似度の下限は 5.8.1 による。
 
@@ -692,8 +647,9 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - `ReflectionMaterial` の `partner_id()`、`session_id()`、`targets()`、`base_version()`、`request()`、`read_inputs()` から、相手、会話、処理対象、基準の版、モデルに渡す `ReflectionRequest`、読んだ原文の ID を得る。仮説、取って代わられた考え、見送った考えを含みうるため、ホストのモデルで応答を作る呼出しには混ぜない。
 - 材料の `proposal` は、同じ規則で返答を読み、処理対象と `read_inputs` を含む `Proposal` にする。読めなければ理由を返す。ホストが `apply_proposal` に渡すまでに版が進めば、`StaleVersion` で却下される。
 
-**実行権の貸出し（リース）。** 内省とまとめる手順は、1 人格につき 1 つのリース（`learning_lease`）を共用する。モデルを呼ぶあいだ人格を閉じる構成（`Learner::step`、およびホストが直接実行権を取って確定する形）で、対話（MCP サーバー等）を止めずに複数ワーカーが安全に共存するための仕組みである。
+**実行権の貸出し（リース）。** 内省とまとめる手順は、1 人格につき 1 つのリース（`learning_lease`）を共用する。モデルを呼ぶあいだ人格を閉じる構成（`Learner::step`、およびホストが直接実行権を取って確定する形）で、対話を止めずに複数ワーカーが安全に共存するための仕組みである。
 
+- `consolidation_status` は有効なリースがあれば `Leased { kind, expires_at }`、なければ取得時と同じ条件で未回答の入力を調べ、入力なしなら `Idle`、上限以内なら `Pending`、超過なら `InputTooLarge { required_bytes, limit_bytes }` を返す。期限切れのリースは回収しない。確認だけでは予約されず、実行時に改めて取得する。
 - `acquire_reflection_lease` / `acquire_consolidation_lease` は、期限に達したリース（または取得時刻が現在より 5 秒を超えて先のリース）を回収したうえで、有効なリースがあれば `Leased` を返す。なければ材料を作り、`learning_lease` にトークンと有効期限を記して返す。`Idle`、入力上限超過、エラー時はリースを取らない。リースの取得と解放では `state_version` は進まない。
 - `Acquired` で受け取る `ReflectionLease` と `ConsolidationLease` は、DB を閉じても `material()` で材料を、`expires_at()` で期限を読める。
 - `ReflectionLease::generate` はリースを受け取り、生成器と残りの呼出し回数に応じて確認まで行う。結果の `ReflectionAttempt` は、材料と実行権の印を自分で持つ。`commit_reflection_attempt` は結果を借りて確定する。DB の一時的な失敗で確定できなければ、モデルを呼び直さずに同じ結果で確定をやり直せる。
@@ -720,6 +676,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 **下見と実行。** `forget_preview`、`forget_execute`、`forget_execute_checked` は、相手と `InputId` の並びを受け取る。会話と覚え書きの ID を一緒に渡せる。重複は 1 件にまとめる。相手の Scope がどちらもなければ、`UnknownPartner` である。別の相手の出所がある ID は、`UnknownInput` である。出所も忘却の控えもない ID は、その相手の原文を確認できるときだけ受け付ける。
 
 `ForgetPreview` は、入力数、削除する痕跡と考えの ID、証拠の結びつきの数と、照合用の `check`（`ForgetCheck`）を返す。予約はしない。`check` は、重複を除いて並べた原文の ID、うち覚え書きの ID、削除する痕跡と考えの ID、読取りによって外れる結びつき、価値観の結びつき、痕跡か考えの削除で外れる `belief_trace` の組を持つ。結びつきは、件数が同じでも組が違えば一致しない。
+
+`ForgetCheck::digest(&self) -> [u8; 32]` は、各集合を整列し、件数と文字列のバイト長を含めて SHA-256 で要約する。入力の順序や重複には依存しない。ホストは人格と相手の識別子、期限などとともにこの値を確認用 MAC に含められる。実行時には下見を取り直し、そのダイジェストで MAC を検証してから、取り直した `check` を `forget_execute_checked` に渡す。これにより下見の保管が不要になり、検証後の変化も検出できる。
 
 `forget_execute_checked` は、人格側の `Immediate` トランザクション内で削除の範囲を求め、下見の `check` と照合する。違えば何も消さず、版を進めずに `ForgetChanged` を返す。一致すれば照合した計画をそのまま実行する。`forget_execute` は照合を省き、実行時の計画を適用する。
 
@@ -765,7 +723,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 まとめの元との対応が外れたときは、残った入力を調べる。候補がすべて、対応の外れた元か、直近の検討済みの控えにある候補なら、残った入力を検討済みにする。未知の候補があれば、その入力を検討済みにはしない。まとめを検討できるだけの候補がなければ、控えを空にする。
 
-**実行する場所。** 信頼された運用者が、MCP サーバーの外で `psynive-ops admin` を使う。応答する AI には渡さない。手順、表示する項目、コマンド例は、[運用の仕様](../operation/spec.md)の 2.3 にある。
+**実行する場所。** 信頼された運用者が、`psynive-ops admin` を使う。応答する AI には渡さない。手順、表示する項目、コマンド例は、[運用の仕様](../operation/spec.md)の 2.3 にある。
 
 ## 6. 守っていること
 

@@ -361,34 +361,24 @@ fn models_round_trip_and_toggle_only_selected_section() {
     let path = dir.join("models.json");
     let show = || run(&dir, &["models", "show"]).unwrap();
     assert!(show().contains("not configured"));
-    assert!(run(&dir, &["models", "enable", "vector"]).is_err());
-    assert!(!path.exists());
-    run(&dir, &["models", "disable", "worker"]).unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&show()).unwrap(),
-        json!({"worker":{"enabled":false}})
-    );
-    for section in [
-        "reflection",
-        "consolidation",
-        "knowledge",
-        "vector",
-        "bogus",
-    ] {
-        assert!(run(&dir, &["models", "enable", section]).is_err());
+    let sections = ["reflection", "consolidation", "vector", "knowledge"];
+    for action in ["enable", "disable"] {
+        assert!(run(&dir, &["models", action, "vector"]).is_err());
+        assert!(!path.exists());
     }
+    set(&dir, "{}").unwrap();
+    for section in sections {
+        for action in ["enable", "disable"] {
+            assert!(run(&dir, &["models", action, section]).is_err());
+        }
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
     let mut expected = models();
     let source = format!("{expected}\n");
     set(&dir, &source).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), source);
     let old_file = fs::File::open(&path).unwrap();
-    for section in [
-        "worker",
-        "reflection",
-        "consolidation",
-        "knowledge",
-        "vector",
-    ] {
+    for section in sections {
         for (action, enabled) in [("disable", false), ("enable", true)] {
             run(&dir, &["models", action, section]).unwrap();
             expected[section]["enabled"] = json!(enabled);
@@ -415,22 +405,28 @@ fn invalid_models_never_overwrite_the_installed_file() {
         "[]",
         "{}{}",
         r#"{"relfection":{"enabled":false}}"#,
-        r#"{"worker":{"max_calls_24h":0}}"#,
         r#"{"reflection":null,"reflection":null}"#,
         r#"{"extra":[{"x":true,"x":false}]}"#,
         r#"{"reflection":{"enabled":true}}"#,
         r#"{"consolidation":[]}"#,
         r#"{"knowledge":{"enabled":true,"model":123}}"#,
         r#"{"vector":{"enabled":true,"materials":[]}}"#,
-        r#"{"worker":[]}"#,
-        r#"{"worker":{"enabled":"yes"}}"#,
     ] {
         assert!(set(&dir, invalid).is_err(), "{invalid}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
     }
-    let duplicate = r#"{"worker":{"enabled":false,"enabled":true}}"#;
+    let error = set(&dir, r#"{"worker":{"enabled":false}}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Unknown models.json section"), "{error}");
+    assert!(!error.contains("worker"), "{error}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    let duplicate = r#"{"knowledge":{"model":"test","enabled":false,"enabled":true}}"#;
     fs::write(&path, duplicate).unwrap();
-    for args in [vec!["models", "enable", "worker"], vec!["models", "show"]] {
+    for args in [
+        vec!["models", "enable", "knowledge"],
+        vec!["models", "show"],
+    ] {
         assert!(run(&dir, &args).is_err());
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), duplicate);
@@ -475,6 +471,7 @@ fn toggles_validate_only_the_section_being_enabled() {
     let path = dir.join("models.json");
     let mut config = models();
     config["reflection"] = json!({"enabled": true,"provider":0});
+    config["worker"] = json!({"enabled": false});
     config["vector"] = json!({"enabled": true,"materials":[]});
     config["consolidation"]["enabled"] = json!(false);
     fs::write(&path, config.to_string()).unwrap();
@@ -489,14 +486,14 @@ fn toggles_validate_only_the_section_being_enabled() {
             config
         );
     }
-    for (section, invalid) in [
-        ("worker", r#"{"worker":null}"#),
-        ("vector", r#"{"vector":[]}"#),
-        ("vector", r#"{"vector":{},"other":{"a":1,"a":2}}"#),
-        ("vector", "{"),
+    for invalid in [
+        r#"{"vector":null}"#,
+        r#"{"vector":[]}"#,
+        r#"{"vector":{},"other":{"a":1,"a":2}}"#,
+        "{",
     ] {
         fs::write(&path, invalid).unwrap();
-        assert!(run(&dir, &["models", "disable", section]).is_err());
+        assert!(run(&dir, &["models", "disable", "vector"]).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
     }
 }
@@ -512,8 +509,8 @@ fn model_writes_leave_stale_temp_files_alone() {
     ] {
         fs::write(dir.join(name), "stale").unwrap();
     }
-    set(&dir, r#"{"worker":{"max_calls_24h":10}}"#).unwrap();
-    run(&dir, &["models", "enable", "worker"]).unwrap();
+    set(&dir, r#"{"knowledge":{"enabled":false,"model":"test"}}"#).unwrap();
+    run(&dir, &["models", "enable", "knowledge"]).unwrap();
     assert_eq!(
         fs::read_to_string(dir.join(format!(".models.json.{pid}.0.tmp"))).unwrap(),
         "stale"
@@ -527,17 +524,18 @@ fn model_writes_reject_symlinks_including_dangling_links() {
     let dir = create(root.path());
     let path = dir.join("models.json");
     let target = root.path().join("other.json");
+    let original = models().to_string();
     std::os::unix::fs::symlink(&target, &path).unwrap();
     for existing in [false, true] {
         if existing {
-            fs::write(&target, "{}").unwrap();
+            fs::write(&target, &original).unwrap();
         }
         assert!(set(&dir, "{}").is_err());
-        assert!(run(&dir, &["models", "enable", "worker"]).is_err());
+        assert!(run(&dir, &["models", "disable", "vector"]).is_err());
         assert_eq!(fs::read_link(&path).unwrap(), target);
         assert_eq!(target.exists(), existing);
     }
-    assert_eq!(fs::read_to_string(target).unwrap(), "{}");
+    assert_eq!(fs::read_to_string(target).unwrap(), original);
 }
 
 #[test]
@@ -658,9 +656,15 @@ fn human_model_plans_identify_the_change_and_do_not_create_settings() {
     )
     .unwrap();
     assert!(preview.contains("candidate.json") && preview.contains("models.json"));
-    let toggle = run(&dir, &["models", "disable", "worker", "--dry-run"]).unwrap();
-    assert!(toggle.contains("worker.enabled to false"));
     assert!(!dir.join("models.json").exists());
+    let original = models().to_string();
+    set(&dir, &original).unwrap();
+    let toggle = run(&dir, &["models", "disable", "vector", "--dry-run"]).unwrap();
+    assert!(toggle.contains("vector.enabled to false"));
+    assert_eq!(
+        fs::read_to_string(dir.join("models.json")).unwrap(),
+        original
+    );
 }
 
 #[test]

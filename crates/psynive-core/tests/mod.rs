@@ -177,6 +177,14 @@ fn seed_beliefs_reject_line_breaks() {
 }
 
 #[test]
+fn sdk_environment_id_is_stable() {
+    assert_eq!(
+        ENVIRONMENT.as_bytes(),
+        uuid::uuid!("593e21e9-4397-427f-84d6-d2eeafe8e3f3").as_bytes()
+    );
+}
+
+#[test]
 fn utterance_preserves_text_and_attributes() {
     let dir = tempdir().unwrap();
     let sdk = Psynive::open(dir.path()).unwrap();
@@ -204,6 +212,7 @@ fn utterance_preserves_text_and_attributes() {
         .get(scopes[0].id, trace.input_id, &cancel)
         .unwrap()
         .unwrap();
+    assert_eq!(stored.attributes.environment_id, ENVIRONMENT);
     assert_eq!(stored.attributes.speaker.as_deref(), Some("alice"));
     assert_eq!(stored.attributes.occurred_at, Some(input.occurred_at));
     let conversation: ConversationId = sdk
@@ -838,7 +847,6 @@ fn all_materials(embedder: &dyn Embedder) -> Embedding<'_> {
 mod knowledge;
 mod models;
 
-mod conversation;
 mod folder;
 
 fn section<'a>(input: &'a str, name: &str) -> &'a str {

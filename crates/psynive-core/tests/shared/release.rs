@@ -484,6 +484,11 @@ fn interrupted_mark_resumes_before_read_learning_or_reopen() {
         sdk.0.db.commit_hook(None::<fn() -> bool>).unwrap();
         assert_eq!(originals(&sdk), ids(&all));
         let c = &Cancel::new();
+        assert_eq!(
+            sdk.consolidation_status(u32::MAX, c).unwrap(),
+            ConsolidationStatus::Idle
+        );
+        assert_eq!(originals(&sdk), ids(&all));
         match next {
             "read" => assert!(matches!(
                 sdk.memory_context("alice", all[0].0, 0, 0, c),

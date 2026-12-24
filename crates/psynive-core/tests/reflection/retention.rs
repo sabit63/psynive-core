@@ -76,17 +76,25 @@ fn measure(schedule: &[(i64, Observation)]) -> Counts {
             let text = observation
                 .filter(|_| turn == 10)
                 .map_or("Run the tests.", Observation::text);
-            let (input, reply) = sdk
-                .save_pair(
-                    "alice",
-                    &session,
-                    TurnMessage {
-                        text,
+            let input = sdk
+                .record_utterance(
+                    &UtteranceInput {
+                        partner_id: "alice".into(),
+                        session_id: session.clone(),
+                        text: text.into(),
                         occurred_at: at,
                         dedupe_key: None,
                     },
-                    TurnMessage {
-                        text: "OK.",
+                    &cancel,
+                )
+                .unwrap()
+                .input_id;
+            let reply = sdk
+                .record_turn(
+                    &TurnInput {
+                        partner_id: "alice".into(),
+                        session_id: session.clone(),
+                        text: "OK.".into(),
                         occurred_at: at + 1,
                         dedupe_key: None,
                     },

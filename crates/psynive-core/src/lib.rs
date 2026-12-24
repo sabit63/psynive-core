@@ -6,7 +6,6 @@ mod belief;
 mod candidates;
 mod consolidation;
 mod context;
-mod conversation;
 mod error;
 mod folder;
 mod forget;
@@ -43,9 +42,6 @@ pub use context::{
     Background, ContextBelief, EarlierSelection, Message, SearchBackgroundsInput,
     SearchBackgroundsOutput, TurnContext, TurnContextInput, VectorReport,
 };
-pub use conversation::{
-    Confirmation, Conversation, KnowledgeSearch, MemoryFind, MemorySearch, Turn, TurnMessage, fence,
-};
 pub use error::{Error, Result};
 pub use folder::{
     DeleteReport, NewBackground, Persona, PersonaTargetInfo, ResetOptions, ResetReport,
@@ -57,9 +53,10 @@ pub use http::HttpReflectionGenerator;
 pub use knowledge::{KnowledgeItem, KnowledgeReport, SearchKnowledgeInput};
 pub use learning::{LearnStep, Learner, Learning, ModelsJson};
 pub use lease::{
-    AcquireConsolidation, AcquireReflection, ConsolidationLease, LearningLeaseInfo, LeaseOutcome,
-    ReflectionLease,
+    AcquireConsolidation, AcquireReflection, ConsolidationLease, ConsolidationStatus,
+    LearningLeaseInfo, LeaseOutcome, ReflectionLease,
 };
+pub use markdown::fence;
 pub use memnive_core::{
     ApiError, ApiErrorKind, Cancel, Embedder, Generator, HttpGenerator, InputId, LlmMarkReason,
     LlmStepOutcome, SemanticSearch, TargetId, TokenUsage, VectorTarget,
@@ -82,7 +79,8 @@ pub use reflection::{
     ReflectionRequest, ReflectionResult, ReflectionRun, ReflectionStatus, ReflectionTooLarge,
 };
 pub use shared::{
-    ContextDelivery, ScopePurpose, SharedPersona, SharedTurnSelection, is_shared_scope_name,
+    ContextDelivery, ScopePurpose, SharedPersona, SharedTurnSelection, TurnMessage,
+    is_shared_scope_name,
 };
 pub use value::{ValueState, ValueTrace};
 
@@ -95,8 +93,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
-// SDK writes use the same environment in both storage modes.
-const ENVIRONMENT: EnvironmentId =
+/// Environment ID used for SDK writes in both storage modes.
+pub const ENVIRONMENT: EnvironmentId =
     EnvironmentId::from_bytes(uuid::uuid!("593e21e9-4397-427f-84d6-d2eeafe8e3f3").into_bytes());
 
 /// A partner's message. Timestamps are UTC Unix milliseconds.

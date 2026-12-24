@@ -617,32 +617,103 @@ fn expiry_uses_reviewed_utterance_time_and_last_support_and_releases_text_once()
     assert!(!lease.material().request().input.contains("Open."));
 }
 
-#[test]
-fn consolidation_off_thread_protects_sources_and_other_reads_for_later_forgetting() {
-    let (dir, core, sdk) = setup();
-    let c = &Cancel::new();
-    save(&sdk, "day1", DAY, "one", "reply");
+fn prepare_merge(sdk: &SharedPersona) -> (BeliefId, (InputId, InputId), BeliefId) {
+    save(sdk, "day1", DAY, "one", "reply");
     learn(
-        &sdk,
+        sdk,
         json!({"beliefs":[create("Established.", "m1")],"links":[],"archive":[],"values":[]}),
     );
     for day in 2..=6 {
-        save(&sdk, &format!("day{day}"), day * DAY, "again", "reply");
+        save(sdk, &format!("day{day}"), day * DAY, "again", "reply");
         learn(
-            &sdk,
+            sdk,
             json!({"beliefs":[],"links":[{"belief":"b2","message":format!("m{}", day.min(4)),"stance":"support"}],"archive":[],"values":[]}),
         );
     }
     let hypothesis = |day, statement| {
-        let pair = save(&sdk, &format!("day{day}"), day * DAY, statement, "reply");
+        let pair = save(sdk, &format!("day{day}"), day * DAY, statement, "reply");
         let ids = learn(
-            &sdk,
+            sdk,
             json!({"beliefs":[create(statement, "m4")],"links":[],"archive":[],"values":[]}),
         );
         (pair, ids[0])
     };
     let (_, source) = hypothesis(7, "Source.");
     let (read_pair, read) = hypothesis(8, "Only read.");
+    (source, read_pair, read)
+}
+
+#[test]
+fn consolidation_status_matches_acquisition_without_writing_or_reclaiming() {
+    let (_dir, _core, sdk) = setup();
+    let c = &Cancel::new();
+    let status = |limit| {
+        sdk.0.db.pragma_update(None, "query_only", true).unwrap();
+        let result = sdk.consolidation_status(limit, c).unwrap();
+        sdk.0.db.pragma_update(None, "query_only", false).unwrap();
+        result
+    };
+    assert_eq!(status(0), ConsolidationStatus::Idle);
+    prepare_merge(&sdk);
+    let Err(Error::ConsolidationInputTooLarge {
+        required_bytes,
+        limit_bytes,
+    }) = sdk.acquire_consolidation_lease(0, TTL, c)
+    else {
+        panic!("expected oversized input")
+    };
+    assert_eq!(
+        status(0),
+        ConsolidationStatus::InputTooLarge {
+            required_bytes,
+            limit_bytes
+        }
+    );
+    let exact = u32::try_from(required_bytes).unwrap();
+    assert_eq!(status(exact), ConsolidationStatus::Pending);
+    let AcquireConsolidation::Acquired(lease) =
+        sdk.acquire_consolidation_lease(exact, TTL, c).unwrap()
+    else {
+        panic!("expected consolidation lease")
+    };
+    assert_eq!(
+        status(0),
+        ConsolidationStatus::Leased {
+            kind: ModelCallKind::Consolidation,
+            expires_at: lease.expires_at(),
+        }
+    );
+    sdk.0
+        .db
+        .execute("UPDATE learning_lease SET expires_at = acquired_at", [])
+        .unwrap();
+    assert_eq!(status(exact), ConsolidationStatus::Pending);
+    // Expiry alone leaves the token valid until the next acquisition.
+    let run = sdk
+        .commit_consolidation_lease(&lease, &LeaseOutcome::Aborted, "test")
+        .unwrap();
+    assert_eq!(run.result, ConsolidationResult::NotPermitted);
+    save(&sdk, "later", 9 * DAY, "new", "ok");
+    let reflection = acquire(&sdk, u32::MAX);
+    assert_eq!(
+        status(exact),
+        ConsolidationStatus::Leased {
+            kind: ModelCallKind::Reflection,
+            expires_at: reflection.expires_at(),
+        }
+    );
+    c.cancel();
+    assert!(matches!(
+        sdk.consolidation_status(exact, c),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+}
+
+#[test]
+fn consolidation_off_thread_protects_sources_and_other_reads_for_later_forgetting() {
+    let (dir, core, sdk) = setup();
+    let c = &Cancel::new();
+    let (source, read_pair, read) = prepare_merge(&sdk);
     let AcquireConsolidation::Acquired(lease) =
         sdk.acquire_consolidation_lease(u32::MAX, TTL, c).unwrap()
     else {

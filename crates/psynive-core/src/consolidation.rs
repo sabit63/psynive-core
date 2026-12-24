@@ -737,6 +737,12 @@ impl Psynive {
     pub fn prepare_consolidation(&self, cancel: &Cancel) -> Result<Option<ConsolidationMaterial>> {
         cancel.check()?;
         self.finish_releases(cancel)?;
+        self.read_consolidation()
+    }
+
+    // Consolidation reads evidence, never turn text. A status check can therefore
+    // inspect the same input without resuming an interrupted text release.
+    pub(super) fn read_consolidation(&self) -> Result<Option<ConsolidationMaterial>> {
         let read = self.db.unchecked_transaction()?;
         let base_version = self.state_version()?;
         let input = self.unanswered_input()?;
@@ -871,12 +877,12 @@ impl Psynive {
         Ok(())
     }
 
-    pub(crate) fn prepare_consolidation_step(
-        &self,
+    pub(super) fn check_consolidation_step(
+        material: Option<ConsolidationMaterial>,
         limit_bytes: impl FnOnce() -> u32,
         cancel: &Cancel,
     ) -> Result<Option<ConsolidationMaterial>> {
-        let Some(material) = self.prepare_consolidation(cancel)? else {
+        let Some(material) = material else {
             return Ok(None);
         };
         let limit_bytes = limit_bytes();
@@ -900,8 +906,11 @@ impl Psynive {
         cancel: &Cancel,
     ) -> Result<Option<ConsolidationRun>> {
         self.ensure_unleased()?;
-        let Some(material) =
-            self.prepare_consolidation_step(|| generator.input_limit_bytes(), cancel)?
+        let Some(material) = Self::check_consolidation_step(
+            self.prepare_consolidation(cancel)?,
+            || generator.input_limit_bytes(),
+            cancel,
+        )?
         else {
             return Ok(None);
         };

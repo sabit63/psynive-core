@@ -8,7 +8,8 @@
 
 - **SDK が守る線**: 人格の続く状態を変えてよい条件（証拠の多様性・反証・係争・例外・忘却・版照合）と、だれの材料をだれに渡してよいかを守ります。ある相手との会話の原文を別の相手へ渡しません。
 - **ホスト AI に委ねる線**: 応答の生成や材料の解釈は使う側（ホスト）に委ねます。内省・経験則のまとめ・意味検索・知識グラフは使う側が選ぶ拡張であり、モデルを呼ばない基本機能だけでも動作します。
-- **1 人格 = 1 フォルダ**: `<home>/personas/<id>/` に `persona.db` と `memory.db`（および任意の `models.json`）を配置します。会話の入口（`Conversation`）と運用の入口（`Home` / `Persona` / `Psynive`）は分離されています。
+- **単体では** `<home>/personas/<id>/` に `persona.db` と `memory.db`（および任意の `models.json`）を配置します。
+- **ホストの記憶を共有する場合は** [`SharedPersona`](docs/core/spec.md#借りた-db-で動く人格) がホストの DB を借り、人格専用の Scope に原文を保存します。人格ごとの状態は `persona.db` に持ちます。
 
 ![psynive-core の構成](docs/core/architecture.svg)
 
@@ -16,11 +17,9 @@
 
 | クレート | 役割 | 主な入口・対象 |
 | --- | --- | --- |
-| [`crates/psynive-core`](crates/psynive-core) | 人格の状態・規則・忘却・応答材料・内省とまとめを提供する Rust SDK | `Home` / `Persona` / `Conversation` / `Psynive` |
+| [`crates/psynive-core`](crates/psynive-core) | 人格の状態・規則・忘却・応答材料・内省とまとめを提供する Rust SDK | `Home` / `Persona` / `Psynive` / `SharedPersona` |
 | [`crates/psynive-ops`](crates/psynive-ops) | 人格の作成・背景の追記・削除とリセット・学びの実行・人手での取り消し・点検・忘却の後片付けを行う運用 CLI | `psynive-ops` |
 | [`crates/psynive-verify`](crates/psynive-verify) | 55 本の台本による応答変化・内省・まとめの測定と集計を行う検証 CLI | `psynive-verify` |
-
-※ 汎用エージェント向けの MCP サーバー（`psynive-mcp`）はこのリポジトリの外に配置する設計です（仕様は [`docs/mcp/`](docs/mcp/README.md) を参照）。
 
 ## 動作環境・ビルドとテスト
 
@@ -75,4 +74,3 @@ cargo run -p psynive-verify -- run \
 
 - **Core（SDK）**: [案内](docs/core/README.md) / [仕様](docs/core/spec.md) / [設計判断](docs/core/decisions.md) / [測定結果・検証 CLI](docs/core/experiments.md)
 - **Operation（運用）**: [案内](docs/operation/README.md) / [仕様](docs/operation/spec.md) / [設計判断](docs/operation/decisions.md)
-- **MCP（接続・スキル）**: [案内](docs/mcp/README.md) / [仕様](docs/mcp/spec.md) / [人格を作るスキル](docs/mcp/skill.md) / [設計判断](docs/mcp/decisions.md) / [残タスク](docs/mcp/tasks.md)

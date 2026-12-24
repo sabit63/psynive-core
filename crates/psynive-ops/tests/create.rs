@@ -1,5 +1,5 @@
 use super::*;
-use psynive_core::Conversation;
+use psynive_core::TurnContextInput;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -194,18 +194,28 @@ fn imports_seed_and_backgrounds_with_scope_and_time() {
             {"text":"ORBIT782 private","partner_id":"alice","occurred_at":"1970-01-01T09:00:00.042+09:00"}
         ])).unwrap();
     assert!(create(&dir, json!([])).is_err());
-    let docs = |partner| {
-        let mut chat = Conversation::open(
-            &psynive_core::Home::resolve(Some(root.path())).unwrap(),
-            "aoi",
-            partner,
-            "session",
-        )
-        .unwrap();
-        assert_eq!(chat.seed(), &read_seed(crate::tests::SEED).unwrap());
-        chat.turn("ORBIT782", 100, &Cancel::new())
+    let home = psynive_core::Home::resolve(Some(root.path())).unwrap();
+    let persona = Persona::open(&home, "aoi").unwrap();
+    assert_eq!(
+        persona.operate(Psynive::seed).unwrap(),
+        read_seed(crate::tests::SEED).unwrap()
+    );
+    let docs = |partner: &str| {
+        persona
+            .operate(|sdk| {
+                sdk.prepare_turn_context(
+                    &TurnContextInput {
+                        partner_id: partner.into(),
+                        session_id: "session".into(),
+                        query: "ORBIT782".into(),
+                        belief_budget: None,
+                        min_similarity: None,
+                    },
+                    None,
+                    &Cancel::new(),
+                )
+            })
             .unwrap()
-            .context
             .background
     };
     let alice = docs("alice");

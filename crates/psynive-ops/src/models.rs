@@ -10,13 +10,7 @@ use std::{
 
 const REDACTED: &str = "[redacted]";
 
-pub(super) const SECTIONS: [&str; 5] = [
-    "reflection",
-    "consolidation",
-    "vector",
-    "knowledge",
-    "worker",
-];
+pub(super) const SECTIONS: [&str; 4] = ["reflection", "consolidation", "vector", "knowledge"];
 
 pub(super) fn command(matches: &clap::ArgMatches) -> Result<String> {
     let (action, args) = matches.subcommand().ok_or(USAGE)?;
@@ -150,14 +144,9 @@ fn update(
         _ => {}
     }
     let bytes = if let Some((section, enabled)) = toggle {
-        let mut value = match read(path)? {
-            Some(value) => value,
-            None if section == "worker" => json!({}),
-            None => return Err("models.json is not configured. Run psynive-ops help models set to install settings.".into()),
-        };
-        if section == "worker" && value.get("worker").is_none() {
-            value["worker"] = json!({});
-        }
+        let mut value = read(path)?.ok_or(
+            "models.json is not configured. Run psynive-ops help models set to install settings.",
+        )?;
         let settings = value
             .get_mut(section)
             .and_then(Value::as_object_mut)
@@ -200,30 +189,12 @@ fn validate(bytes: &[u8], seed: &Seed, source: &str) -> Result<()> {
     let sections: serde_json::Map<String, Value> = serde_json::from_slice(bytes)?;
     for (name, section) in &sections {
         if !SECTIONS.contains(&name.as_str()) {
-            return Err("Unknown models.json section. Use reflection, consolidation, vector, knowledge or worker.".into());
+            return Err(
+                "Unknown models.json section. Use reflection, consolidation, vector or knowledge."
+                    .into(),
+            );
         }
         validate_references(section)?;
-    }
-    if let Some(worker) = sections.get("worker").filter(|w| !w.is_null()) {
-        let fields = worker
-            .as_object()
-            .ok_or("Expected a JSON object for worker.")?;
-        for (key, value) in fields {
-            match key.as_str() {
-                "enabled" if value.is_null() || value.is_boolean() => {}
-                "max_calls_24h"
-                    if value.is_null()
-                        || value
-                            .as_u64()
-                            .is_some_and(|n| (1..=u64::from(u32::MAX)).contains(&n)) => {}
-                _ => {
-                    return Err(
-                        "Invalid worker setting. Check enabled and max_calls_24h in models.json."
-                            .into(),
-                    );
-                }
-            }
-        }
     }
     // Serde's type errors may include an entire rejected string.
     let limits = create::generator_limits(&models).map_err(|_| {

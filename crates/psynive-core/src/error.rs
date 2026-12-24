@@ -20,13 +20,6 @@ pub enum Error {
     Forgotten,
     /// The current deletion plan differs from the preview.
     ForgetChanged,
-    /// Notes cannot be saved during forgetting.
-    ForgetActive,
-    /// The next partner message resumes normal recording.
-    ForgetEnding,
-    InvalidConfirmation,
-    /// Execution failed and may have partially deleted records.
-    ForgetFailed(Box<Error>),
     SeedMismatch,
     PersonaMissing,
     PersonaSymlink,
@@ -58,10 +51,6 @@ impl fmt::Display for Error {
             Self::UnknownPartner => f.write_str("unknown partner"),
             Self::UnknownInput => f.write_str("unknown input for partner"),
             Self::ForgetChanged => f.write_str("forget plan changed since preview"),
-            Self::ForgetActive => f.write_str("forgetting is in progress"),
-            Self::ForgetEnding => f.write_str("forgetting ended on this turn"),
-            Self::InvalidConfirmation => f.write_str("invalid or expired forget confirmation"),
-            Self::ForgetFailed(e) => write!(f, "forgetting may have partially completed: {e}"),
             Self::Forgotten => f.write_str("input has been forgotten"),
             Self::SeedMismatch => f.write_str("a different seed is already registered"),
             Self::PersonaMissing => f.write_str("no persona exists for this ID"),
@@ -101,7 +90,6 @@ impl Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ForgetFailed(e) => Some(e),
             Self::Memory(e) => Some(e),
             Self::Sqlite(e) => Some(e),
             Self::Json(e) => Some(e),

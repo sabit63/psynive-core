@@ -48,7 +48,8 @@ impl SharedPersona {
     /// # Errors
     /// Returns [Error::Leased] while learning holds the lease, [Error::UtteranceMissing]
     /// for a missing original, or an error on invalid partner, cancellation or store
-    /// failure. A committed release resumes on the next operation or open.
+    /// failure. A committed release resumes on the next operation or open,
+    /// except for [Self::consolidation_status], which only reads the current state.
     pub fn release_turn_text(
         &self,
         partner: &str,

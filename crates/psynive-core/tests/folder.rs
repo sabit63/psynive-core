@@ -29,8 +29,19 @@ fn creation_publishes_seed_and_background_together_and_releases_lock() {
     assert_eq!(persona.dir(), dir);
     assert_eq!(persona.operate(Psynive::seed).unwrap(), seed());
     drop(Psynive::open(&dir).unwrap());
-    let mut chat = Conversation::open(&home, "aoi", "alice", "session").unwrap();
-    let docs = chat.turn("ORBIT782", 44, &c).unwrap().context.background;
+    let docs = persona
+        .operate(|sdk| {
+            sdk.record_utterance(
+                &UtteranceInput {
+                    text: "ORBIT782".into(),
+                    occurred_at: 44,
+                    ..utterance("alice")
+                },
+                &c,
+            )?;
+            Ok(context::context(sdk, "alice", "ORBIT782").background)
+        })
+        .unwrap();
     assert_eq!(docs.len(), 1);
     assert_eq!(docs[0].scope, BeliefScope::Partner("alice".into()));
     assert_eq!(docs[0].text, "ORBIT782");
@@ -92,36 +103,6 @@ fn creation_publishes_models_and_rejects_non_objects() {
         assert!(Persona::create(&home, &id, &seed(), &[], Some(invalid), &Cancel::new()).is_err());
         assert!(!invalid_dir.exists());
     }
-}
-
-#[test]
-fn conversation_refuses_a_folder_replaced_by_another_persona() {
-    let root = tempdir().unwrap();
-    let home = Home::resolve(Some(root.path())).unwrap();
-    let dir = home.persona_dir("aoi").unwrap();
-    let c = Cancel::new();
-    Persona::create(&home, "aoi", &seed(), &[], None, &c).unwrap();
-    let mut chat = Conversation::open(&home, "aoi", "alice", "chat").unwrap();
-    chat.turn("before", 1, &c).unwrap();
-    fs::rename(&dir, root.path().join("old")).unwrap();
-    let mut other = seed();
-    other.name.push('2');
-    Persona::create(&home, "aoi", &other, &[], None, &c).unwrap();
-    assert!(matches!(
-        chat.turn("after", 2, &c),
-        Err(Error::SeedMismatch)
-    ));
-    assert!(matches!(
-        chat.reply("after", 3, &c),
-        Err(Error::SeedMismatch)
-    ));
-    assert!(
-        Psynive::open(&dir)
-            .unwrap()
-            .list_traces("alice")
-            .unwrap()
-            .is_empty()
-    );
 }
 
 #[test]
@@ -221,17 +202,9 @@ fn opening_only_reads_the_seed_and_operations_require_an_existing_database() {
             Persona::open(&home, "aoi"),
             Err(Error::SeedMissing)
         ));
-        assert!(matches!(
-            Conversation::open(&home, "aoi", "alice", "chat"),
-            Err(Error::SeedMissing)
-        ));
     };
     assert!(matches!(
         Persona::open(&home, "aoi"),
-        Err(Error::PersonaMissing)
-    ));
-    assert!(matches!(
-        Conversation::open(&home, "aoi", "alice", "chat"),
         Err(Error::PersonaMissing)
     ));
     assert!(!dir.exists());
@@ -242,22 +215,11 @@ fn opening_only_reads_the_seed_and_operations_require_an_existing_database() {
     missing();
     sdk.import_seed(&seed()).unwrap();
     let persona = Persona::open(&home, "aoi").unwrap();
-    let mut chat = Conversation::open(&home, "aoi", "alice", "chat").unwrap();
-    assert_eq!(chat.seed(), &seed());
     assert!(persona.operate(Psynive::seed).unwrap_err().is_in_use());
-    assert!(
-        chat.turn("test", 1, &Cancel::new())
-            .unwrap_err()
-            .is_in_use()
-    );
     drop(sdk);
     fs::remove_file(dir.join("persona.db")).unwrap();
     assert!(matches!(
         persona.operate(Psynive::seed),
-        Err(Error::SeedMissing)
-    ));
-    assert!(matches!(
-        chat.reply("test", 2, &Cancel::new()),
         Err(Error::SeedMissing)
     ));
     assert!(!dir.join("persona.db").exists());
@@ -335,7 +297,6 @@ fn missing_or_empty_memory_blocks_new_and_existing_handles_without_recreation() 
     let cancel = Cancel::new();
     Persona::create(&home, "aoi", &seed(), &[], None, &cancel).unwrap();
     let persona = Persona::open(&home, "aoi").unwrap();
-    let mut chat = Conversation::open(&home, "aoi", "alice", "chat").unwrap();
     let memory = dir.join("memory.db");
     let lock = dir.join("memory.db.lock");
     fs::remove_file(&lock).unwrap();
@@ -358,16 +319,6 @@ fn missing_or_empty_memory_blocks_new_and_existing_handles_without_recreation() 
         unchanged();
         assert!(matches!(
             persona.operate(Psynive::seed),
-            Err(Error::MemoryMissing)
-        ));
-        unchanged();
-        assert!(matches!(
-            Conversation::open(&home, "aoi", "alice", "chat"),
-            Err(Error::MemoryMissing)
-        ));
-        unchanged();
-        assert!(matches!(
-            chat.turn("test", 1, &cancel),
             Err(Error::MemoryMissing)
         ));
         unchanged();
@@ -448,9 +399,18 @@ fn homes_and_ids_isolate_the_same_partner_and_session() {
     let targets = [(&first, "aoi"), (&first, "aoi-2"), (&second, "aoi")];
     for (n, (home, id)) in targets.into_iter().enumerate() {
         let persona = Persona::create(home, id, &seed(), &[], None, &cancel).unwrap();
-        let mut chat = Conversation::open(home, id, "rei", "same").unwrap();
-        assert_eq!(chat.dir(), persona.dir());
-        chat.turn("message", n as i64, &cancel).unwrap();
+        persona
+            .operate(|sdk| {
+                sdk.record_utterance(
+                    &UtteranceInput {
+                        session_id: "same".into(),
+                        occurred_at: n as i64,
+                        ..utterance("rei")
+                    },
+                    &cancel,
+                )
+            })
+            .unwrap();
     }
     for (n, (home, id)) in targets.into_iter().enumerate() {
         let traces = Persona::open(home, id)
@@ -488,7 +448,7 @@ fn invalid_ids_and_missing_personas_leave_home_absent() {
     }
     assert!(home.persona_dir(&"0".repeat(40)).is_ok());
     assert!(matches!(
-        Conversation::open(&home, "aoi", "rei", "same"),
+        Persona::open(&home, "aoi"),
         Err(Error::PersonaMissing)
     ));
     assert!(home.list().unwrap().is_empty());
@@ -950,14 +910,9 @@ fn existing_handles_never_recreate_deleted_personas_or_missing_databases() {
     let (_root, home, sdk) = setup_persona();
     drop(sdk);
     let persona = Persona::open(&home, "aoi").unwrap();
-    let mut chat = Conversation::open(&home, "aoi", "alice", "chat").unwrap();
     Persona::delete(&home, "aoi", false).unwrap();
     assert!(matches!(
         persona.operate(Psynive::seed),
-        Err(Error::PersonaMissing)
-    ));
-    assert!(matches!(
-        chat.turn("after", 1, &Cancel::new()),
         Err(Error::PersonaMissing)
     ));
     assert!(!persona.dir().exists());

@@ -677,6 +677,7 @@ fn checked_forget_detects_replaced_evidence_at_equal_counts() {
         1
     );
     let current = sdk.forget_preview("alice", &ids, &c).unwrap();
+    assert_ne!(preview.check.digest(), current.check.digest());
     assert_eq!(preview.links, current.links);
     assert_eq!(preview.beliefs, current.beliefs);
     assert_eq!(preview.traces, current.traces);
@@ -694,6 +695,10 @@ fn checked_forget_accepts_reordered_and_repeated_ids() {
     let b = message(&sdk, 2).input_id;
     let note = sdk.record_note("alice", "note", 3, None, &c).unwrap();
     let preview = sdk.forget_preview("alice", &[b, note, a, b], &c).unwrap();
+    let reordered = sdk.forget_preview("alice", &[a, b, note], &c).unwrap();
+    assert_eq!(preview.check.digest(), reordered.check.digest());
+    let subset = sdk.forget_preview("alice", &[a, b], &c).unwrap();
+    assert_ne!(preview.check.digest(), subset.check.digest());
     let report = sdk
         .forget_execute_checked("alice", &[a, b, note], &preview.check, &c)
         .unwrap();

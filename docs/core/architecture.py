@@ -132,7 +132,7 @@ for s, kind, llm in [("応答を作る", "host", True), ("提案を組む（任�
         llm_corner(x + w, top + 58)
     x += w + 8
 assert x - 8 <= IR, x
-muted(IL, top + 106, "Home で家と人格を探し、会話は Conversation、作成・削除・リセットは Persona で行う。")
+muted(IL, top + 106, "単体では Home・Persona・Psynive を使い、ホストの DB を借りるときは SharedPersona を使う。")
 muted(IL, top + 124, "psynive-ops learn は Persona::learner で models.json を読み、指定の処理を進める。")
 muted(IL, top + 142, "psynive-ops admin で、人が会話の原文を残して学びを取り消す。")
 x = IL

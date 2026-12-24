@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Draws the figure in docs/mcp/decisions.md: a persona hosted inside memnive.
+"""Draws the figure in docs/core/spec.md: a persona hosted inside memnive.
 
-usage: python3 docs/mcp/architecture.py docs/mcp/architecture.svg
+usage: python3 docs/core/shared.py docs/core/shared.svg
 Blue is memnive. Green is psynive-core, the persona SDK. White is a file or a database.
 The asserts fail when text runs past its box.
 """
@@ -94,7 +94,7 @@ chips(L, 78, [("memnive", "memnive"), ("psynive-core（人格の SDK）", "sdk")
 top = 124
 rect(L, top, R - L, 132, "box")
 text(IL, top + 24, "ホスト（Claude Code）", 14, weight="bold")
-muted(IL, top + 44, "応答を作るのは、ホストの AI。psynive-mcp は登録しない。道具の名前と引数は、人格のオンとオフで変わらない。")
+muted(IL, top + 44, "応答を作るのは、ホストの AI。道具の名前と引数は、人格のオンとオフで変わらない。")
 host_bottom = panel(IL, top + 58, COL, "MCP サーバー: memnive（1 つ）",
                     ["memory_read・memory_write・memory_forget"], "memnive")
 panel(RIGHT, top + 58, COL, "Hook: memnive（1 組）", ["ターンの開始と終了、道具のあと"], "memnive")
@@ -189,6 +189,5 @@ text(IL, settings_bottom + 24, "memnive の家（~/.memnive）", 13, weight="bol
 home_bottom = settings_bottom + 36
 out.insert(home_slot, f'<rect x="{L}" y="{home_top}" width="{R - L}" height="{home_bottom - home_top}" '
                       f'rx="8" fill="{fill}" stroke="{stroke}" stroke-width="1.4"/>')
-muted(L, home_bottom + 26, "単体の psynive-mcp は、~/.psynive に自分の家を持つ。memnive とは、一緒に登録しない。")
 
-write(sys.argv[1], home_bottom + 46)
+write(sys.argv[1], home_bottom + 20)

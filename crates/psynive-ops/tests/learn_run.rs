@@ -473,7 +473,7 @@ fn exhausted_persona_lock_stops_the_stage_while_partner_errors_do_not() {
     assert!(stops_partner_stage(&error));
     assert!(stops_partner_stage(&CoreError::CommitInUse));
     assert!(!stops_partner_stage(&CoreError::UnknownPartner));
-    assert!(!stops_partner_stage(&CoreError::ForgetActive));
+    assert!(!stops_partner_stage(&CoreError::ForgetChanged));
 }
 
 #[test]

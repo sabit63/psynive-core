@@ -1,8 +1,8 @@
 use super::*;
 use crate::tests::{setup_consolidation_persona, setup_persona, utterance};
 use crate::{
-    ApiError, ApiErrorKind, ConsolidationResult, Conversation, Embedder, ReflectionReply,
-    ReflectionRequest, TargetId, VectorTarget,
+    ApiError, ApiErrorKind, ConsolidationResult, Embedder, ReflectionReply, ReflectionRequest,
+    TargetId, VectorTarget,
 };
 use std::sync::{
     Arc,
@@ -380,8 +380,21 @@ fn vector_embedding_allows_conversation_and_retries_only_commit() {
     drop(sdk);
     let persona = Persona::open(&home, "aoi").unwrap();
     let (reply, result) = blocked_vector_step(&persona);
-    let mut chat = Conversation::open(&home, "aoi", "alice", "new").unwrap();
-    chat.prepare_context("hello", None, &c).unwrap();
+    persona
+        .operate(|sdk| {
+            sdk.prepare_turn_context(
+                &crate::TurnContextInput {
+                    partner_id: "alice".into(),
+                    session_id: "new".into(),
+                    query: "hello".into(),
+                    belief_budget: None,
+                    min_similarity: None,
+                },
+                None,
+                &c,
+            )
+        })
+        .unwrap();
 
     let held = Psynive::open(persona.dir()).unwrap();
     reply.send(Ok(())).unwrap();

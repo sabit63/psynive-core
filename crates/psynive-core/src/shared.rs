@@ -2,13 +2,13 @@ mod release;
 
 use crate::{
     AcquireConsolidation, AcquireReflection, BeliefScope, Cancel, ConsolidationLease,
-    ConsolidationRun, ContextBelief, EarlierSelection, Embedding, Error, FindMemoriesInput,
-    ForgetCheck, ForgetPreview, ForgetReport, InputId, LeaseOutcome, MemoryItem, MemoryPage,
-    NewBackground, Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result,
+    ConsolidationRun, ConsolidationStatus, ContextBelief, EarlierSelection, Embedding, Error,
+    FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LeaseOutcome, MemoryItem,
+    MemoryPage, NewBackground, Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result,
     SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput, SearchMemoriesOutput,
-    Seed, Trace, TurnContext, TurnContextInput, TurnMessage, validate_ids,
+    Seed, Trace, TurnContext, TurnContextInput, validate_ids,
 };
-use memnive_core::{Core, ScopeId};
+use memnive_core::{ConversationId, Core, SaveInput, SaveManyOutcome, ScopeId};
 use rusqlite::{OptionalExtension, params};
 use std::{path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -46,6 +46,59 @@ pub struct SharedTurnSelection<T, F> {
     pub belief_len: F,
 }
 
+/// One side of a turn, with its original UTC Unix timestamp in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnMessage<'a> {
+    pub text: &'a str,
+    pub occurred_at: i64,
+    pub dedupe_key: Option<&'a str>,
+}
+
+impl TurnMessage<'_> {
+    fn validate(&self, field: &'static str) -> Result<()> {
+        // save_many skips invalid entries, so check both bodies before saving either.
+        if self.text.trim().is_empty()
+            || self.text.contains('\0')
+            || self.text.chars().count() > 1_048_576
+        {
+            return Err(Error::Invalid(field));
+        }
+        if self.occurred_at < 0 {
+            return Err(Error::Invalid("occurred_at"));
+        }
+        Ok(())
+    }
+
+    fn validate_pair(self, reply: TurnMessage<'_>) -> Result<()> {
+        self.validate("message")?;
+        reply.validate("text")?;
+        if self.dedupe_key.is_some() && self.dedupe_key == reply.dedupe_key {
+            return Err(memnive_core::Error::Conflict.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn save_input(
+        self,
+        scope_id: ScopeId,
+        conversation_id: ConversationId,
+        speaker: String,
+        tag: &str,
+    ) -> SaveInput {
+        SaveInput {
+            scope_id,
+            environment_id: crate::ENVIRONMENT,
+            time_zone: None,
+            speaker: Some(speaker),
+            body: self.text.into(),
+            occurred_at: Some(self.occurred_at),
+            source_tag: Some(tag.into()),
+            conversation_id: Some(conversation_id),
+            dedupe_key: self.dedupe_key.map(|s| s.as_bytes().to_vec()),
+        }
+    }
+}
+
 struct TurnMatch {
     inputs: (InputId, InputId),
     exact: bool,
@@ -60,7 +113,73 @@ pub enum ScopePurpose {
     Background(BeliefScope),
 }
 
+// dedupe_scopes looks across the store. Keep host keys private to their scope.
+fn shared_turn_key(scope: ScopeId, key: &[u8]) -> Vec<u8> {
+    [b"psynive\0".as_slice(), scope.as_bytes(), key].concat()
+}
+
 impl Psynive {
+    // Leave provenance uncommitted so a shared persona can record the turn atomically.
+    fn record_pair(
+        &self,
+        partner: &str,
+        session_id: &str,
+        utterance: TurnMessage<'_>,
+        reply: TurnMessage<'_>,
+        cancel: &Cancel,
+    ) -> Result<(rusqlite::Transaction<'_>, InputId, InputId)> {
+        let name = self.seed()?.name;
+        crate::validate_distinct_partner(partner, &name)?;
+        // A shared save writes both originals together, even if provenance later
+        // rolls back. Reject a partial retry before session() can register a new ID.
+        let shared_retry = if let Some(scope) = self.scope(partner)? {
+            let (Some(u), Some(r)) = (utterance.dedupe_key, reply.dedupe_key) else {
+                return Err(Error::Invalid("dedupe_key"));
+            };
+            let keys = [u, r].map(|key| shared_turn_key(scope, key.as_bytes()));
+            let scopes = self.memory.dedupe_scopes(&keys, cancel)?;
+            let known = scopes[0].contains(&scope);
+            if known != scopes[1].contains(&scope) {
+                return Err(memnive_core::Error::Conflict.into());
+            }
+            known
+        } else {
+            false
+        };
+        let (scope, session) = self.session(partner, session_id, cancel)?;
+        let mut inputs = [
+            utterance.save_input(scope, session, partner.to_owned(), "utterance"),
+            reply.save_input(scope, session, name, "turn"),
+        ];
+        // A conflict in save_many would skip only that side. With one writer
+        // per persona, save on a known key can only match or reject it.
+        for input in &mut inputs {
+            let key = input
+                .dedupe_key
+                .as_mut()
+                .ok_or(Error::Invalid("dedupe_key"))?;
+            *key = shared_turn_key(scope, key);
+            if shared_retry {
+                let id = self.memory.save(input, cancel)?;
+                if self.is_forgotten(id)? {
+                    return Err(Error::Forgotten);
+                }
+            }
+        }
+        let saved = self.memory.save_many(&inputs, cancel)?;
+        let id = |outcome: &SaveManyOutcome| match outcome {
+            SaveManyOutcome::Saved(id) | SaveManyOutcome::Duplicate(id) => Ok(*id),
+            SaveManyOutcome::Conflict => Err(memnive_core::Error::Conflict),
+            SaveManyOutcome::Invalid(invalid) => Err(memnive_core::Error::Invalid(*invalid)),
+        };
+        let message_id = id(&saved[0])?;
+        let reply_id = id(&saved[1])?;
+        let tx = self.record_input(message_id, partner, "partner")?;
+        self.insert_owner(&tx, reply_id, partner, "persona")?;
+        self.insert_trace(&tx, partner, session_id, message_id, utterance.occurred_at)?;
+        Ok((tx, message_id, reply_id))
+    }
+
     // Released turns still have traces. The utterance approximates preparation,
     // which can precede the turn's commit by minutes.
     pub(super) fn last_supplied_turn(
@@ -210,6 +329,16 @@ impl SharedPersona {
     pub fn commit_reflection_attempt(&self, attempt: &ReflectionAttempt) -> Result<ReflectionRun> {
         self.ready(&Cancel::new())?
             .commit_reflection_attempt(attempt)
+    }
+
+    /// Checks readiness without writing to either store or resuming text releases.
+    /// See [Psynive::consolidation_status] for snapshot and error semantics.
+    pub fn consolidation_status(
+        &self,
+        input_limit_bytes: u32,
+        cancel: &Cancel,
+    ) -> Result<ConsolidationStatus> {
+        self.0.consolidation_status(input_limit_bytes, cancel)
     }
 
     /// Reserve consolidation input under the same lease as reflection.

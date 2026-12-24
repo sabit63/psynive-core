@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1150" width="800" height="1150" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Yu Gothic',sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1124" width="800" height="1124" font-family="'Hiragino Sans','Hiragino Kaku Gothic ProN','Noto Sans JP','Yu Gothic',sans-serif">
 <defs><marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#59636e"/></marker><marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#59636e"/></marker></defs>
-<rect x="0" y="0" width="800" height="1150" fill="#ffffff"/>
+<rect x="0" y="0" width="800" height="1124" fill="#ffffff"/>
 <text x="30.0" y="40.0" font-size="21" text-anchor="start" font-weight="bold" fill="#1f2328">memnive に載せた人格の構成</text>
 <text x="30.0" y="64.0" font-size="13" text-anchor="start" font-weight="normal" fill="#59636e">ホストに登録する MCP サーバーは memnive の 1 つ、Hook も 1 組。人格の SDK は、Worker が呼ぶ。</text>
 <rect x="30.0" y="78.0" width="70.8" height="26.0" rx="8" fill="#dbe9fb" stroke="#2b6cb0" stroke-width="1.4"/>
@@ -11,7 +11,7 @@
 <text x="367.4" y="95.5" font-size="12.5" text-anchor="middle" font-weight="normal" fill="#1f2328">ファイルと DB</text>
 <rect x="30.0" y="124.0" width="740.0" height="132.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
 <text x="46.0" y="148.0" font-size="14" text-anchor="start" font-weight="bold" fill="#1f2328">ホスト（Claude Code）</text>
-<text x="46.0" y="168.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">応答を作るのは、ホストの AI。psynive-mcp は登録しない。道具の名前と引数は、人格のオンとオフで変わらない。</text>
+<text x="46.0" y="168.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">応答を作るのは、ホストの AI。道具の名前と引数は、人格のオンとオフで変わらない。</text>
 <rect x="46.0" y="182.0" width="346.0" height="56.0" rx="8" fill="#dbe9fb" stroke="#2b6cb0" stroke-width="1.4"/>
 <text x="58.0" y="204.0" font-size="12.5" text-anchor="start" font-weight="bold" fill="#1f2328">MCP サーバー: memnive（1 つ）</text>
 <text x="58.0" y="224.0" font-size="11.5" text-anchor="start" font-weight="normal" fill="#1f2328">memory_read・memory_write・memory_forget</text>
@@ -98,5 +98,4 @@
 <text x="420.0" y="1036.0" font-size="11" text-anchor="start" font-weight="normal" fill="#1f2328">Scope の ID ごとに、人格・相手・用途を持つ</text>
 <text x="420.0" y="1054.0" font-size="11" text-anchor="start" font-weight="normal" fill="#1f2328">対応のない予約名の Scope は、読ませない</text>
 <text x="46.0" y="1092.0" font-size="13" text-anchor="start" font-weight="bold" fill="#1f2328">memnive の家（~/.memnive）</text>
-<text x="30.0" y="1130.0" font-size="12" text-anchor="start" font-weight="normal" fill="#59636e">単体の psynive-mcp は、~/.psynive に自分の家を持つ。memnive とは、一緒に登録しない。</text>
 </svg>

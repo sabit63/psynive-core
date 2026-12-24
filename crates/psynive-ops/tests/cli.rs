@@ -258,6 +258,14 @@ fn grouped_help_topics_and_version_are_stdout_only() {
             .1;
     }
     assert!(invoke(&["help", "delete"]).contains("--confirm"));
+    assert!(!invoke(&["help", "models"]).contains("worker"));
+    for action in ["enable", "disable"] {
+        let topic = invoke(&["help", "models", action]);
+        for section in ["reflection", "consolidation", "vector", "knowledge"] {
+            assert!(topic.contains(section), "{topic}");
+        }
+        assert!(!topic.contains("worker"), "{topic}");
+    }
     let topic = invoke(&["help", "models", "set"]);
     assert!(topic.contains("--dry-run") && topic.contains("--json"));
     assert_eq!(topic, invoke(&["models", "set", "--help"]));
@@ -327,7 +335,7 @@ fn json_model_plans_validate_without_writing_or_resolving_keys() {
         assert_eq!(models(&["show"])["knowledge"]["enabled"], enabled);
     }
     for invalid_settings in [
-        r#"{"worker":{"max_calls_24h":0}}"#,
+        r#"{"worker":{"enabled":true}}"#,
         r#"{"knowledge":{"model":"test","enabled":"secret-value"}}"#,
         r#"{"reflection":{"input_limit_bytes":"secret-value"}}"#,
         r#"{"vector":{"dimensions":"secret-value"}}"#,
@@ -351,6 +359,7 @@ fn json_model_plans_validate_without_writing_or_resolving_keys() {
 
 #[test]
 fn argument_errors_only_name_known_commands_and_options() {
+    let home = tempfile::tempdir().unwrap();
     for (args, reason, help) in [
         (
             &["delete", "--dry-run"][..],
@@ -366,6 +375,16 @@ fn argument_errors_only_name_known_commands_and_options() {
             &["models", "enable", "private-value", "--persona", "aoi"],
             "section",
             "help models enable",
+        ),
+        (
+            &["models", "enable", "worker", "--persona", "aoi"],
+            "section",
+            "help models enable",
+        ),
+        (
+            &["models", "disable", "worker", "--persona", "aoi"],
+            "section",
+            "help models disable",
         ),
         (
             &[
@@ -396,7 +415,11 @@ fn argument_errors_only_name_known_commands_and_options() {
             "help models",
         ),
     ] {
-        let output = Command::new(CLI).args(args).output().unwrap();
+        let output = Command::new(CLI)
+            .env("PSYNIVE_HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
         let message = String::from_utf8(output.stderr).unwrap();
@@ -407,64 +430,4 @@ fn argument_errors_only_name_known_commands_and_options() {
             "{message}"
         );
     }
-}
-
-#[test]
-fn background_add_wakes_only_after_success_and_ignores_wake_errors() {
-    use std::{fs, os::unix::fs::PermissionsExt};
-
-    let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home with spaces");
-    let bin = root.path().join("fake mcp");
-    let log = root.path().join("args");
-    let docs = root.path().join("backgrounds.json");
-    fs::write(
-        &bin,
-        r#"#!/bin/sh
-printf '%s\n' "$@" >> "$WAKE_LOG"
-echo ignored
-echo ignored >&2
-exit 1
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let invoke = |args: &[&str]| {
-        Command::new(CLI)
-            .env("PSYNIVE_HOME", &home)
-            .env("PSYNIVE_MCP_BIN", &bin)
-            .env("WAKE_LOG", &log)
-            .args(args)
-            .args(["--persona", "aoi"])
-            .output()
-            .unwrap()
-    };
-    let seed = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../psynive-verify/scripts/seed.json"
-    );
-    assert!(invoke(&["create", "--seed", seed]).status.success());
-    let add = || invoke(&["background", "add", "--backgrounds", docs.to_str().unwrap()]);
-    assert!(!add().status.success());
-    assert!(!log.exists());
-    fs::write(&docs, r#"[{"text":"background"}]"#).unwrap();
-    let output = add();
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty());
-    assert!(
-        !String::from_utf8(output.stdout)
-            .unwrap()
-            .contains("ignored")
-    );
-    assert_eq!(
-        fs::read_to_string(&log).unwrap(),
-        format!("worker\nwake\n--persona\naoi\n--home\n{}\n", home.display())
-    );
-
-    fs::write(&bin, "#!/bin/sh\nexec sleep 15\n").unwrap();
-    let start = std::time::Instant::now();
-    assert!(add().status.success());
-    assert!(start.elapsed() < std::time::Duration::from_secs(5));
-    fs::remove_file(&bin).unwrap();
-    assert!(add().status.success());
 }

@@ -127,6 +127,25 @@ pub enum AcquireConsolidation {
     Idle,
 }
 
+/// Snapshot of the next consolidation step. No work is reserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsolidationStatus {
+    /// No unanswered input is ready.
+    Idle,
+    /// The next input fits the supplied limit.
+    Pending,
+    /// The next input exceeds the supplied limit.
+    InputTooLarge {
+        required_bytes: usize,
+        limit_bytes: u32,
+    },
+    /// Reflection or consolidation holds the lease until this Unix millisecond.
+    Leased {
+        kind: ModelCallKind,
+        expires_at: i64,
+    },
+}
+
 #[derive(Debug)]
 pub enum LeaseOutcome {
     Reply(ReflectionReply),
@@ -381,6 +400,41 @@ impl Psynive {
         }
     }
 
+    /// Checks readiness without writing, reclaiming expired leases or calling a model.
+    /// Acquisition rechecks the state, which may change after this call.
+    ///
+    /// # Errors
+    /// Returns an error on cancellation or if the persona or its input cannot be read.
+    pub fn consolidation_status(
+        &self,
+        input_limit_bytes: u32,
+        cancel: &Cancel,
+    ) -> Result<ConsolidationStatus> {
+        cancel.check()?;
+        if let Some(info) = self.active_lease()? {
+            return Ok(ConsolidationStatus::Leased {
+                kind: info.kind,
+                expires_at: info.expires_at,
+            });
+        }
+        match Self::check_consolidation_step(
+            self.read_consolidation()?,
+            || input_limit_bytes,
+            cancel,
+        ) {
+            Ok(None) => Ok(ConsolidationStatus::Idle),
+            Ok(Some(_)) => Ok(ConsolidationStatus::Pending),
+            Err(Error::ConsolidationInputTooLarge {
+                required_bytes,
+                limit_bytes,
+            }) => Ok(ConsolidationStatus::InputTooLarge {
+                required_bytes,
+                limit_bytes,
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Shares the persona's single lease with reflection.
     pub fn acquire_consolidation_lease(
         &self,
@@ -394,7 +448,12 @@ impl Psynive {
                 expires_at: info.expires_at,
             });
         }
-        let Some(material) = self.prepare_consolidation_step(|| input_limit_bytes, cancel)? else {
+        let Some(material) = Self::check_consolidation_step(
+            self.prepare_consolidation(cancel)?,
+            || input_limit_bytes,
+            cancel,
+        )?
+        else {
             return Ok(AcquireConsolidation::Idle);
         };
         let (token, expires_at) =

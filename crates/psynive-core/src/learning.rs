@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// models.json as read by `Persona::learner` and `Conversation::load_embedding`.
+/// models.json as read by `Persona::learner`.
 pub struct ModelsJson(Map<String, Value>);
 
 impl ModelsJson {
@@ -33,7 +33,7 @@ impl ModelsJson {
         }
     }
 
-    pub(crate) fn embedding(
+    fn embedding(
         &self,
         partner_id: &str,
         key: &dyn Fn(&str) -> Option<String>,

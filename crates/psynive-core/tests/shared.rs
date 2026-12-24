@@ -212,7 +212,8 @@ fn shared_personas_isolate_context_search_and_recover_interrupted_forgetting() {
         let &(scope, _) = bindings.iter().find(|(_, p)| p == &purpose).unwrap();
         let name = &all.iter().find(|s| s.id == scope).unwrap().name;
         assert!(is_shared_scope_name(name));
-        assert!(core.get(scope, input, c).unwrap().is_some());
+        let stored = core.get(scope, input, c).unwrap().unwrap();
+        assert_eq!(stored.attributes.environment_id, ENVIRONMENT);
         assert!(
             other
                 .scope_bindings(c)

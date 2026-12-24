@@ -121,8 +121,8 @@ fn models() -> Command {
                 .arg(dry_run())
                 .arg(json()),
         )
-        .subcommand(toggle("enable", "Enable a model or the worker"))
-        .subcommand(toggle("disable", "Disable a model or the worker"))
+        .subcommand(toggle("enable", "Enable a model"))
+        .subcommand(toggle("disable", "Disable a model"))
 }
 
 fn learn() -> Command {

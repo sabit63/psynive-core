@@ -13,6 +13,11 @@ fn delimiter(value: &str, minimum: usize) -> String {
     "`".repeat(delimiter_len(value, minimum))
 }
 
+/// A backtick fence longer than any backtick run in `text`, so `text` cannot close it.
+pub fn fence(text: &str) -> String {
+    delimiter(text, 3)
+}
+
 pub(super) fn text_bytes(value: &str) -> usize {
     value.len() + 2 * delimiter_len(value, 3) + "text\n\n\n".len()
 }
@@ -32,7 +37,7 @@ fn code_span(out: &mut String, value: &str) {
 }
 
 pub(super) fn text(out: &mut String, value: &str) {
-    let fence = delimiter(value, 3);
+    let fence = fence(value);
     // The final LF belongs to the framing, even if the value already ends in CR or LF.
     writeln!(out, "{fence}text\n{value}\n{fence}").expect("writing to a String cannot fail");
 }
