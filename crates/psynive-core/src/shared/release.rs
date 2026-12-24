@@ -25,7 +25,7 @@ const MARK: &str = "
             LEFT JOIN forgotten_input r ON r.input_id = s.reply_id
             WHERE s.partner_id = ?1 AND s.text_state = 'present'
               AND (u.input_id IS NULL OR r.input_id IS NULL)
-            WINDOW newer AS (ORDER BY s.completed_at DESC, s.turn_id DESC
+            WINDOW newer AS (ORDER BY s.turn_id DESC
                              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
         ) AS older
         WHERE complete >= 20
@@ -42,7 +42,8 @@ impl SharedPersona {
     /// conversation without support, except sources and beliefs read by rules.
     /// Keeps the partner's latest 20 complete pairs across sessions and all belief and value
     /// evidence. With learning enabled, also keeps all pending pairs and the latest
-    /// 20 reviewed pairs. Returns the number newly selected and released by this call.
+    /// 20 reviewed pairs. Both limits use save order because device clocks can differ.
+    /// Returns the number newly selected and released by this call.
     ///
     /// # Errors
     /// Returns [Error::Leased] while learning holds the lease, [Error::UtteranceMissing]

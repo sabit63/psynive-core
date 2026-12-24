@@ -166,6 +166,28 @@ fn disabled_keeps_twenty_and_released_ids_still_reach_forgetting() {
     assert_eq!(sdk.turn_of_input("alice", old[0].1).unwrap(), Some(old[0]));
 }
 
+#[test]
+fn a_new_turn_from_a_slow_clock_survives_release() {
+    let (_dir, sdk) = setup();
+    let c = &Cancel::new();
+    let mut saved = turns(&sdk, "normal", 1..=20);
+    saved.push(pair(&sdk, "slow", 1, 2, "Just saved", Supplied));
+
+    assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 1);
+    assert_eq!(originals(&sdk), ids(&saved[1..]));
+}
+
+#[test]
+fn twenty_turns_from_a_fast_clock_do_not_evict_a_later_normal_turn() {
+    let (_dir, sdk) = setup();
+    let c = &Cancel::new();
+    let mut saved = turns(&sdk, "fast", 1001..=1020);
+    saved.push(pair(&sdk, "normal", 100, 101, "Just saved", Supplied));
+
+    assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 1);
+    assert_eq!(originals(&sdk), ids(&saved[1..]));
+}
+
 fn forget_one(sdk: &SharedPersona, id: InputId) {
     let c = &Cancel::new();
     let preview = sdk.forget_preview("alice", &[id], c).unwrap();
@@ -279,7 +301,9 @@ fn releasing_an_oversized_input_keeps_the_partner_blocked() {
 fn pending_and_twenty_reviewed_survive_even_when_blocked() {
     let (_dir, sdk) = setup();
     let c = &Cancel::new();
-    let reviewed = turns(&sdk, "past", 1..=25);
+    let mut reviewed = turns(&sdk, "past", 2..=25);
+    // The last saved pair has the earliest timestamp in the reviewed window.
+    reviewed.extend(turns(&sdk, "past", 1..=1));
     for _ in 0..2 {
         Fake::new(&[EMPTY]).run(&sdk.0);
     }
@@ -321,11 +345,15 @@ fn pending_and_twenty_reviewed_survive_even_when_blocked() {
 }
 
 #[test]
-fn completion_order_and_surviving_anchors_precede_session_and_message_limits() {
+fn save_order_and_surviving_anchors_precede_session_and_message_limits() {
     let (_dir, sdk) = setup();
     let c = &Cancel::new();
-    // The latest utterances finish first. They must not consume any earlier session slots.
+    // The latest utterance timestamps belong to older saves. They must not consume session slots.
     pair(&sdk, "tie", 0, 200, "gone", Supplied);
+    for at in 21..=24 {
+        pair(&sdk, &format!("old{at}"), at, 100, "gone", Supplied);
+    }
+    pair(&sdk, "mixed", 25, 100, "gone", Supplied);
     let mut kept = vec![];
     for at in 1..=20 {
         kept.push(pair(
@@ -337,10 +365,6 @@ fn completion_order_and_surviving_anchors_precede_session_and_message_limits() {
             Supplied,
         ));
     }
-    for at in 21..=24 {
-        pair(&sdk, &format!("old{at}"), at, 100, "gone", Supplied);
-    }
-    pair(&sdk, "mixed", 25, 100, "gone", Supplied);
     assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 6);
     assert_eq!(originals(&sdk), ids(&kept));
     let window = sdk.memory_context("alice", kept[0].0, 1, 1, c).unwrap();
