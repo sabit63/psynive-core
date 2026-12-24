@@ -367,6 +367,37 @@ fn argument_errors_only_name_known_commands_and_options() {
             "help delete",
         ),
         (
+            &["create", "--persona", "new"],
+            "either --seed or --from",
+            "help create",
+        ),
+        (
+            &[
+                "create",
+                "--persona",
+                "new",
+                "--seed",
+                "private-value",
+                "--from",
+                "old",
+            ],
+            "--from cannot be combined with --seed",
+            "help create",
+        ),
+        (
+            &[
+                "create",
+                "--persona",
+                "new",
+                "--from",
+                "old",
+                "--backgrounds",
+                "private-value",
+            ],
+            "--from cannot be combined with --seed or --backgrounds",
+            "help create",
+        ),
+        (
             &["models", "set", "--persona", "private-value"],
             "--file",
             "help models set",

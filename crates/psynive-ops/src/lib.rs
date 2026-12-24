@@ -224,7 +224,7 @@ fn run(
     }
     let output = match command.as_str() {
         "ls" => list(&matches)?,
-        "create" => create::run(&matches)?,
+        "create" => create::run(&matches, cancel)?,
         "delete" | "reset" => {
             return manage::command(&command, &matches, out, prompt, cancel);
         }

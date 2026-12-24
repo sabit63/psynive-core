@@ -187,6 +187,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 |---|---|---|
 | 開く | `Psynive::open` | フォルダと 2 つの DB を、なければ作って開く |
 | 取り込む | `import_seed`、`seed` | Seed を取り込む。同じものの再送は通す。異なるものは `SeedMismatch`、取り込み前の読取りは `SeedMissing` である |
+| 新しい人格のひな形 | `seed_template(cancel)` | 取り込んだ当初の Seed と現在の共通の背景を `SeedTemplate`（`seed`、`backgrounds`）で返す。`Persona::create` に渡して新しい人格を作れる |
 | 入力の目安 | `Psynive::seed_fit` | Seed を検証し、会話、相手の考え、まとめの候補を含まない内省とまとめの入力のバイト数を `SeedFit`（`reflection_bytes`、`consolidation_bytes`）で返す。上限と照らすのはホストである |
 | 背景 | `record_background`、`record_backgrounds`、`forget_background` | 共通か、その相手の背景を追記し、`InputId` を返す。まとめて追記するときは相手の ID をすべて確かめてから保存し、文と時刻から作った重複防止のキーを渡す。同じ範囲に同じ文と時刻の背景があれば、その ID を返す。指定の背景を、記憶の側だけで削除する |
 | 背景のファイル | `BackgroundsJson::parse` | 背景の JSON（運用の仕様 2.1.2 の形）を検査し、入力の要素の数（`input_count`）と、同じ範囲・文・時刻をまとめたあとの背景（`backgrounds`）を返す。人格を開かず、何も保存しない。誤りは、0 から数えた位置（`background[3]` の形）と理由で返し、`text` の値は含めない（知らない欄の名前は理由に出る）。`psynive-ops` とホストが同じ検査を使う |

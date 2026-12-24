@@ -45,6 +45,7 @@ pub use context::{
 pub use error::{Error, Result};
 pub use folder::{
     DeleteReport, NewBackground, Persona, PersonaTargetInfo, ResetOptions, ResetReport,
+    SeedTemplate,
 };
 pub use forget::{ForgetCheck, ForgetPreview, ForgetReport};
 pub use history::{Change, EventKind, EvolutionEvent};

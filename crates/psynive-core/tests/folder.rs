@@ -1153,3 +1153,120 @@ fn active_knowledge_lease_blocks_delete_and_both_reset_modes() {
         Persona::delete(&home, "aoi", false).unwrap();
     }
 }
+
+#[test]
+fn seed_template_round_trips_the_original_seed_without_experience() {
+    let dir = tempdir().unwrap();
+    let c = &Cancel::new();
+    let mut original = Seed {
+        revisable_beliefs: vec!["Ask first.".into()],
+        value_shift_steps: 2,
+        voice: json!({"first_person": "私", "style": ["簡潔に。", "丁寧に。"]}),
+        ..detailed_seed()
+    };
+    original.traits[0].baseline = 0.8_f64.next_down();
+    original.values[1].priority = 0.2_f64.next_up();
+    let sdk = Psynive::open(dir.path()).unwrap();
+    assert!(matches!(sdk.seed_template(c), Err(Error::SeedMissing)));
+    sdk.import_seed(&original).unwrap();
+    let t = sdk
+        .record_utterance(&utterance("alice"), c)
+        .unwrap()
+        .trace_id;
+    apply(
+        &sdk,
+        &[t],
+        vec![create(ProposedScope::Global, "Learned", &[t])],
+    );
+    sdk.record_note("alice", "note", 123, None, c).unwrap();
+    sdk.record_background(
+        &BeliefScope::Partner("alice".into()),
+        "private",
+        None,
+        None,
+        c,
+    )
+    .unwrap();
+    drop(sdk);
+
+    let sdk = Psynive::open(dir.path()).unwrap();
+    let before = sdk.local_scopes(c).unwrap();
+    let template = sdk.seed_template(c).unwrap();
+    assert!(template.backgrounds.is_empty());
+    assert_eq!(sdk.local_scopes(c).unwrap(), before);
+    assert_eq!(template.seed, original);
+    let json = serde_json::to_vec(&template.seed).unwrap();
+    let reparsed: Seed = serde_json::from_slice(&json).unwrap();
+    assert_eq!(reparsed, original);
+    let copy_dir = tempdir().unwrap();
+    Psynive::open(copy_dir.path())
+        .unwrap()
+        .import_seed(&reparsed)
+        .unwrap();
+    let copy = Psynive::open(copy_dir.path()).unwrap();
+    assert_eq!(copy.seed().unwrap(), original);
+    assert!(
+        copy.list_beliefs("alice")
+            .unwrap()
+            .iter()
+            .all(|b| b.is_seed)
+    );
+    assert!(
+        sdk.list_beliefs("alice")
+            .unwrap()
+            .iter()
+            .any(|b| !b.is_seed && b.statement == "Learned")
+    );
+}
+
+#[test]
+fn seed_template_sorts_all_global_pages_stably_and_keeps_duplicates() {
+    use BeliefScope::{Global, Partner};
+    let (dir, sdk) = setup();
+    let c = &Cancel::new();
+    let host = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let shared = SharedPersona::open(&dir.path().join("shared"), host.clone()).unwrap();
+    shared.import_seed(&seed()).unwrap();
+    let other = SharedPersona::open(&dir.path().join("other"), host).unwrap();
+    other.import_seed(&seed()).unwrap();
+    other
+        .record_background(&Global, "other persona", None, None, c)
+        .unwrap();
+    assert!(shared.seed_template(c).unwrap().backgrounds.is_empty());
+    assert!(shared.scope_bindings(c).unwrap().is_empty());
+
+    let deleted = sdk
+        .record_background(&Global, "deleted", None, None, c)
+        .unwrap();
+    sdk.forget_background(&Global, &[deleted], c).unwrap();
+    let save = |scope: BeliefScope, text: &str, time| {
+        sdk.record_background(&scope, text, time, None, c).unwrap();
+        shared
+            .record_background(&scope, text, time, None, c)
+            .unwrap();
+        NewBackground {
+            scope,
+            text: text.into(),
+            occurred_at: time,
+        }
+    };
+    save(Partner("alice".into()), "private", None);
+    let future = save(Global, "future", Some(4_102_444_800_000));
+    let undated = save(Global, "undated", None);
+    // Equal timestamps straddle the page boundary. The oldest entries come last.
+    let ties = (0..100)
+        .map(|i| save(Global, &format!("same time {i}"), Some(1_234)))
+        .collect::<Vec<_>>();
+    let millis = save(Global, "duplicate", Some(1_233));
+    let epoch = save(Global, "epoch", Some(0));
+    let duplicate = save(Global, "duplicate", Some(1_233));
+    let mut backgrounds = vec![epoch, millis, duplicate];
+    backgrounds.extend(ties);
+    backgrounds.extend([undated, future]);
+    let expected = SeedTemplate {
+        seed: seed(),
+        backgrounds,
+    };
+    assert_eq!(sdk.seed_template(c).unwrap(), expected);
+    assert_eq!(shared.seed_template(c).unwrap(), expected);
+}

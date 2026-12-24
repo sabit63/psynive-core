@@ -1,13 +1,13 @@
 use crate::Result;
 use psynive_core::{
     BackgroundsJson, BeliefScope, Cancel, GeneratorSettings, Learning, ModelsJson, NewBackground,
-    Persona, Psynive, Seed,
+    Persona, Psynive, Seed, SeedTemplate,
 };
 use serde::{
     Deserialize, Deserializer,
     de::{MapAccess, Visitor, value::MapAccessDeserializer},
 };
-use std::{fmt, fs, marker::PhantomData};
+use std::{collections::HashSet, fmt, fs, marker::PhantomData};
 
 // Deserialize directly from the map so duplicate fields reach the struct's visitor.
 pub(super) struct Object<T>(pub(super) T);
@@ -45,25 +45,28 @@ pub(super) fn read_input<T>(path: &str, parse: impl FnOnce(Vec<u8>) -> Result<T>
 pub(crate) fn read_seed(path: &str) -> Result<Seed> {
     read_input(path, |bytes| {
         let Object(seed): Object<Seed> = serde_json::from_slice(&bytes)?;
-        // The adapters render voice as a first person and lines of style.
-        let valid = match &seed.voice {
-            serde_json::Value::Null => true,
-            serde_json::Value::Object(fields) => {
-                fields.iter().all(|(key, value)| match key.as_str() {
-                    "first_person" => value.is_string(),
-                    "style" => value
-                        .as_array()
-                        .is_some_and(|lines| lines.iter().all(serde_json::Value::is_string)),
-                    _ => false,
-                })
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err("Invalid voice format in Seed.".into());
-        }
+        validate_voice(&seed)?;
         Ok(seed)
     })
+}
+
+fn validate_voice(seed: &Seed) -> Result<()> {
+    // The adapters render voice as a first person and lines of style.
+    let valid = match &seed.voice {
+        serde_json::Value::Null => true,
+        serde_json::Value::Object(fields) => fields.iter().all(|(key, value)| match key.as_str() {
+            "first_person" => value.is_string(),
+            "style" => value
+                .as_array()
+                .is_some_and(|lines| lines.iter().all(serde_json::Value::is_string)),
+            _ => false,
+        }),
+        _ => false,
+    };
+    if !valid {
+        return Err("Invalid voice format in Seed.".into());
+    }
+    Ok(())
 }
 
 // Missing fields default to None. An explicit null is not a string.
@@ -81,29 +84,29 @@ pub(crate) fn backgrounds(path: &str) -> Result<Vec<NewBackground>> {
 }
 
 pub(crate) fn background_counts(docs: &[NewBackground]) -> String {
-    let global = docs
-        .iter()
-        .filter(|doc| doc.scope == BeliefScope::Global)
-        .count();
-    let partner = docs.len() - global;
+    let mut seen = HashSet::new();
+    let mut global = 0;
+    for doc in docs {
+        let partner = match &doc.scope {
+            BeliefScope::Global => None,
+            BeliefScope::Partner(id) => Some(id),
+        };
+        if seen.insert((partner, &doc.text, doc.occurred_at)) && partner.is_none() {
+            global += 1;
+        }
+    }
+    let partner = seen.len() - global;
     format!("{global} global backgrounds, {partner} partner backgrounds")
 }
 
 #[cfg(test)]
 pub(super) fn command(args: impl Iterator<Item = String>) -> Result<String> {
-    run(&crate::test_args("create", args)?)
+    run(&crate::test_args("create", args)?, &Cancel::new())
 }
 
-pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
+pub(super) fn run(matches: &clap::ArgMatches, cancel: &Cancel) -> Result<String> {
     let target = crate::Target::from_args(matches)?;
-    let seed_path = crate::cli::required(matches, "seed")?;
-    let seed = read_seed(seed_path)?;
-    let docs = matches
-        .get_one::<String>("backgrounds")
-        .map(String::as_str)
-        .map(backgrounds)
-        .transpose()?
-        .unwrap_or_default();
+    let from = matches.get_one::<String>("from");
     let models_path = matches.get_one::<String>("models").map(String::as_str);
     let models = models_path
         .map(|path| {
@@ -122,38 +125,79 @@ pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
             })
         })
         .transpose()?;
+    let already_exists = || {
+        format!(
+            "Persona '{}' already exists in {}. Create the corrected persona under a new ID.",
+            target.id,
+            target.home.dir().display()
+        )
+    };
+    let (seed, docs, source) = if let Some(id) = from {
+        if id == &target.id {
+            return Err("--from and --persona must specify different IDs.".into());
+        }
+        let dir = target.home.persona_dir(&target.id)?;
+        match fs::symlink_metadata(dir) {
+            Ok(_) => return Err(already_exists().into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let source = format!("Source persona '{}'", crate::single_line(id));
+        let SeedTemplate { seed, backgrounds } = Persona::open(&target.home, id)
+            .and_then(|persona| persona.operate(|sdk| sdk.seed_template(cancel)))
+            .map_err(|error| {
+                if error.is_in_use() {
+                    format!("{source} is in use. Wait and try again.")
+                } else {
+                    format!("{source}: {error}")
+                }
+            })?;
+        validate_voice(&seed).map_err(|error| format!("{source}: {error}"))?;
+        (seed, backgrounds, source)
+    } else {
+        let path = crate::cli::required(matches, "seed")?;
+        let seed = read_seed(path)?;
+        let docs = matches
+            .get_one::<String>("backgrounds")
+            .map(String::as_str)
+            .map(backgrounds)
+            .transpose()?
+            .unwrap_or_default();
+        (seed, docs, path.to_owned())
+    };
     let limits = models.as_ref().map_or([None, None], |(_, limits)| *limits);
-    let sizes = check_seed_fit(&seed, seed_path, models_path, limits)?;
+    let sizes = check_seed_fit(&seed, &source, models_path, limits, from.is_some())?;
     Persona::create(
         &target.home,
         &target.id,
         &seed,
         &docs,
         models.as_ref().map(|(bytes, _)| bytes.as_slice()),
-        &Cancel::new(),
+        cancel,
     )
     .map_err(|error| -> Box<dyn std::error::Error> {
         match error {
             psynive_core::Error::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let home = target.home.dir().display();
-                format!(
-                    "Persona '{}' already exists in {home}. Create the corrected persona under a new ID.",
-                    target.id
-                )
-                .into()
+                already_exists().into()
             }
             error => error.into(),
         }
     })?;
+    let counts = background_counts(&docs);
     let imported = format!(
-        "Imported: {} fixed beliefs, {} revisable beliefs, {} traits, {} values, {}.",
+        "Imported: {} fixed beliefs, {} revisable beliefs, {} traits, {} values, {counts}.",
         seed.beliefs.len(),
         seed.revisable_beliefs.len(),
         seed.traits.len(),
         seed.values.len(),
-        background_counts(&docs)
     );
-    Ok(format!("{imported}\n{sizes}"))
+    let mut output = format!("{imported}\n{sizes}");
+    if from.is_some() {
+        output.push_str(
+            "\nPartner backgrounds and model settings were not copied from the source persona.",
+        );
+    }
+    Ok(output)
 }
 
 pub(super) fn generator_limits(models: &ModelsJson) -> Result<[Option<u32>; 2]> {
@@ -168,11 +212,17 @@ pub(super) fn generator_limits(models: &ModelsJson) -> Result<[Option<u32>; 2]> 
 
 pub(super) fn check_seed_fit(
     seed: &Seed,
-    seed_path: &str,
+    seed_source: &str,
     models_path: Option<&str>,
     [reflection_limit, consolidation_limit]: [Option<u32>; 2],
+    from_persona: bool,
 ) -> Result<String> {
-    let fit = Psynive::seed_fit(seed).map_err(|error| format!("{seed_path}: {error}"))?;
+    let advice = if from_persona {
+        "Raise the limit or choose a different source persona with --from."
+    } else {
+        "Shorten the Seed or raise the limit."
+    };
+    let fit = Psynive::seed_fit(seed).map_err(|error| format!("{seed_source}: {error}"))?;
     let inputs = [
         (
             "Reflection",
@@ -193,7 +243,7 @@ pub(super) fn check_seed_fit(
             let limit = limit.filter(|&limit| bytes > limit as usize)?;
             let path = models_path?;
             Some(format!(
-                "{seed_path}: The Seed needs {bytes} bytes of {section} input before any experience, above input_limit_bytes {limit} in models.json ({path}). Shorten the Seed or raise the limit."
+                "{seed_source}: The Seed needs {bytes} bytes of {section} input before any experience, above input_limit_bytes {limit} in models.json ({path}). {advice}"
             ))
         })
         .collect();

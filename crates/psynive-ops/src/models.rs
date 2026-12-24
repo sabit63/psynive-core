@@ -210,7 +210,7 @@ fn validate(bytes: &[u8], seed: &Seed, source: &str) -> Result<()> {
         .map_err(
             |_| "Invalid knowledge settings. Check the knowledge fields and types in models.json.",
         )?;
-    create::check_seed_fit(seed, "Persona", Some(source), limits)?;
+    create::check_seed_fit(seed, "Persona", Some(source), limits, false)?;
     Ok(())
 }
 

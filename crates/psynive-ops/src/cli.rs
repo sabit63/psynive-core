@@ -1,6 +1,6 @@
 //! Command definitions shared by the binary, library and help renderer.
 use clap::{
-    Arg, ArgAction, Command,
+    Arg, ArgAction, ArgGroup, Command,
     error::{ContextKind, ContextValue, ErrorKind},
 };
 use std::fmt::Write;
@@ -199,9 +199,12 @@ pub(super) fn root() -> Command {
         .defer(grouped_help)
         .after_help("Run psynive-ops help <command> for details.\nFor values starting with --, use --partner=<id>, --text=<text> or --query=<text>.")
         .subcommand(Command::new("ls").about("List personas and report damaged entries").arg(home()).arg(json()))
-        .subcommand(persona("create", "Create a persona from a seed")
-            .arg(option("seed", "FILE", "Seed JSON file").required(true))
-            .arg(option("backgrounds", "FILE", "Initial backgrounds JSON file"))
+        .subcommand(persona("create", "Create a persona from a seed file or an existing persona")
+            .group(ArgGroup::new("source").args(["seed", "from"]).required(true))
+            .arg(option("seed", "FILE", "Seed JSON file"))
+            .arg(option("from", "ID", "Use the seed and global backgrounds of a persona in this home")
+                .conflicts_with("backgrounds"))
+            .arg(option("backgrounds", "FILE", "Initial backgrounds JSON file (with --seed only)"))
             .arg(option("models", "FILE", "Initial models.json")))
         .subcommand(manage("delete", "Remove a persona or its symlink"))
         .subcommand(manage("reset", "Reset a persona and keep its seed and model settings")
@@ -284,9 +287,21 @@ impl Diagnostics {
             (ErrorKind::MissingRequiredArgument, Some(name)) => {
                 format!("Missing required argument: {name}.")
             }
+            (ErrorKind::MissingRequiredArgument, None) if topic.get_name() == "create" => {
+                "Specify either --seed or --from.".into()
+            }
             (ErrorKind::MissingRequiredArgument, None) => "Missing a required argument.".into(),
             (ErrorKind::MissingSubcommand, _) => "Choose a command.".into(),
             (ErrorKind::InvalidSubcommand, _) => "Unknown command.".into(),
+            (ErrorKind::ArgumentConflict, _)
+                if topic.get_name() == "create"
+                    && args.iter().any(|arg| arg == "--from")
+                    && args
+                        .iter()
+                        .any(|arg| matches!(arg.as_str(), "--seed" | "--backgrounds")) =>
+            {
+                "--from cannot be combined with --seed or --backgrounds.".into()
+            }
             (ErrorKind::ArgumentConflict, Some(name)) => format!("Use {name} only once."),
             (ErrorKind::InvalidValue | ErrorKind::ValueValidation, Some(name)) => {
                 format!("Provide a valid value for {name}.")

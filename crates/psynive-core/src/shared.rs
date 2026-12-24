@@ -6,7 +6,7 @@ use crate::{
     FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LeaseOutcome, MemoryItem,
     MemoryPage, NewBackground, Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result,
     SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput, SearchMemoriesOutput,
-    Seed, Trace, TurnContext, TurnContextInput, validate_ids,
+    Seed, SeedTemplate, Trace, TurnContext, TurnContextInput, validate_ids,
 };
 use memnive_core::{ConversationId, Core, SaveInput, SaveManyOutcome, ScopeId};
 use rusqlite::{OptionalExtension, params};
@@ -284,6 +284,17 @@ impl SharedPersona {
 
     pub fn seed(&self) -> Result<Seed> {
         self.ready(&Cancel::new())?.seed()
+    }
+
+    /// Extracts this persona's original seed and global backgrounds in [Psynive::seed_template] order.
+    ///
+    /// Background pages do not share a single snapshot. The caller must prevent
+    /// concurrent writes while this method runs.
+    ///
+    /// # Errors
+    /// Returns an error if cancelled, pending releases fail or the template cannot be read.
+    pub fn seed_template(&self, cancel: &Cancel) -> Result<SeedTemplate> {
+        self.ready(cancel)?.seed_template(cancel)
     }
 
     /// Lists the bindings to persist in the host configuration after writes.

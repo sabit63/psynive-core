@@ -16,11 +16,59 @@ pub struct Persona {
 }
 
 /// A document to import alongside the seed.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewBackground {
     pub scope: BeliefScope,
     pub text: String,
     pub occurred_at: Option<i64>,
+}
+
+/// The starting material for a new persona, without experience or model settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedTemplate {
+    /// The original seed, including its initial revisable beliefs.
+    pub seed: Seed,
+    /// Remaining global backgrounds, oldest first, including duplicates.
+    pub backgrounds: Vec<NewBackground>,
+}
+
+impl Psynive {
+    /// Extracts the original seed and global backgrounds for [Persona::create].
+    ///
+    /// Undated backgrounds sort by save time but remain undated. Ties retain
+    /// save order. Only the subsequent import deduplicates equal documents.
+    ///
+    /// # Errors
+    /// Returns an error if cancelled or if the seed or backgrounds cannot be read.
+    pub fn seed_template(&self, cancel: &Cancel) -> Result<SeedTemplate> {
+        let seed = self.seed()?;
+        let mut memories = Vec::new();
+        if let Some(scope_id) = self.named_scope("background", false, cancel)? {
+            let mut after = None;
+            loop {
+                let page = self.memory.export_memories(scope_id, 100, after, cancel)?;
+                memories.extend(page.memories);
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+        memories.sort_by_key(|item| {
+            item.attributes
+                .occurred_at
+                .unwrap_or(item.attributes.saved_at)
+        });
+        let backgrounds = memories
+            .into_iter()
+            .map(|item| NewBackground {
+                scope: BeliefScope::Global,
+                text: item.body,
+                occurred_at: item.attributes.occurred_at,
+            })
+            .collect();
+        Ok(SeedTemplate { seed, backgrounds })
+    }
 }
 
 impl Persona {

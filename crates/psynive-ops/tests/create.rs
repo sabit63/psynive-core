@@ -495,3 +495,160 @@ fn create_counts_distinct_backgrounds_by_scope_text_and_instant() {
         "{output}"
     );
 }
+
+fn create_from(home: &Path, id: &str, from: &str, extra: &[&str]) -> Result<String> {
+    command(
+        [
+            "--home",
+            home.to_str().unwrap(),
+            "--persona",
+            id,
+            "--from",
+            from,
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(String::from),
+    )
+}
+
+#[test]
+fn create_from_imports_only_distinct_global_backgrounds_and_preserves_source() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let dir = crate::tests::create(home);
+    let c = &Cancel::new();
+    let settings = r#"{"reflection":{"enabled":false}}"#;
+    fs::write(dir.join("models.json"), settings).unwrap();
+    crate::tests::record(&dir, "alice");
+    let source = Psynive::open(&dir).unwrap();
+    for time in [None, Some(0), Some(42), None, Some(42)] {
+        source
+            .record_background(&BeliefScope::Global, "shared", time, None, c)
+            .unwrap();
+    }
+    source
+        .record_background(
+            &BeliefScope::Partner("bob".into()),
+            "private",
+            None,
+            None,
+            c,
+        )
+        .unwrap();
+    let before = source.seed_template(c).unwrap();
+    let traces = source.list_traces("alice").unwrap();
+    assert_eq!(before.backgrounds.len(), 5);
+    drop(source);
+
+    let output = create_from(home, "copy", "aoi", &[]).unwrap();
+    let fit = Psynive::seed_fit(&before.seed).unwrap();
+    assert_eq!(
+        output,
+        format!(
+            "Imported: 2 fixed beliefs, 0 revisable beliefs, 3 traits, 2 values, 3 global backgrounds, 0 partner backgrounds.\nReflection input before any experience: {} bytes.\nConsolidation input before any experience: {} bytes.\nPartner backgrounds and model settings were not copied from the source persona.",
+            fit.reflection_bytes, fit.consolidation_bytes
+        )
+    );
+    let copy_dir = home.join("personas/copy");
+    assert!(!copy_dir.join("models.json").exists());
+    let copy = Psynive::open(&copy_dir).unwrap();
+    assert!(copy.list_partners(c).unwrap().is_empty());
+    let template = copy.seed_template(c).unwrap();
+    assert_eq!(template.seed, before.seed);
+    assert_eq!(
+        template.backgrounds,
+        [Some(0), Some(42), None].map(|occurred_at| NewBackground {
+            scope: BeliefScope::Global,
+            text: "shared".into(),
+            occurred_at
+        })
+    );
+
+    let source = Psynive::open(&dir).unwrap();
+    assert_eq!(source.seed_template(c).unwrap(), before);
+    assert_eq!(source.list_traces("alice").unwrap(), traces);
+    assert_eq!(source.list_partners(c).unwrap(), ["alice", "bob"]);
+    assert_eq!(
+        fs::read_to_string(dir.join("models.json")).unwrap(),
+        settings
+    );
+}
+
+#[test]
+fn create_from_checks_models_and_seed_fit_before_installing_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    crate::tests::create(home);
+    let models = home.join("settings.json");
+    let copy = home.join("personas/copy");
+    let run = || create_from(home, "copy", "aoi", &["--models", models.to_str().unwrap()]);
+    let busy = Psynive::open(&home.join("personas/aoi")).unwrap();
+    fs::write(
+        &models,
+        json!({"vector":{"enabled":true,"materials":[]}}).to_string(),
+    )
+    .unwrap();
+    assert!(run().unwrap_err().to_string().contains("vector.materials"));
+    assert!(!copy.exists());
+    drop(busy);
+    fs::write(
+        &models,
+        json!({"reflection":generator(true, 1)}).to_string(),
+    )
+    .unwrap();
+    let error = run().unwrap_err().to_string();
+    assert!(
+        error.contains("input_limit_bytes 1") && error.contains("--from"),
+        "{error}"
+    );
+    assert!(!copy.exists());
+    let settings = json!({"reflection":generator(true, 1_000_000)}).to_string();
+    fs::write(&models, &settings).unwrap();
+    assert!(run().unwrap().contains("(limit 1000000)"));
+    assert_eq!(
+        fs::read_to_string(copy.join("models.json")).unwrap(),
+        settings
+    );
+}
+
+#[test]
+fn create_from_rejects_missing_busy_and_invalid_sources_and_existing_target() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let copy = home.join("personas/copy");
+    let run = |from| {
+        create_from(home, "copy", from, &[])
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(
+        run("missing"),
+        "Source persona 'missing': no persona exists for this ID"
+    );
+    assert!(!home.join("personas/missing").exists());
+    let dir = crate::tests::create(home);
+    let busy = Psynive::open(&dir).unwrap();
+    let same = create_from(home, "aoi", "aoi", &[])
+        .unwrap_err()
+        .to_string();
+    assert_eq!(same, "--from and --persona must specify different IDs.");
+    let error = run("aoi");
+    assert!(
+        error.contains("in use") && error.contains("try again"),
+        "{error}"
+    );
+    drop(busy);
+    let invalid = Psynive::open(&home.join("personas/invalid")).unwrap();
+    let mut seed = read_seed(crate::tests::SEED).unwrap();
+    seed.voice = json!({"style":"invalid"});
+    invalid.import_seed(&seed).unwrap();
+    drop(invalid);
+    assert!(run("invalid").contains("Invalid voice"));
+    assert!(!copy.exists());
+    let _busy = Psynive::open(&dir).unwrap();
+    fs::create_dir(&copy).unwrap();
+    let error = run("aoi");
+    assert!(error.contains("'copy' already exists"), "{error}");
+    assert_eq!(fs::read_dir(&copy).unwrap().count(), 0);
+}
