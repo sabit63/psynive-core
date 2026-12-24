@@ -1544,7 +1544,14 @@ impl Psynive {
             read_inputs.push(memory.attributes.input_id);
         }
         let mut earlier = if read_bytes == 0 {
-            self.earlier_utterances(scope_id, &first.partner_id, &first.session_id, true, cancel)?
+            self.earlier_utterances(
+                scope_id,
+                &first.partner_id,
+                &first.session_id,
+                true,
+                cancel,
+                |_| {},
+            )?
         } else {
             Vec::new()
         };
@@ -1591,8 +1598,10 @@ impl Psynive {
         partner: &str,
         session: &str,
         cancel: &Cancel,
+        observe: impl FnMut(&memnive_core::MemoryAttributes),
     ) -> Result<Vec<Message>> {
-        let earlier = self.earlier_utterances(scope_id, partner, session, false, cancel)?;
+        let earlier =
+            self.earlier_utterances(scope_id, partner, session, false, cancel, observe)?;
         let mut seen = HashSet::new();
         let mut messages: Vec<_> = earlier
             .into_iter()
@@ -1667,6 +1676,7 @@ impl Psynive {
         session: &str,
         reviewed_only: bool,
         cancel: &Cancel,
+        mut observe: impl FnMut(&memnive_core::MemoryAttributes),
     ) -> Result<Vec<EarlierUtterance>> {
         let start: Option<(i64, i64)> = self
             .db
@@ -1743,6 +1753,9 @@ impl Psynive {
                     }
                     continue;
                 };
+                for memory in &context.memories {
+                    observe(&memory.attributes);
+                }
                 let newest = sessions.entry(trace.session_id).or_default();
                 let mut memories = context.memories.into_iter();
                 let previous = if context.anchor == 1 {
@@ -2076,7 +2089,7 @@ fn earlier_refills_skipped_anchors_and_keeps_the_newest_valid_reply() {
         .unwrap();
 
     let earlier = sdk
-        .earlier_utterances(scope, "alice", "now", false, &cancel)
+        .earlier_utterances(scope, "alice", "now", false, &cancel, |_| {})
         .unwrap();
     assert_eq!(
         earlier

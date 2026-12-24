@@ -118,6 +118,12 @@ fn disabled_keeps_twenty_and_released_ids_still_reach_forgetting() {
     assert_eq!(sdk.turn_of_input("alice", old[0].1).unwrap(), Some(old[0]));
     assert_eq!(originals(&sdk), ids(&kept));
     assert_eq!(traces, sdk.list_traces("alice").unwrap());
+    assert_eq!(
+        sdk.prepare_turn_context(&input("old"), c)
+            .unwrap()
+            .previously_available_earlier,
+        Some(HashSet::new())
+    );
     assert!(traces.iter().all(|t| t.reviewed_at.is_none()));
     assert_eq!(sdk.0.evolution_event_count().unwrap(), 0);
     assert_eq!(sdk.0.reflection_status().unwrap().pending_traces, 21);

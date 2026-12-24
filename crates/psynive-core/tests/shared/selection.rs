@@ -518,3 +518,117 @@ fn interleaved_sessions_keep_only_complete_pairs_and_merge_host_replies() {
         assert_eq!(ctx.host_replies, HashSet::from([ra, rb]));
     }
 }
+
+#[test]
+fn previous_candidates_require_a_supplied_turn_in_this_session() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let request = input("now");
+    save(&sdk, "other", 10, "Old", "Reply");
+    sdk.commit_turn("bob", "now", message("Bob"), REPLY, Supplied, c)
+        .unwrap();
+    for saved in [false, true] {
+        if saved {
+            sdk.commit_turn("alice", "now", message("Alice"), REPLY, NotSupplied, c)
+                .unwrap();
+        }
+        let (ctx, ()) = sdk
+            .prepare_turn_context_with_selection(&request, c, |draft| {
+                assert!(draft.previously_available_earlier.is_none());
+                SharedTurnSelection {
+                    earlier: EarlierSelection::all(&draft.earlier),
+                    belief_budget: 0,
+                    belief_len: |_: &ContextBelief| 0,
+                }
+            })
+            .unwrap();
+        assert!(ctx.previously_available_earlier.is_none());
+    }
+}
+
+#[test]
+fn previous_candidates_follow_selection_and_exclude_overlapping_and_later_turns() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let request = input("now");
+    let old = save(&sdk, "other", 10, "Old", "Reply");
+    // Place the boundary strictly after the old memory save without sleeping.
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 1000;
+    assert_eq!(
+        ids(&sdk.prepare_turn_context(&request, c).unwrap().earlier),
+        [old.0, old.1]
+    );
+    // Started earlier, but the reply came while the supplied turn was running.
+    let overlap = sdk
+        .commit_turn(
+            "alice",
+            "parallel",
+            TurnMessage {
+                occurred_at: 20,
+                ..message("Parallel")
+            },
+            TurnMessage {
+                occurred_at: start + 1,
+                ..REPLY
+            },
+            NotSupplied,
+            c,
+        )
+        .unwrap();
+    save(&sdk, "now", start, "Current", "Done");
+    // A later commit can have old timestamps on both messages.
+    let late = save(&sdk, "other", 30, "Late", "Reply");
+    let expected = HashSet::from([old.0, old.1]);
+    let all = sdk.prepare_turn_context(&request, c).unwrap();
+    assert_eq!(all.previously_available_earlier.as_ref(), Some(&expected));
+    let (ctx, ()) = sdk
+        .prepare_turn_context_with_selection(&request, c, |draft| {
+            assert_eq!(draft.previously_available_earlier.as_ref(), Some(&expected));
+            assert_eq!(
+                ids(&draft.earlier).into_iter().collect::<HashSet<_>>(),
+                HashSet::from([old.0, old.1, overlap.0, overlap.1, late.0, late.1])
+            );
+            SharedTurnSelection {
+                earlier: EarlierSelection {
+                    included: HashSet::from([old.1, late.0, late.1]),
+                    output: (),
+                },
+                belief_budget: 0,
+                belief_len: |_: &ContextBelief| 0,
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        ctx.previously_available_earlier,
+        Some(HashSet::from([old.1]))
+    );
+}
+
+#[test]
+fn delayed_save_during_a_supplied_turn_is_new_even_with_old_message_times() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let request = input("now");
+    assert!(
+        sdk.prepare_turn_context(&request, c)
+            .unwrap()
+            .earlier
+            .is_empty()
+    );
+    let delayed = save(&sdk, "parallel", 10, "Delayed", "Reply");
+    let current = save(&sdk, "now", 20, "Current", "Done");
+    let ctx = sdk.prepare_turn_context(&request, c).unwrap();
+    assert_eq!(ids(&ctx.earlier), [delayed.0, delayed.1]);
+    assert_eq!(ctx.previously_available_earlier, Some(HashSet::new()));
+
+    let pair = [current.0, current.1];
+    let preview = sdk.forget_preview("alice", &pair, c).unwrap();
+    sdk.forget_execute_checked("alice", &pair, &preview.check, c)
+        .unwrap();
+    let ctx = sdk.prepare_turn_context(&request, c).unwrap();
+    assert!(ctx.previously_available_earlier.is_none());
+}

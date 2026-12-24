@@ -41,6 +41,7 @@ pub fn prompt_context() -> TurnContext {
         memories: vec![message("alice", "昔")],
         earlier: vec![],
         earlier_pairs: Default::default(),
+        previously_available_earlier: None,
         host_replies: Default::default(),
         recent: vec![
             message("A", "先頭"),

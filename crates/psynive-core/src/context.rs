@@ -168,6 +168,15 @@ pub struct TurnContext {
     /// Reply IDs mapped to their utterance IDs when both are in `earlier`.
     /// Empty for standalone personas.
     pub earlier_pairs: HashMap<InputId, InputId>,
+    /// `None` for standalone personas or when this partner and session have no
+    /// surviving [crate::ContextDelivery::Supplied] turn. Otherwise, the IDs in
+    /// `earlier` likely already available when the last such turn was prepared.
+    /// Covers all candidates during selection and only retained messages afterward.
+    /// This estimates availability, not actual selection or delivery. Both the
+    /// reply and memory save must predate that turn's utterance, and the turn
+    /// must have been committed earlier. Clock skew or changes to the candidate
+    /// window can make this estimate inaccurate.
+    pub previously_available_earlier: Option<HashSet<InputId>>,
     pub semantic: SemanticSearch,
 }
 
@@ -440,14 +449,40 @@ impl Psynive {
             memories: Vec::new(),
             host_replies: HashSet::new(),
             earlier_pairs: HashMap::new(),
+            previously_available_earlier: None,
             semantic: SemanticSearch::NotRequested,
         };
         if let Some(scope_id) = scopes.conversation {
             if !self.shared {
                 context.recent = self.recent_messages(scope_id, input, cancel)?;
             }
-            context.earlier =
-                self.earlier_messages(scope_id, &input.partner_id, &input.session_id, cancel)?;
+            let previous = if self.shared {
+                self.last_supplied_turn(&input.partner_id, &input.session_id)?
+            } else {
+                None
+            };
+            let mut available = HashSet::new();
+            context.earlier = self.earlier_messages(
+                scope_id,
+                &input.partner_id,
+                &input.session_id,
+                cancel,
+                |attributes| {
+                    if previous.is_some_and(|(_, start)| attributes.saved_at < start) {
+                        available.insert(attributes.input_id);
+                    }
+                },
+            )?;
+            if let Some((turn, start)) = previous {
+                let mut ids = HashSet::new();
+                for message in &context.earlier {
+                    let id = message.input_id;
+                    if available.contains(&id) && self.turn_precedes(id, turn, start)? {
+                        ids.insert(id);
+                    }
+                }
+                context.previously_available_earlier = Some(ids);
+            }
             if self.shared {
                 let ids: HashSet<_> = context.earlier.iter().map(|m| m.input_id).collect();
                 for &reply in &ids {
@@ -469,6 +504,9 @@ impl Psynive {
         context
             .host_replies
             .retain(|id| selection.included.contains(id));
+        if let Some(ids) = &mut context.previously_available_earlier {
+            ids.retain(|id| selection.included.contains(id));
+        }
         context.earlier_pairs.retain(|reply, utterance| {
             selection.included.contains(reply) && selection.included.contains(utterance)
         });

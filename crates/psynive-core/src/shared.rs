@@ -61,6 +61,35 @@ pub enum ScopePurpose {
 }
 
 impl Psynive {
+    // Released turns still have traces. The utterance approximates preparation,
+    // which can precede the turn's commit by minutes.
+    pub(super) fn last_supplied_turn(
+        &self,
+        partner: &str,
+        session: &str,
+    ) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT s.turn_id, t.occurred_at FROM experience_trace t
+                 JOIN shared_turn s ON s.utterance_id = t.input_id
+                 WHERE t.partner_id = ? AND t.session_id = ? AND s.context_supplied = 1
+                 ORDER BY s.turn_id DESC LIMIT 1",
+            )?
+            .query_row([partner, session], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?)
+    }
+
+    pub(super) fn turn_precedes(&self, id: InputId, turn: i64, start: i64) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM shared_turn
+                 WHERE (utterance_id = ?1 OR reply_id = ?1) AND turn_id < ?2 AND completed_at < ?3)",
+            )?
+            .query_row(params![id, turn, start], |row| row.get(0))?)
+    }
+
     /// The paired utterance and whether the reply belongs to the host.
     pub(super) fn shared_reply(&self, id: InputId) -> Result<Option<(InputId, bool)>> {
         Ok(self
