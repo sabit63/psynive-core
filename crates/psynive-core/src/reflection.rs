@@ -376,12 +376,7 @@ impl ReflectionView<'_> {
 const EARLIER_SESSION_LIMIT: usize = 3;
 const EARLIER_UTTERANCE_LIMIT: usize = 20;
 
-#[cfg(test)]
-pub(super) fn earlier_sql(bounded: bool, reviewed_only: bool, session_count: usize) -> String {
-    earlier_sql_from("experience_trace", bounded, reviewed_only, session_count)
-}
-
-fn earlier_sql_from(
+pub(super) fn earlier_sql_from(
     traces: &str,
     bounded: bool,
     reviewed_only: bool,
@@ -396,6 +391,8 @@ fn earlier_sql_from(
     );
     if bounded {
         select.push_str(" AND (occurred_at, trace_id) < (?2, ?3)");
+    } else {
+        select.push_str(" AND session_id <> ?2");
     }
     if reviewed_only {
         select.push_str(" AND reviewed_at IS NOT NULL");
@@ -1678,21 +1675,24 @@ impl Psynive {
         cancel: &Cancel,
         mut observe: impl FnMut(&memnive_core::MemoryAttributes),
     ) -> Result<Vec<EarlierUtterance>> {
-        let start: Option<(i64, i64)> = self
-            .db
-            .query_row(
-                "SELECT occurred_at, trace_id FROM experience_trace
-                 WHERE partner_id = ? AND session_id = ?
-                 ORDER BY occurred_at, trace_id LIMIT 1",
-                [partner, session],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        // Reflection reads only what preceded this session. A shared reply also
+        // quotes turns that other sessions had after it began.
+        let start: Option<(i64, i64)> = if self.shared && !reviewed_only {
+            None
+        } else {
+            self.db
+                .query_row(
+                    "SELECT occurred_at, trace_id FROM experience_trace
+                     WHERE partner_id = ? AND session_id = ?
+                     ORDER BY occurred_at, trace_id LIMIT 1",
+                    [partner, session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+        };
         let mut sessions: HashMap<String, Option<usize>> = HashMap::new();
         let mut prefix = Vec::new();
         {
-            // Before the session's first trace (or if it has none), every trace
-            // belongs to another session.
             let mut stmt = self.db.prepare_cached(&earlier_sql_from(
                 self.text_traces(),
                 start.is_some(),
@@ -1701,7 +1701,7 @@ impl Psynive {
             ))?;
             let mut rows = match start {
                 Some((at, id)) => stmt.query((partner, at, id))?,
-                None => stmt.query([partner])?,
+                None => stmt.query([partner, session])?,
             };
             while let Some(row) = rows.next()? {
                 cancel.check()?;

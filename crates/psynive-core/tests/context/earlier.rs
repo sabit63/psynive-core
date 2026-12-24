@@ -220,3 +220,14 @@ fn selection_runs_once_without_a_conversation_scope() {
     assert!(ctx.earlier.is_empty());
     assert_eq!(sdk.scope("unknown").unwrap(), None);
 }
+
+#[test]
+fn standalone_earlier_stops_at_the_first_turn_of_the_session() {
+    let (_dir, sdk) = setup();
+    let old = record(&sdk, "alice", "other", "開始前", 10);
+    record(&sdk, "alice", "now", "開始", 20);
+    record(&sdk, "alice", "other", "開始後", 30);
+    let ctx = context(&sdk, "alice", "");
+    assert_eq!(ctx.earlier.len(), 1);
+    assert_eq!(ctx.earlier[0].input_id, old.input_id);
+}

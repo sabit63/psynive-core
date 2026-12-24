@@ -1,7 +1,7 @@
 use super::{message, remove_recorded_input, response, setup};
 use crate::{
     Cancel, Error, InputId, MemorySource, Psynive, consolidation::SHARED_SUPPORT,
-    context::SAID_MESSAGES, forget::UNCLEANED_INPUTS, reflection::earlier_sql,
+    context::SAID_MESSAGES, forget::UNCLEANED_INPUTS, reflection::earlier_sql_from,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -110,6 +110,10 @@ fn missing_anchor_precedes_an_invalid_owner_later_in_the_window() {
 fn plan(sql: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let sdk = Psynive::open(dir.path()).unwrap();
+    plan_on(&sdk, sql)
+}
+
+fn plan_on(sdk: &Psynive, sql: &str) -> String {
     let mut stmt = sdk
         .db
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -147,14 +151,27 @@ fn said_messages_start_from_belief_ledgers() {
 }
 
 #[test]
+fn shared_earlier_candidates_use_the_partner_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = std::sync::Arc::new(memnive_core::Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = crate::SharedPersona::open(dir.path(), host).unwrap();
+    let plan = plan_on(
+        &sdk.0,
+        &earlier_sql_from(sdk.0.text_traces(), false, false, 0),
+    );
+    assert!(plan.contains("trace_by_partner (partner_id=?)"), "{plan}");
+    assert!(!plan.contains("SCAN "), "{plan}");
+}
+
+#[test]
 fn earlier_utterances_seek_to_the_time_bound() {
     for reviewed in [false, true] {
-        let partner = plan(&earlier_sql(true, reviewed, 0));
+        let partner = plan(&earlier_sql_from("experience_trace", true, reviewed, 0));
         assert!(
             partner.contains("trace_by_partner (partner_id=? AND occurred_at<?"),
             "{partner}"
         );
-        let sessions = plan(&earlier_sql(true, reviewed, 3));
+        let sessions = plan(&earlier_sql_from("experience_trace", true, reviewed, 3));
         assert_eq!(
             sessions
                 .matches("trace_by_session (partner_id=? AND session_id=? AND occurred_at<?")

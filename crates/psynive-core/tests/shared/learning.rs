@@ -725,3 +725,26 @@ fn established_partner_belief_survives_without_a_rule() {
         ids
     );
 }
+
+#[test]
+fn reflection_earlier_stops_at_the_first_turn_of_the_session() {
+    let (_dir, _core, sdk) = setup();
+    for (session, at, text) in [
+        ("old", 10, "Before"),
+        ("now", 20, "Start"),
+        ("other", 30, "Parallel"),
+    ] {
+        save(&sdk, session, at, text, "Reply");
+        assert_eq!(
+            commit(&sdk, acquire(&sdk, u32::MAX), EMPTY),
+            ReflectionResult::NoProposal
+        );
+    }
+    save(&sdk, "now", 40, "Continue", "Done");
+    let lease = acquire(&sdk, u32::MAX);
+    let input = &lease.material().request().input;
+    let (_, rest) = input.split_once("## earlier").unwrap();
+    let (earlier, _) = rest.split_once("## conversation").unwrap();
+    assert!(earlier.contains("Before"), "{input}");
+    assert!(!earlier.contains("Parallel"), "{input}");
+}

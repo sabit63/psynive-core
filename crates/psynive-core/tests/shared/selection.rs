@@ -221,20 +221,19 @@ fn current_session_is_excluded_before_search_and_evidence_limits() {
     }
     let ctx = sdk.prepare_turn_context(&input("now"), c).unwrap();
     assert!(ctx.recent.is_empty());
-    assert!(ctx.earlier.is_empty());
-    assert_eq!(ctx.memories.len(), 5);
-    assert!(
-        ctx.memories
-            .iter()
-            .all(|m| others.iter().any(|&(u, r)| [u, r].contains(&m.input_id)))
+    assert_eq!(
+        ids(&ctx.earlier),
+        others.map(|(u, r)| [u, r]).as_flattened()
     );
+    assert!(ctx.memories.is_empty());
     assert_eq!(ctx.beliefs[1].id, belief);
-    assert_eq!(ids(&ctx.beliefs[1].said), others.map(|pair| pair.0));
+    assert!(ctx.beliefs[1].said.is_empty());
     let (selected, ()) = sdk
         .prepare_turn_context_with_selection(&input("now"), c, |draft| {
-            assert!(draft.recent.is_empty() && draft.earlier.is_empty());
+            assert!(draft.recent.is_empty());
+            assert_eq!(draft.earlier, ctx.earlier);
             SharedTurnSelection {
-                earlier: EarlierSelection::all(&draft.earlier),
+                earlier: EarlierSelection::all(&[]),
                 belief_budget: 1,
                 belief_len: move |b: &ContextBelief| {
                     assert_eq!(ids(&b.said), others.map(|pair| pair.0));
@@ -243,9 +242,25 @@ fn current_session_is_excluded_before_search_and_evidence_limits() {
             }
         })
         .unwrap();
-    assert_eq!(selected, ctx);
+    assert!(selected.earlier.is_empty());
+    assert_eq!(selected.memories.len(), 5);
+    assert!(
+        selected
+            .memories
+            .iter()
+            .all(|m| others.iter().any(|&(u, r)| [u, r].contains(&m.input_id)))
+    );
+    assert_eq!(selected.beliefs[1].id, belief);
+    assert_eq!(ids(&selected.beliefs[1].said), others.map(|pair| pair.0));
+
     let other = sdk.prepare_turn_context(&input("other1"), c).unwrap();
-    assert_eq!(ids(&other.earlier), [first.0, first.1]);
+    let other_ids = ids(&other.earlier);
+    assert_eq!(&other_ids[..2], &[first.0, first.1]);
+    assert_eq!(
+        &other_ids[2..6],
+        &[others[1].0, others[1].1, others[2].0, others[2].1]
+    );
+    assert!(!other_ids.contains(&others[0].0) && !other_ids.contains(&others[0].1));
 }
 
 #[test]
@@ -257,8 +272,16 @@ fn shared_search_looks_past_current_session_hits() {
     let mut now = vec![save(&sdk, "now", 1, "continue", "ok")];
     now.extend((1..=11).map(|n| save(&sdk, "now", 400_000_000 + n * 10, "Beacon", "Beacon")));
 
-    let ctx = sdk.prepare_turn_context(&input("now"), c).unwrap();
-
+    let (ctx, ()) = sdk
+        .prepare_turn_context_with_selection(&input("now"), c, |draft| {
+            assert_eq!(ids(&draft.earlier), [old.0, old.1]);
+            SharedTurnSelection {
+                earlier: EarlierSelection::all(&[]),
+                belief_budget: 0,
+                belief_len: |_: &ContextBelief| 0,
+            }
+        })
+        .unwrap();
     assert!(ctx.memories.iter().any(|message| message.input_id == old.0));
     let now_ids: Vec<_> = now
         .iter()
@@ -631,4 +654,58 @@ fn delayed_save_during_a_supplied_turn_is_new_even_with_old_message_times() {
         .unwrap();
     let ctx = sdk.prepare_turn_context(&request, c).unwrap();
     assert!(ctx.previously_available_earlier.is_none());
+}
+
+#[test]
+fn parallel_turn_becomes_previous_only_after_the_next_supplied_turn() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let request = input("now");
+    save(&sdk, "now", 10, "Start", "Done");
+    let parallel = save(&sdk, "other", 20, "Parallel", "Reply");
+    let ctx = sdk.prepare_turn_context(&request, c).unwrap();
+    assert_eq!(ids(&ctx.earlier), [parallel.0, parallel.1]);
+    assert_eq!(ctx.previously_available_earlier, Some(HashSet::new()));
+
+    // Make the supplied turn start strictly after the parallel memory save.
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 1000;
+    save(&sdk, "now", start, "Continue", "Done");
+    let expected = HashSet::from([parallel.0, parallel.1]);
+    sdk.prepare_turn_context_with_selection(&request, c, |draft| {
+        assert_eq!(ids(&draft.earlier), [parallel.0, parallel.1]);
+        assert_eq!(draft.previously_available_earlier.as_ref(), Some(&expected));
+        SharedTurnSelection {
+            earlier: EarlierSelection {
+                included: expected,
+                output: (),
+            },
+            belief_budget: 0,
+            belief_len: |_: &ContextBelief| 0,
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn current_session_does_not_use_an_earlier_session_slot() {
+    let (_dir, sdk) = setup(&seed());
+    save(&sdk, "now", 10, "Start", "Done");
+    let first = save(&sdk, "a", 20, "First", "Reply");
+    let second = save(&sdk, "b", 30, "Second", "Reply");
+    let third = save(&sdk, "c", 40, "Third", "Reply");
+    save(&sdk, "now", 50, "Continue", "Done");
+    let last = save(&sdk, "a", 60, "Last", "Reply");
+    let ctx = sdk
+        .prepare_turn_context(&input("now"), &Cancel::new())
+        .unwrap();
+    assert_eq!(
+        ids(&ctx.earlier),
+        [
+            first.0, first.1, second.0, second.1, third.0, third.1, last.0, last.1
+        ]
+    );
 }
