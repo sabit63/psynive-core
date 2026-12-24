@@ -161,6 +161,13 @@ pub struct TurnContext {
     pub recent: Vec<Message>,
     pub earlier: Vec<Message>,
     pub memories: Vec<Message>,
+    /// Attribute replies marked [crate::ContextDelivery::NotSupplied] to the host,
+    /// including turns with unconfirmed delivery. During selection this covers only
+    /// `earlier` candidates, then selected `earlier` and `memories`. Empty for standalone personas.
+    pub host_replies: HashSet<InputId>,
+    /// Reply IDs mapped to their utterance IDs when both are in `earlier`.
+    /// Empty for standalone personas.
+    pub earlier_pairs: HashMap<InputId, InputId>,
     pub semantic: SemanticSearch,
 }
 
@@ -431,6 +438,8 @@ impl Psynive {
             recent: Vec::new(),
             earlier: Vec::new(),
             memories: Vec::new(),
+            host_replies: HashSet::new(),
+            earlier_pairs: HashMap::new(),
             semantic: SemanticSearch::NotRequested,
         };
         if let Some(scope_id) = scopes.conversation {
@@ -439,11 +448,30 @@ impl Psynive {
             }
             context.earlier =
                 self.earlier_messages(scope_id, &input.partner_id, &input.session_id, cancel)?;
+            if self.shared {
+                let ids: HashSet<_> = context.earlier.iter().map(|m| m.input_id).collect();
+                for &reply in &ids {
+                    if let Some((utterance, host)) = self.shared_reply(reply)? {
+                        if host {
+                            context.host_replies.insert(reply);
+                        }
+                        if ids.contains(&utterance) {
+                            context.earlier_pairs.insert(reply, utterance);
+                        }
+                    }
+                }
+            }
         }
         let (selection, budget) = select(&context);
         context
             .earlier
             .retain(|m| selection.included.contains(&m.input_id));
+        context
+            .host_replies
+            .retain(|id| selection.included.contains(id));
+        context.earlier_pairs.retain(|reply, utterance| {
+            selection.included.contains(reply) && selection.included.contains(utterance)
+        });
         if let Some(scope_id) = scopes.conversation {
             let included: HashSet<_> = context
                 .recent
@@ -460,6 +488,13 @@ impl Psynive {
                     embedding.filter(|e| e.materials.conversation).copied(),
                     cancel,
                 )?;
+                if self.shared {
+                    for message in &context.memories {
+                        if matches!(self.shared_reply(message.input_id)?, Some((_, true))) {
+                            context.host_replies.insert(message.input_id);
+                        }
+                    }
+                }
             }
         }
         cancel.check()?;

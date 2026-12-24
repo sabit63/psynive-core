@@ -61,6 +61,17 @@ pub enum ScopePurpose {
 }
 
 impl Psynive {
+    /// The paired utterance and whether the reply belongs to the host.
+    pub(super) fn shared_reply(&self, id: InputId) -> Result<Option<(InputId, bool)>> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT utterance_id, context_supplied = 0 FROM shared_turn WHERE reply_id = ?",
+            )?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?)
+    }
+
     // Physical names never grant access. An interruption before the local insert
     // may leave an empty reserved scope, which no persona will adopt.
     pub(super) fn create_shared_scope(&self, cancel: &Cancel) -> Result<ScopeId> {

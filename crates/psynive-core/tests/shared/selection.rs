@@ -419,3 +419,102 @@ fn only_selection_rejects_an_input_budget() {
     );
     assert!(sdk.list_partners(c).unwrap().is_empty());
 }
+
+#[test]
+fn host_replies_follow_earlier_selection_and_memory_matches() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let (_, host) = sdk
+        .commit_turn("alice", "old", message("Beacon"), REPLY, NotSupplied, c)
+        .unwrap();
+    let supplied = save(&sdk, "old", 500, "Beacon question", "Beacon answer");
+    for (keep, query) in [(true, ""), (false, "Beacon"), (false, "")] {
+        let request = TurnContextInput {
+            query: query.into(),
+            ..input("new")
+        };
+        let (ctx, ()) = sdk
+            .prepare_turn_context_with_selection(&request, c, |draft| {
+                assert_eq!(draft.host_replies, HashSet::from([host]));
+                assert!(ids(&draft.earlier).contains(&supplied.1));
+                SharedTurnSelection {
+                    earlier: EarlierSelection {
+                        included: if keep {
+                            ids(&draft.earlier).into_iter().collect()
+                        } else {
+                            HashSet::new()
+                        },
+                        output: (),
+                    },
+                    belief_budget: 0,
+                    belief_len: |_: &ContextBelief| 0,
+                }
+            })
+            .unwrap();
+        assert_eq!(ids(&ctx.earlier).contains(&host), keep);
+        if query.is_empty() {
+            assert!(ctx.memories.is_empty());
+        } else {
+            assert!(ids(&ctx.memories).contains(&host));
+            assert!(ids(&ctx.memories).contains(&supplied.1));
+        }
+        assert_eq!(
+            ctx.host_replies,
+            if keep || !query.is_empty() {
+                HashSet::from([host])
+            } else {
+                HashSet::new()
+            }
+        );
+    }
+}
+
+#[test]
+fn interleaved_sessions_keep_only_complete_pairs_and_merge_host_replies() {
+    use std::collections::HashMap;
+
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let (a, ra) = sdk
+        .commit_turn("alice", "a", message("First"), REPLY, NotSupplied, c)
+        .unwrap();
+    let (b, rb) = sdk
+        .commit_turn(
+            "alice",
+            "b",
+            TurnMessage {
+                text: "Second",
+                occurred_at: 200,
+                dedupe_key: Some("user-b"),
+            },
+            TurnMessage {
+                text: "Beacon second",
+                occurred_at: 500,
+                dedupe_key: Some("reply-b"),
+            },
+            NotSupplied,
+            c,
+        )
+        .unwrap();
+    for partial in [b, rb] {
+        let (ctx, ()) = sdk
+            .prepare_turn_context_with_selection(&input("new"), c, |draft| {
+                assert_eq!(ids(&draft.earlier), [a, b, ra, rb]);
+                assert_eq!(draft.earlier_pairs, HashMap::from([(ra, a), (rb, b)]));
+                assert_eq!(draft.host_replies, HashSet::from([ra, rb]));
+                SharedTurnSelection {
+                    earlier: EarlierSelection {
+                        included: HashSet::from([a, ra, partial]),
+                        output: (),
+                    },
+                    belief_budget: 0,
+                    belief_len: |_: &ContextBelief| 0,
+                }
+            })
+            .unwrap();
+        assert_eq!(ctx.earlier_pairs, HashMap::from([(ra, a)]));
+        assert_eq!(ids(&ctx.memories).contains(&rb), partial == b);
+        assert!(!ids(&ctx.memories).contains(&ra));
+        assert_eq!(ctx.host_replies, HashSet::from([ra, rb]));
+    }
+}

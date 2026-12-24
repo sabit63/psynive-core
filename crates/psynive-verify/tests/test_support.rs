@@ -40,6 +40,8 @@ pub fn prompt_context() -> TurnContext {
         background: vec![],
         memories: vec![message("alice", "昔")],
         earlier: vec![],
+        earlier_pairs: Default::default(),
+        host_replies: Default::default(),
         recent: vec![
             message("A", "先頭"),
             message("A", "先頭2"),

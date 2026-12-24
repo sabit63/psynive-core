@@ -1563,14 +1563,7 @@ impl Psynive {
     }
 
     fn reflection_reply_speaker(&self, id: InputId) -> Result<&'static str> {
-        if self.shared
-            && self
-                .db
-                .prepare_cached(
-                    "SELECT 1 FROM shared_turn WHERE reply_id = ? AND context_supplied = 0",
-                )?
-                .exists([id])?
-        {
+        if self.shared && matches!(self.shared_reply(id)?, Some((_, true))) {
             return Ok("host");
         }
         Ok("persona")

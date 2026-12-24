@@ -494,6 +494,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | `replaced`、`withheld`、`omitted` | 取って代わられて外れたもの、反対で見送った共通のもの、文字予算で入らなかったものの ID を、それぞれ ID 順で返す |
 | `recent` | 指定の会話の、直近のやり取り |
 | `earlier` | 指定の会話より前の、その相手との直近の会話の原文 |
+| `host_replies` | 借りた DB で、`earlier` と `memories` のうちホストに帰属する応答の ID。配信を確認できなかった場合も含め、`ContextDelivery::NotSupplied` の応答が該当する。選択時は `earlier` の候補だけを対象とする。単独の `Psynive` では空 |
+| `earlier_pairs` | 借りた DB で、応答の ID から対になる発言の ID への対応。選択時は両方が `earlier` の候補にある組、選択後は両方が残った組だけを含む。単独の `Psynive` では空 |
 | `memories`、`semantic` | 問いで検索した過去の発言と、意味検索の状態 |
 | `notes` | その相手についての、ホストの覚え書き |
 | `background` | 問いで検索した、共通と、その相手の背景 |
