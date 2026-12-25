@@ -315,14 +315,20 @@ impl Psynive {
         let mut rows = stmt.query([])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
-            let (change, impact) = serde_json::from_str(&row.get::<_, String>(2)?)?;
-            events.push(AdminEvent {
-                state_version: version(row.get(0)?)?,
-                created_at: row.get(1)?,
-                change,
-                impact,
-            });
+            events.push(AdminEvent::from_row(row)?);
         }
         Ok(events)
+    }
+}
+
+impl AdminEvent {
+    pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
+        let (change, impact) = serde_json::from_str(&row.get::<_, String>("change_json")?)?;
+        Ok(Self {
+            state_version: version(row.get("state_version")?)?,
+            created_at: row.get("created_at")?,
+            change,
+            impact,
+        })
     }
 }

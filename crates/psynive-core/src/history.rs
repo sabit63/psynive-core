@@ -108,33 +108,41 @@ impl Psynive {
         let mut rows = stmt.query([])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
-            events.push(EvolutionEvent {
-                kind: match row.get::<_, Option<[u8; 16]>>(0)? {
-                    Some(id) => EventKind::Proposal {
-                        proposal_id: ProposalId(uuid::Uuid::from_bytes(id)),
-                        reviewed_trace_ids: serde_json::from_str(&row.get::<_, String>(4)?)?,
-                        changes: serde_json::from_str(&row.get::<_, String>(5)?)?,
-                    },
-                    None => {
-                        let ForgetCounts {
-                            inputs,
-                            traces,
-                            beliefs,
-                            links,
-                        } = serde_json::from_str(&row.get::<_, String>(6)?)?;
-                        EventKind::Forget {
-                            inputs,
-                            traces,
-                            beliefs,
-                            links,
-                        }
-                    }
-                },
-                state_version: version(row.get(1)?)?,
-                partner_id: row.get(2)?,
-                created_at: row.get(3)?,
-            });
+            events.push(EvolutionEvent::from_row(row)?);
         }
         Ok(events)
+    }
+}
+
+impl EvolutionEvent {
+    pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
+        Ok(Self {
+            kind: match row.get::<_, Option<[u8; 16]>>("proposal_id")? {
+                Some(id) => EventKind::Proposal {
+                    proposal_id: ProposalId(uuid::Uuid::from_bytes(id)),
+                    reviewed_trace_ids: serde_json::from_str(
+                        &row.get::<_, String>("reviewed_json")?,
+                    )?,
+                    changes: serde_json::from_str(&row.get::<_, String>("changes_json")?)?,
+                },
+                None => {
+                    let ForgetCounts {
+                        inputs,
+                        traces,
+                        beliefs,
+                        links,
+                    } = serde_json::from_str(&row.get::<_, String>("forget_json")?)?;
+                    EventKind::Forget {
+                        inputs,
+                        traces,
+                        beliefs,
+                        links,
+                    }
+                }
+            },
+            state_version: version(row.get("state_version")?)?,
+            partner_id: row.get("partner_id")?,
+            created_at: row.get("created_at")?,
+        })
     }
 }

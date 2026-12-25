@@ -500,6 +500,10 @@ fn shared_turn_requires_both_keys_and_recovers_after_provenance_rollback() {
     let before = originals();
     assert_eq!(before.len(), 2);
     assert_eq!(sdk.turn_inputs(PARTNER, "user").unwrap(), None);
+    assert_eq!(
+        sdk.list_conversations(PARTNER, None, c).unwrap(),
+        ConversationPage::default()
+    );
     assert!(context(&sdk, c).earlier.is_empty());
     assert!(sdk.list_traces(PARTNER).unwrap().is_empty());
     sdk.0
@@ -905,6 +909,7 @@ fn notes_scope_precedes_notes_and_only_the_latest_surviving_text_is_reused() {
 }
 
 mod learning;
+mod read;
 mod release;
 mod selection;
 

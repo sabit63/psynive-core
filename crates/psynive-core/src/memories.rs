@@ -83,7 +83,7 @@ pub struct MemoryItem {
 }
 
 impl MemoryItem {
-    fn new(memory: Memory, source: MemorySource) -> Self {
+    pub(super) fn new(memory: Memory, source: MemorySource) -> Self {
         Self {
             input_id: memory.attributes.input_id,
             source,

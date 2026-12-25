@@ -774,6 +774,16 @@ fn consolidation_off_thread_protects_sources_and_other_reads_for_later_forgettin
         panic!("{run:?}")
     };
     let rule = created[0];
+    assert_eq!(
+        sdk.list_history("alice", None).unwrap().events[0],
+        HistoryEvent::Consolidation(sdk.0.list_consolidation_events().unwrap().remove(0))
+    );
+    let evidence = sdk.list_belief_evidence("alice", rule, c).unwrap();
+    assert_eq!(evidence.len(), 7);
+    assert_eq!(evidence[6].utterance.text, "Source.");
+    assert_eq!(evidence[6].links[0].0, source);
+    assert_eq!(evidence[6].links[0].1.stance, Stance::Support);
+    assert!(sdk.list_belief_evidence("bob", rule, c).unwrap().is_empty());
     save(&sdk, "day9", 9 * DAY, "other", "reply");
     learn(
         &sdk,

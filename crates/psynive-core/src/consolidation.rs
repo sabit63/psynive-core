@@ -1128,13 +1128,19 @@ impl Psynive {
         let mut rows = stmt.query([])?;
         let mut events = Vec::new();
         while let Some(row) = rows.next()? {
-            events.push(ConsolidationEvent {
-                state_version: crate::history::version(row.get(0)?)?,
-                created_at: row.get(1)?,
-                changes: serde_json::from_str(&row.get::<_, String>(2)?)?,
-            });
+            events.push(ConsolidationEvent::from_row(row)?);
         }
         Ok(events)
+    }
+}
+
+impl ConsolidationEvent {
+    pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
+        Ok(Self {
+            state_version: crate::history::version(row.get("state_version")?)?,
+            created_at: row.get("created_at")?,
+            changes: serde_json::from_str(&row.get::<_, String>("changes_json")?)?,
+        })
     }
 }
 
