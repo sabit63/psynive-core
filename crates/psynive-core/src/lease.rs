@@ -1,10 +1,11 @@
+use crate::usage::{CallMeasurement, valid_usage_id};
 use crate::{
     ApiError, CallRequest, Cancel, ConsolidationMaterial, ConsolidationRun, Error, ModelCallKind,
     Persona, PreparedReflection, Psynive, ReflectionAttempt, ReflectionGenerator,
     ReflectionMaterial, ReflectionReply, ReflectionRun, Result, TraceId,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CLOCK_SKEW_TOLERANCE_MS: i64 = 5_000;
 
@@ -171,9 +172,23 @@ pub enum ConsolidationStatus {
     },
 }
 
+/// A sent request with its API result and timing, retained across commit retries.
+#[derive(Debug)]
+pub struct GeneratedCall {
+    pub(crate) response: std::result::Result<ReflectionReply, ApiError>,
+    pub(crate) measurement: CallMeasurement,
+}
+
 #[derive(Debug)]
 pub enum LeaseOutcome {
+    /// Returned by `ConsolidationLease::generate` for every sent request.
+    /// Use [Self::response] to inspect the reply or error before committing.
+    Generated(Box<GeneratedCall>),
+    /// No request was sent. Commit releases the lease and returns [Error::Invalid].
+    InvalidId(&'static str),
+    /// Manually supplied replies use the commit time, zero duration and provider `unknown`.
     Reply(ReflectionReply),
+    /// Manually supplied errors use the same defaults as [Self::Reply].
     Failed(ApiError),
     NotPermitted,
     /// Release without recording a call. The run reports NotPermitted.
@@ -223,6 +238,14 @@ impl LeaseOutcome {
         if cancel.is_cancelled() {
             return Self::Aborted;
         }
+        let provider = generator.provider_id();
+        let model = generator.model_id();
+        if !valid_usage_id(provider) {
+            return Self::InvalidId("provider_id");
+        }
+        if !valid_usage_id(model) {
+            return Self::InvalidId("model_id");
+        }
         let permitted = generator.permit(&call);
         if call.kind == ModelCallKind::Reflection && cancel.is_cancelled() {
             return Self::Aborted;
@@ -230,10 +253,50 @@ impl LeaseOutcome {
         if !permitted {
             return Self::NotPermitted;
         }
-        match generator.generate(call.request, cancel) {
-            Ok(reply) => Self::Reply(reply),
-            Err(error) => Self::Failed(error),
+        let mut measurement = CallMeasurement::start(provider, model);
+        let start = Instant::now();
+        let response = generator.generate(call.request, cancel);
+        measurement.duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+        Self::Generated(Box::new(GeneratedCall {
+            response,
+            measurement,
+        }))
+    }
+
+    /// The API response, or `None` if no request was sent.
+    pub fn response(&self) -> Option<std::result::Result<&ReflectionReply, &ApiError>> {
+        match self {
+            Self::Generated(call) => Some(call.response.as_ref()),
+            Self::Reply(reply) => Some(Ok(reply)),
+            Self::Failed(error) => Some(Err(error)),
+            Self::InvalidId(_) | Self::NotPermitted | Self::Aborted => None,
         }
+    }
+
+    pub(crate) fn record(
+        &self,
+        db: &Connection,
+        stage: crate::LlmUsageStage,
+        partner: Option<&str>,
+        manual_model: Option<&str>,
+        outcome: &str,
+    ) -> Result<Option<i64>> {
+        let Some(response) = self.response() else {
+            return Ok(None);
+        };
+        let response = response.map(|reply| reply.usage).map_err(|error| *error);
+        let manual;
+        let measurement = match self {
+            Self::Generated(call) => &call.measurement,
+            _ => {
+                manual = CallMeasurement::start(
+                    "unknown",
+                    manual_model.ok_or(Error::Invalid("model_id"))?,
+                );
+                &manual
+            }
+        };
+        measurement.record(db, stage, partner, response, outcome)
     }
 }
 
@@ -510,12 +573,13 @@ impl Psynive {
             lease.material(),
             Some(&lease.token),
             outcome,
-            model_id,
+            Some(model_id),
             None,
         )
     }
 
     /// Commit once per generated outcome. Expiry alone does not invalidate the reply.
+    /// Generated calls carry their own model ID. `model_id` is for manually supplied outcomes.
     pub fn commit_consolidation_lease(
         &self,
         lease: &ConsolidationLease,
@@ -539,7 +603,25 @@ impl Psynive {
     pub(crate) fn begin_learning_commit(
         &self,
         token: Option<&str>,
+        outcome: &LeaseOutcome,
+        manual_model: Option<&str>,
     ) -> Result<(Transaction<'_>, bool)> {
+        match outcome {
+            // Generation was skipped. Release only this worker's reservation.
+            LeaseOutcome::InvalidId(field) => {
+                if let Some(token) = token {
+                    delete_learning_lease(&self.db, token)?;
+                }
+                return Err(Error::Invalid(field));
+            }
+            // Keep the lease so the caller can correct its model ID and retry.
+            LeaseOutcome::Reply(_) | LeaseOutcome::Failed(_)
+                if !manual_model.is_some_and(valid_usage_id) =>
+            {
+                return Err(Error::Invalid("model_id"));
+            }
+            _ => {}
+        }
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let owned = match token {
             Some(token) => delete_learning_lease(&tx, token)?,

@@ -843,7 +843,7 @@ fn previous_shared_version_is_rejected_without_migration() {
         SharedPersona::open(&dir, core),
         Err(Error::UnsupportedSchema {
             found: 0x5053_0001,
-            expected: 0x5053_0004
+            expected: 0x5053_0005
         })
     ));
     assert!(matches!(
@@ -928,7 +928,7 @@ fn shared_open_rejects_the_format_without_release_indexes_and_view() {
         SharedPersona::open(dir.path(), core),
         Err(Error::UnsupportedSchema {
             found: 0x5053_0002,
-            expected: 0x5053_0004
+            expected: 0x5053_0005
         })
     ));
     let db = Connection::open(dir.path().join("persona.db")).unwrap();
@@ -956,7 +956,7 @@ fn shared_open_rejects_the_version_without_piece_progress() {
         SharedPersona::open(dir.path(), core),
         Err(Error::UnsupportedSchema {
             found: 0x5053_0003,
-            expected: 0x5053_0004
+            expected: 0x5053_0005
         })
     ));
 }
@@ -999,7 +999,7 @@ fn inspect_scope_bindings_does_not_create_or_migrate() {
     );
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     db.execute("CREATE TABLE unknown(id)", []).unwrap();
-    for version in [0, 1] {
+    for version in [0, 1, 2, 0x5053_0004] {
         db.pragma_update(None, "user_version", version).unwrap();
         assert!(matches!(SharedPersona::inspect_scope_bindings(dir.path()),
             Err(Error::UnsupportedSchema { found, expected: SHARED_VERSION }) if found == version));

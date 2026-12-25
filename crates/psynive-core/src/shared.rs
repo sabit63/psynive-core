@@ -4,9 +4,10 @@ use crate::{
     AcquireConsolidation, AcquireReflection, BeliefScope, Cancel, ConsolidationLease,
     ConsolidationRun, ConsolidationStatus, ContextBelief, EarlierSelection, Embedding, Error,
     FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LearningLeaseToken,
-    LeaseOutcome, MemoryItem, MemoryPage, NewBackground, Psynive, ReflectionAttempt, ReflectionRun,
-    ReflectionStatus, Result, SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput,
-    SearchMemoriesOutput, Seed, SeedTemplate, Trace, TurnContext, TurnContextInput, validate_ids,
+    LeaseOutcome, LlmUsageInterval, LlmUsageSummary, MemoryItem, MemoryPage, NewBackground, Period,
+    Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result, SearchBackgroundsInput,
+    SearchBackgroundsOutput, SearchMemoriesInput, SearchMemoriesOutput, Seed, SeedTemplate, Trace,
+    TurnContext, TurnContextInput, validate_ids,
 };
 use memnive_core::{ConversationId, Core, SaveInput, SaveManyOutcome, ScopeId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -355,6 +356,25 @@ impl SharedPersona {
         self.ready(&Cancel::new())?.seed()
     }
 
+    /// Reads this persona's seed without opening the host store or resuming releases.
+    ///
+    /// # Errors
+    /// Returns [`Error::SeedMissing`] when the database has no imported seed.
+    pub fn inspect_seed(dir: &Path) -> Result<Seed> {
+        with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, |db, version| {
+            if version == 0 {
+                return Err(Error::SeedMissing);
+            }
+            let json: String = db
+                .query_row("SELECT seed_json FROM persona WHERE id = 1", [], |row| {
+                    row.get(0)
+                })
+                .optional()?
+                .ok_or(Error::SeedMissing)?;
+            Ok(serde_json::from_str(&json)?)
+        })
+    }
+
     /// Extracts this persona's original seed and global backgrounds in [Psynive::seed_template] order.
     ///
     /// Background pages do not share a single snapshot. The caller must prevent
@@ -382,6 +402,45 @@ impl SharedPersona {
                 return Ok(Vec::new());
             }
             parse_bindings(shared_scopes(db, &Cancel::new())?)
+        })
+    }
+
+    /// Reads this persona's calls without resuming releases. See [Psynive::llm_usage].
+    pub fn llm_usage(&self, period: Period, cancel: &Cancel) -> Result<Vec<LlmUsageSummary>> {
+        self.0.llm_usage(period, cancel)
+    }
+
+    /// Reads interval totals without resuming releases. See [Psynive::llm_usage_by_interval].
+    pub fn llm_usage_by_interval(
+        &self,
+        bounds: &[i64],
+        cancel: &Cancel,
+    ) -> Result<Vec<LlmUsageInterval>> {
+        self.0.llm_usage_by_interval(bounds, cancel)
+    }
+
+    /// Reads [Self::llm_usage] from persona.db alone, without writing or resuming releases.
+    /// An empty, unversioned database has no calls.
+    pub fn inspect_llm_usage(
+        dir: &Path,
+        period: Period,
+        cancel: &Cancel,
+    ) -> Result<Vec<LlmUsageSummary>> {
+        cancel.check()?;
+        with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, |db, version| {
+            crate::usage::summaries((version != 0).then_some(db), period, cancel)
+        })
+    }
+
+    /// Reads [Self::llm_usage_by_interval] with the same safeguards as [Self::inspect_llm_usage].
+    pub fn inspect_llm_usage_by_interval(
+        dir: &Path,
+        bounds: &[i64],
+        cancel: &Cancel,
+    ) -> Result<Vec<LlmUsageInterval>> {
+        cancel.check()?;
+        with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, |db, version| {
+            crate::usage::intervals((version != 0).then_some(db), bounds, cancel)
         })
     }
 
@@ -415,7 +474,7 @@ impl SharedPersona {
             .acquire_reflection_lease(input_limit_bytes, ttl, cancel)
     }
 
-    /// Commit once. On error, retry with the same attempt; a successful repeat records usage again.
+    /// Commit once. Retrying the same attempt does not duplicate usage.
     pub fn commit_reflection_attempt(&self, attempt: &ReflectionAttempt) -> Result<ReflectionRun> {
         self.ready(&Cancel::new())?
             .commit_reflection_attempt(attempt)
@@ -442,7 +501,7 @@ impl SharedPersona {
             .acquire_consolidation_lease(input_limit_bytes, ttl, cancel)
     }
 
-    /// Commit once. On error, retry with the same outcome; a successful repeat records usage again.
+    /// Commit once. Retrying a generated outcome does not duplicate usage.
     pub fn commit_consolidation_lease(
         &self,
         lease: &ConsolidationLease,

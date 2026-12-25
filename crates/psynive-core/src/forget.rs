@@ -495,7 +495,7 @@ impl Psynive {
         }
         let removed_set: HashSet<_> = removed.iter().copied().collect();
         let mut cleaned = removed.clone();
-        // Retire already-absent tombstones (e.g. migrated v1 rows) once verified absent
+        // Retire already-absent tombstones once verified absent
         // from all other scopes, while keeping other partners' uncleaned originals pending.
         let mut remaining: Vec<_> = pending
             .into_iter()

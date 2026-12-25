@@ -391,7 +391,7 @@ fn a_model_call_write_failure_rolls_back_recognition() {
     let (_dir, sdk) = setup();
     let (rule, _) = pending(&sdk);
     let before = prepare(&sdk);
-    sdk.db.execute_batch("CREATE TRIGGER fail_call BEFORE INSERT ON model_call BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
+    sdk.db.execute_batch("CREATE TRIGGER fail_call BEFORE INSERT ON llm_usage BEGIN SELECT RAISE(ABORT, 'test'); END;").unwrap();
     assert!(
         sdk.run_consolidation_step(&Fake::new(&[YES]), &Cancel::new())
             .is_err()

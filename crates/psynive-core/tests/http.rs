@@ -195,3 +195,16 @@ fn cancellation_drops_an_in_flight_request() {
         assert_eq!(result, Err(Kind::Cancelled.into()));
     }
 }
+
+#[test]
+fn usage_provider_matches_the_configured_protocol() {
+    for (provider, expected) in [
+        (Provider::Anthropic, "anthropic"),
+        (Provider::OpenAi, "openai"),
+    ] {
+        assert_eq!(
+            generator(provider, "http://127.0.0.1".into()).provider_id(),
+            expected
+        );
+    }
+}

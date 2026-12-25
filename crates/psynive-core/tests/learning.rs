@@ -755,6 +755,12 @@ fn knowledge_reopens_during_generation_and_accounts_for_failure_after_cancel() {
         assert_eq!(report.usage[0].input_tokens, Some(12));
     }
     assert!(matches!(failed.step(&c).unwrap(), LearnStep::Idle));
+    assert!(
+        persona
+            .operate(|sdk| sdk.llm_usage(Default::default(), &c))
+            .unwrap()
+            .is_empty()
+    );
     let usage = persona
         .operate(|sdk| Ok(sdk.memory.llm_usage(scope, Default::default(), &c)?))
         .unwrap();

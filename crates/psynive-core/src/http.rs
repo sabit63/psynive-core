@@ -161,6 +161,12 @@ fn transport(e: reqwest::Error) -> Kind {
 }
 
 impl ReflectionGenerator for HttpReflectionGenerator {
+    fn provider_id(&self) -> &str {
+        match self.settings.provider {
+            Provider::Anthropic => "anthropic",
+            Provider::OpenAi => "openai",
+        }
+    }
     fn model_id(&self) -> &str {
         &self.settings.model
     }

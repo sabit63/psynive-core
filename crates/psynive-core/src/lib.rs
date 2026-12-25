@@ -25,6 +25,7 @@ mod shared;
 #[cfg(test)]
 #[path = "../tests/mod.rs"]
 mod tests;
+mod usage;
 mod value;
 
 pub use admin::{AdminChange, AdminEvent, AdminImpact, AdminOutcome, AdminRejection};
@@ -55,12 +56,13 @@ pub use knowledge::{KnowledgeItem, KnowledgeReport, SearchKnowledgeInput};
 pub use learning::{LearnStep, Learner, Learning, ModelsJson};
 pub use lease::{
     AcquireConsolidation, AcquireReflection, ConsolidationLease, ConsolidationStatus,
-    LearningLeaseInfo, LearningLeaseToken, LeaseOutcome, ReflectionLease,
+    GeneratedCall, LearningLeaseInfo, LearningLeaseToken, LeaseOutcome, ReflectionLease,
 };
 pub use markdown::fence;
 pub use memnive_core::{
     ApiError, ApiErrorKind, Cancel, Embedder, Generator, HttpGenerator, InputId, LlmMarkReason,
-    LlmStepOutcome, SemanticSearch, TargetId, TokenUsage, VectorTarget,
+    LlmStepOutcome, MAX_USAGE_INTERVALS, Period, SemanticSearch, TargetId, TokenUsage,
+    VectorTarget,
 };
 pub use memories::{
     FindMemoriesInput, MemoryItem, MemoryPage, MemorySource, MemoryTargets, SearchMemoriesInput,
@@ -83,6 +85,7 @@ pub use shared::{
     ContextDelivery, ScopePurpose, SharedPersona, SharedTurnSelection, TurnMessage,
     is_shared_scope_name,
 };
+pub use usage::{LlmUsageInterval, LlmUsageStage, LlmUsageSummary};
 pub use value::{ValueState, ValueTrace};
 
 use memnive_core::{ConversationId, Core, EnvironmentId, EnvironmentInfo, SaveInput, ScopeId};
@@ -158,8 +161,8 @@ impl Default for Policy {
     }
 }
 
-const STANDALONE_VERSION: i32 = 1;
-const SHARED_VERSION: i32 = 0x5053_0004;
+const STANDALONE_VERSION: i32 = 2;
+const SHARED_VERSION: i32 = 0x5053_0005;
 
 fn check_schema(db: &Connection, version: i32, allow_empty: bool) -> Result<i32> {
     let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -227,7 +230,6 @@ impl Psynive {
         } else {
             STANDALONE_VERSION
         };
-        // Earlier version 1 databases may lack some of these indexes.
         fn has_required_indexes(db: &Connection) -> rusqlite::Result<bool> {
             db.query_row(
                 "WITH required(name) AS (VALUES
@@ -238,7 +240,7 @@ impl Psynive {
                      ('value_read_input_by_input'), ('belief_source_by_belief'),
                      ('belief_exception_by_rule'), ('belief_read_by_read'),
                      ('belief_read_input_by_input'), ('consolidation_recognition_by_belief'),
-                     ('model_call_by_called_at')
+                     ('llm_usage_by_started_at')
                  )
                  SELECT NOT EXISTS (
                      SELECT name FROM required
@@ -269,8 +271,6 @@ impl Psynive {
             }
         }
         if found != version
-            || !db.column_exists(None, "recorded_input", "owner")?
-            || !db.column_exists(None, "forgotten_input", "memory_cleaned")?
             || !db.table_exists(None, "reflection_input_rejected")?
             || !db.table_exists(None, "reflection_probe")?
             || !db.table_exists(None, "vector_lease")?
@@ -278,23 +278,6 @@ impl Psynive {
         {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let found = check_schema(&tx, version, true)?;
-            if found == version
-                && tx.table_exists(None, "recorded_input")?
-                && tx.column_exists(None, "recorded_input", "speaker")?
-                && !tx.column_exists(None, "recorded_input", "owner")?
-            {
-                tx.execute_batch("ALTER TABLE recorded_input RENAME COLUMN speaker TO owner")?;
-            }
-            // Recheck under the write lock before creating the partial index.
-            if found == version
-                && tx.table_exists(None, "forgotten_input")?
-                && !tx.column_exists(None, "forgotten_input", "memory_cleaned")?
-            {
-                tx.execute_batch(
-                    "ALTER TABLE forgotten_input ADD COLUMN
-                     memory_cleaned INTEGER NOT NULL DEFAULT 0 CHECK (memory_cleaned IN (0, 1))",
-                )?;
-            }
             tx.execute_batch(include_str!("schema.sql"))?;
             if found != version {
                 if shared {

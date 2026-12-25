@@ -763,41 +763,6 @@ fn finish_forgetting_marks_only_the_partner_inputs_it_deleted() {
 }
 
 #[test]
-fn opening_legacy_v1_preserves_pending_forgetting() {
-    let (dir, mut sdk) = setup();
-    let id = record(&sdk, "alice").input_id;
-    interrupt_after_commit(&mut sdk, "alice", &[id]);
-    sdk.db
-        .execute_batch(
-            "DROP INDEX forgotten_input_uncleaned;
-             ALTER TABLE forgotten_input DROP COLUMN memory_cleaned;",
-        )
-        .unwrap();
-    drop(sdk);
-
-    let sdk = Psynive::open(dir.path()).unwrap();
-    assert_eq!(
-        sdk.db
-            .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
-            .unwrap(),
-        1
-    );
-    assert!(
-        sdk.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_index_list('forgotten_input')
-                 WHERE name = 'forgotten_input_uncleaned')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap()
-    );
-    assert!(!memory_cleaned(&sdk, id));
-    assert_eq!(sdk.finish_forgetting("alice", &Cancel::new()).unwrap(), 1);
-    assert!(memory_cleaned(&sdk, id));
-}
-
-#[test]
 fn finish_all_forgetting_cleans_partner_and_notes_only_scopes() {
     let (_dir, mut sdk) = setup();
     let c = Cancel::new();
@@ -888,7 +853,7 @@ fn finish_forgetting_retires_already_absent_tombstones_across_scopes() {
     let alice = record(&sdk, "alice").input_id;
     let _bob = record(&sdk, "bob").input_id;
     sdk.forget_execute("alice", &[alice], &c).unwrap();
-    // Simulate a legacy v1 migrated tombstone whose original was already deleted.
+    // Simulate interruption between deleting the original and marking it cleaned.
     sdk.db
         .execute(
             "UPDATE forgotten_input SET memory_cleaned = 0 WHERE input_id = ?",
@@ -899,38 +864,6 @@ fn finish_forgetting_retires_already_absent_tombstones_across_scopes() {
 
     assert_eq!(sdk.finish_forgetting("alice", &c).unwrap(), 0);
     assert!(memory_cleaned(&sdk, alice));
-}
-
-#[test]
-fn opening_legacy_v1_renames_recorded_input_speaker_to_owner() {
-    let (dir, sdk) = setup();
-    let c = Cancel::new();
-    let utterance = record(&sdk, "alice").input_id;
-    let reply = sdk.record_turn(&turn(), &c).unwrap();
-    sdk.db
-        .execute_batch("ALTER TABLE recorded_input RENAME COLUMN owner TO speaker;")
-        .unwrap();
-    drop(sdk);
-
-    let sdk = Psynive::open(dir.path()).unwrap();
-    assert!(
-        sdk.db
-            .column_exists(None, "recorded_input", "owner")
-            .unwrap()
-    );
-    assert!(
-        !sdk.db
-            .column_exists(None, "recorded_input", "speaker")
-            .unwrap()
-    );
-    assert_eq!(
-        sdk.conversation_source("alice", utterance).unwrap(),
-        Some(crate::MemorySource::Utterance)
-    );
-    assert_eq!(
-        sdk.conversation_source("alice", reply).unwrap(),
-        Some(crate::MemorySource::Reply)
-    );
 }
 
 #[test]

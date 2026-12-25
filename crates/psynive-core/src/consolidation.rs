@@ -937,12 +937,10 @@ impl Psynive {
         outcome: &LeaseOutcome,
         model_id: &str,
     ) -> Result<ConsolidationRun> {
-        let (tx, owned) = self.begin_learning_commit(token)?;
-        let (usage, result) = match outcome {
-            LeaseOutcome::NotPermitted | LeaseOutcome::Aborted => {
-                (TokenUsage::default(), ConsolidationResult::NotPermitted)
-            }
-            LeaseOutcome::Failed(error) => {
+        let (tx, owned) = self.begin_learning_commit(token, outcome, Some(model_id))?;
+        let (usage, result) = match outcome.response() {
+            None => (TokenUsage::default(), ConsolidationResult::NotPermitted),
+            Some(Err(error)) => {
                 let result = if owned
                     && error.kind == ApiErrorKind::InvalidResponse
                     && error.usage.output_tokens.is_some()
@@ -953,11 +951,11 @@ impl Psynive {
                 };
                 (error.usage, result)
             }
-            LeaseOutcome::Reply(reply) if !owned => (
+            Some(Ok(reply)) if !owned => (
                 reply.usage,
                 ConsolidationResult::Rejected(Rejection::LeaseLost),
             ),
-            LeaseOutcome::Reply(reply) => {
+            Some(Ok(reply)) => {
                 let answer = match reply.stop_reason.as_deref() {
                     Some("max_tokens" | "length") => Answer::Truncated,
                     _ => Answer::Complete(&reply.text),
@@ -979,7 +977,13 @@ impl Psynive {
             ConsolidationResult::NotPermitted => None,
         };
         if let Some(label) = label {
-            self.record_model_call(ModelCallKind::Consolidation, None, model_id, label, usage)?;
+            outcome.record(
+                &self.db,
+                crate::LlmUsageStage::Consolidation,
+                None,
+                Some(model_id),
+                label,
+            )?;
         }
         tx.commit()?;
         Ok(ConsolidationRun { usage, result })

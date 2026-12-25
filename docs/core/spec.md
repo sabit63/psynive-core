@@ -43,8 +43,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - **Scope の管理は SDK が担う。** 名前と、どの相手のものかを SDK が持ち、必要なときに作る。ホストにも作者にも、Scope の作成、改名、削除、一括消去を開かない。Scope の ID と記憶を操作する `Core` は渡さない。借りた DB の形では、DB を持つのはホストであり、SDK は、その人格の Scope の ID と用途をホストに知らせる。ホストは、その Scope に、SDK を通さずに書かず、消さない。会話を忘れるときは、必ず人格側の忘却を通す（5.10）。借りた DB の原文だけを片づける規則は、4 の「借りた DB で動く人格」による。
 - **相手をまたぐ範囲。** ある相手との会話の原文を、別の相手への応答の材料に渡さない。経験から生じた共通の考えや価値観と、共通の背景は、別の相手への応答にも渡りうる。
 - **作業をまたぐ範囲。** 同じ相手との会話は、どの作業フォルダのものも、同じ経験として扱う。会話に、作業や場の区別はない。ホストの AI が外の記憶を読んでも、SDK はそれを取り込まない（[Core の設計判断](decisions.md)の 1）。
-- **版は、2 種類ある。** `persona.db` のスキーマは版 1 である。`Psynive::open` は、`user_version` が 0 でユーザーの表がない DB を版 1 で初期化する。以前の版 1 では、必要に応じて `recorded_input.speaker` を `owner` に改名し、`forgotten_input.memory_cleaned`（既定 0）、入力拒否の表（`reflection_input_rejected`、`reflection_probe`）、不足した索引を補う。既存の DB は版 1 だけを開き、それ以外は `Error::UnsupportedSchema` を返す。人格の状態の版は、`state_version` である。
-- **人格の DB の設定。** `Psynive::open` は `persona.db` が WAL モードでないときだけ `PRAGMA journal_mode = WAL` を実行し、接続ごとに待ち時間（`busy_timeout`）5 秒、問い合わせ計画の安定化（QPSG）、`synchronous = FULL`、`foreign_keys = ON`、`secure_delete = ON` を設定する。新しく作る表はすべて `STRICT` とし、複合主キーまたは整数以外の主キーを持つ表には `WITHOUT ROWID` も付ける。既存の版 1 の表は、このために作り直さない。
+- **版は、2 種類ある。** 単体の `persona.db` のスキーマは版 2 である。`Psynive::open` は、`user_version` が 0 でユーザーの表がない DB を版 2 で初期化する。既存の DB は版 2 だけを開き、それ以外は移行せずに `Error::UnsupportedSchema` を返す。人格の状態の版は、`state_version` である。
+- **人格の DB の設定。** `Psynive::open` は `persona.db` が WAL モードでないときだけ `PRAGMA journal_mode = WAL` を実行し、接続ごとに待ち時間（`busy_timeout`）5 秒、問い合わせ計画の安定化（QPSG）、`synchronous = FULL`、`foreign_keys = ON`、`secure_delete = ON` を設定する。新しく作る表はすべて `STRICT` とし、複合主キーまたは整数以外の主キーを持つ表には `WITHOUT ROWID` も付ける。
 - **識別子。** 人格の `persona_id` は `[a-z0-9][a-z0-9_-]{0,39}` に限る。形が違えば `Error::Invalid("persona_id")` を返す。`Seed.name` は人格の ID とは別で、同じ名前の人格を別の ID で作れる。相手の `partner_id` と、会話の `session_id` は、英小文字、数字、`_`、`-` の 1〜40 字である。会話は、相手と会話の ID の組で区別する。原文は `InputId` で指す。`TraceId` と `BeliefId` は、人格の DB ごとの整数である。削除後も、使い回さない。相手の ID が人格の名前と同じなら、発言も応答も保存せず、`Error::Invalid("partner_id")` を返す。原文は話し手を名前で持ち、その名前のまま、応答用の文脈に入る。同じ名前だと、だれの発言かを区別できないためである。内省には、話し手を相手か人格かで渡す（5.9）。
 - **時刻。** 発言と覚え書きの `occurred_at` は、ホストが渡す。背景の `occurred_at` は、任意である。作成や処理の時刻は、SDK が DB の時計で記録する。単位は、UTC の Unix ミリ秒である。
 - **モデルの呼出しは、拡張である。** ホストは、用途ごとにモデルと有効・無効を指定できる（5.8.1）。応答の生成は、ホストが担う。
@@ -85,7 +85,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 手順の進み具合 | `reflection_failure`、`reflection_too_large`、`reflection_input_rejected`、`consolidation_state`、`consolidation_exception`、`consolidation_recognition`、`consolidation_truncation` | 相手ごとの内省の失敗回数と、入力が大きすぎた相手の必要なバイト数、入力拒否の印と、まとめで検討済みの入力、答えた例外の束、例外かを答えた組の控えと、材料ごとの打ち切り回数。これらの更新だけでは、版は進まない |
 | 埋め込みの実行権 | `vector_lease` | 人格ごとに 1 行。トークン、相手、取得時刻と期限を持つ（5.8.1） |
 | 学びの実行権 | `learning_lease` | 内省とまとめで共用する 1 行。種別、トークン、内省なら相手と会話、取得時刻と期限を持つ（5.9） |
-| モデル呼出し | `model_call`、`reflection_probe` | 内省とまとめる手順で、実際にモデルを呼んだ回ごとに、種類、相手、モデルの ID、記録を書いた時刻、結果、使用量を記す。許可されなかった回は、記さない |
+| モデル呼出し | `llm_usage`、`reflection_probe` | 内省とまとめる手順で、実際にモデルを呼んだ回ごとに、種類、相手、提供元とモデルの ID、開始時刻、所要時間、API の成否と失敗理由、人格への適用結果、使用量を記す。許可されなかった回は、記さない |
 
 `Seed` の JSON では `name`、`profile`、`beliefs` が必須である。`revisable_beliefs`、`traits`、`values` の既定は空の配列、`voice` は `null` である。気質は `id`、`label`、`baseline`、任意の `description`（既定は空文字）を持つ。価値観は `id`、`statement`、`priority`、`rigidity`（`hard_boundary`、`core_value`、`preference`）を持つ。
 
@@ -195,6 +195,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | Vector | `run_vector_step` | 許した会話、背景と背景由来の知識を、1 回分だけ埋め込む。埋め込みの前に忘却の後片付けをする（5.10）。`VectorReport` に作業がなかったか、呼出し回数、保存件数、失敗の印を付けた件数、呼出し全体の失敗があればその理由を返す |
 | 内省の運用 | `reflection_status`、`clear_reflection_failures` | 未処理の総数と、相手別の失敗回数、必要なバイト数、入力拒否の印、有効なリースを読む。指定した相手の失敗回数、必要なバイト数と印を消す |
 | モデル呼出し | `list_model_calls` | 内省とまとめる手順の呼出しの記録（3）を古い順で返す |
+| 使用量の集計 | `llm_usage`、`llm_usage_by_interval` | 開始時刻が指定期間または各区間に入る呼出しを集計する（5.9） |
 | モデル呼出しの件数 | `count_model_calls_since` | 指定した時刻を含め、それ以降の呼出しを数える。時計が戻って現在より先になった記録も含む |
 | 人の操作 | `preview_admin_change`、`apply_admin_change` | 考えの削除、支持・反証 1 件の取り消し、取って代わる関係の解除、例外の対応の解除、価値観の証拠の 1 件・一括削除について、影響と版を調べる。版を照合して適用する |
 | 考え | `list_beliefs` | 共通と指定の相手の考えを、棄てたものも含め、Seed を先頭に ID 順で返す |
@@ -218,8 +219,9 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - **Scope。** 会話、覚え書き、背景の分け方は、単体と同じである。Scope は、要るときに SDK が作る。名前は、`psynive-` に乱数の ID（32 桁の小文字の 16 進）を付けた 40 字で、人格や相手の ID を含まない。どの Scope がこの人格のものかは、`persona.db` に記した Scope の ID だけで決める。名前が合っていても、記していない Scope は、この人格のものとして扱わない。
 - **ほかの Scope に触れない。** 同じ DB にある、ホストの Scope とほかの人格の Scope は、読まず、相手として数えず、検索せず、忘却の後片付けでも消さない。
 - **ホストに知らせること。** `scope_bindings` は、この人格の Scope の ID と用途（`ScopePurpose`: 会話とその相手、覚え書きとその相手、背景と共通か相手か）を返す。ホストは、Scope の作成や書込みのあとにこれを読み、自分の設定に対応を持つ。SDK が作る Scope の名前の形は、`is_shared_scope_name` で見分ける。この形の名前は、対応のないものも含めて、ほかの用途に使わない。
+- **使用量。** `SharedPersona` でも `llm_usage` と `llm_usage_by_interval` を使える。`SharedPersona::inspect_llm_usage` と `SharedPersona::inspect_llm_usage_by_interval` は、ホストの DB を開かずに、既存の `persona.db` を読み取り専用で集計する。版が 0 でユーザーの表がなければ空の一覧を返す。いずれも原文の片づけを再開しない。
 - **復旧時の操作。** ホストの DB を閉じたまま、既存の `persona.db` を移行せずに使える。`SharedPersona::inspect_scope_bindings(dir)` は登録済みの Scope と用途を読み取り専用で返す。版が 0 でユーザーテーブルがなければ空の一覧を返し、Scope ID の重複は拒む。`SharedPersona::abort_learning_lease(dir, &token)` は、内省・まとめのリースから `token()` で取得したトークンに一致するリースだけを解放し、解放できたときに `true` を返す。
-- **版。** 借りた DB の形の `persona.db` の `user_version` は `0x50530004` である。新規作成を除き、この版だけを開く。版が違えば移行せずに `Error::UnsupportedSchema` を返す。単体の入口は、借りた DB の人格の `persona.db` を開かない。逆も同じである。原文の ID が、別の DB を指しているためである。単体の `Persona::delete` と `Persona::reset` も、下見と実行のどちらでも、借りた DB の人格を拒む（`Error::UnsupportedSchema`）。`force` でも拒む。ホストの DB に原文を残したまま、Scope の対応と忘却の控えを失うためである。
+- **版。** 借りた DB の形の `persona.db` の `user_version` は `0x50530005` である。新規作成を除き、この版だけを開く。版が違えば移行せずに `Error::UnsupportedSchema` を返す。単体の入口は、借りた DB の人格の `persona.db` を開かない。逆も同じである。原文の ID が、別の DB を指しているためである。単体の `Persona::delete` と `Persona::reset` も、下見と実行のどちらでも、借りた DB の人格を拒む（`Error::UnsupportedSchema`）。`force` でも拒む。ホストの DB に原文を残したまま、Scope の対応と忘却の控えを失うためである。
 
 | 用途 | 入口 | 動作 |
 |---|---|---|
@@ -628,7 +630,11 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `read_inputs` には、人格の応答を含め、`conversation` と `earlier` に残った全発言の ID を入れる。検査と記録は 5.2 による。4 配列が空でも、検査を通れば対象を処理済みにするか、途中の片なら読み位置を進め、`NoProposal` を返す。
 
-**許可と使用量。** 入力が収まれば、呼出しの直前に `ReflectionGenerator::permit` でホストに許可を問う。`CallRequest` に手順の種類（`ModelCallKind::as_str()` で `reflection` か `consolidation`）、相手、要求を入れる。既定では許す。初回が許されなければ `NotPermitted` を返し、痕跡と失敗回数を変えず、呼出しも記録しない。実際に呼んだ回は、結果と使用量を `ModelCall` に記す。`generate` は `ReflectionReply`（本文、`TokenUsage`、任意の終了理由）か `ApiError` を返す。失敗の種類は `ApiErrorKind` である。使用量の `input_tokens`、`output_tokens`、`cached_input_tokens`、`reasoning_output_tokens` は、不明なものを 0 とせず、なしとする。
+**呼出しの集計。** `llm_usage(period, cancel)` は `Period` の開始以上、終了未満に始まった呼出しを集計する。片方または両方を省ける。両方あれば開始は終了より前にする。`llm_usage_by_interval(bounds, cancel)` は UTC の Unix ミリ秒で厳密に昇順の境界を 2〜367 個受け取り、隣り合う境界ごとに同じ規則で集計する。空の区間は省く。区間番号（0 始まり）、手順（内省、まとめ）、モデル ID、API の成功フラグ、バッチの有無の順にまとめ、呼出し数、所要時間と各トークン数の合計を返す。合計は `u64::MAX` で止め、不明または `i64::MAX` を超えるトークン数は集計で 0 とする。内省の確認も 1 回に数える。背景の知識化と埋め込みは含めない。
+
+`llm_usage.result` は生成器が返答を返せば `completed`、エラーを返せば `failed` で、後者だけに `failure_reason` がある。人格への適用結果は `outcome` に別に記す。たとえば出力上限で打ち切られた返答は、API が成功しても適用は失敗する。`ModelCall.call_id` は `row_id`、`called_at` は `started_at` に対応する。
+
+**許可と使用量。** 入力が収まれば、送信ごとに生成器の `provider_id` と `model_id` を検証する。どちらも Unicode スカラー値で 1〜256 文字とし、NUL を含めない。不正な場合は送信せず、`Error::Invalid("provider_id")` または `Error::Invalid("model_id")` を返す。呼出しの直前に `ReflectionGenerator::permit` でホストに許可を問う。`CallRequest` に手順の種類（`ModelCallKind::as_str()` で `reflection` か `consolidation`）、相手、要求を入れる。既定では許す。初回が許されなければ `NotPermitted` を返し、痕跡と失敗回数を変えず、呼出しも記録しない。実際に呼んだ回は、結果と使用量を `ModelCall` に記す。`generate` は `ReflectionReply`（本文、`TokenUsage`、任意の終了理由）か `ApiError` を返す。失敗の種類は `ApiErrorKind` である。使用量の `input_tokens`、`output_tokens`、`cached_input_tokens`、`reasoning_output_tokens` は、不明なものを 0 とせず、なしとする。
 
 **提供元が入力を拒んだかの確認。** 内省の生成が HTTP 400・413・422 で失敗したときだけ、同じ生成器、設定、指示文、応答 Schema のまま、`input` だけを固定文 `psynive` に替える。同じ相手と確認用の要求で改めて `permit` を問い、1 回だけ呼ぶ。まとめる手順では確認しない。
 
@@ -655,9 +661,10 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - `acquire_reflection_lease` / `acquire_consolidation_lease` は、期限に達したリース（または取得時刻が現在より 5 秒を超えて先のリース）を回収したうえで、有効なリースがあれば `Leased` を返す。なければ材料を作り、`learning_lease` にトークンと有効期限を記して返す。`Idle`、入力上限超過、エラー時はリースを取らない。リースの取得と解放では `state_version` は進まない。
 - `Acquired` で受け取る `ReflectionLease` と `ConsolidationLease` は、DB を閉じても `material()` で材料を、`expires_at()` で期限を読める。
 - `ReflectionLease::generate` はリースを受け取り、生成器と残りの呼出し回数に応じて確認まで行う。結果の `ReflectionAttempt` は、材料と実行権の印を自分で持つ。`commit_reflection_attempt` は結果を借りて確定する。DB の一時的な失敗で確定できなければ、モデルを呼び直さずに同じ結果で確定をやり直せる。
-- `ConsolidationLease::generate` はリースを借り、`LeaseOutcome` を返す。`commit_consolidation_lease` にリースへの参照、結果、モデル ID を渡す。内省とまとめのリースと結果は、どれも DB のハンドルを持たず、別のスレッドに渡せる（`Send + 'static`）。
+- `ConsolidationLease::generate` はリースを借り、`LeaseOutcome` を返す。`commit_consolidation_lease` にリースへの参照、結果、モデル ID を渡す。送信した回の `LeaseOutcome::Generated` は生成時のモデル ID と計測値を持ち、`response()` で返答やエラーを読める。同じ送信を再確定しても UUID が同じなので使用量は重複しない。手動で作った `Reply` と `Failed` には、確定時に渡されたモデル ID、提供元 `unknown`、確定時刻、所要時間 0 ミリ秒を記す。内省とまとめのリースと結果は、どれも DB のハンドルを持たず、別のスレッドに渡せる（`Send + 'static`）。
+- リース経由で生成器の ID が不正だった場合は、送信を省いた結果を確定すると、該当するリースを解放して `Error::Invalid` を返す。内省の確認だけを省いた場合は、送信済みの初回の使用量を残す。手動の `Reply` と `Failed` でもモデル ID に同じ制約がある。不正ならリースを保持したまま `Error::Invalid("model_id")` を返し、ID を修正して再確定できる。
 - 単体の形で、単独の `LeaseOutcome::Failed` を `commit_reflection_lease` に渡しても確認や印の追加は行わない。
-- どの確定の入口でも、実行権のトークンが一致すれば（期限直後でも他者が奪っていなければ）提案の適用、`model_call` の記録、必要に応じた失敗回数の更新、リース削除を 1 トランザクションで確定する。`Reply` でトークンが一致しなければ適用せず、`model_call` に `'rejected'` と使用量を記して `Rejection::LeaseLost` を返す。`Failed` は失敗として扱い、`NotPermitted`・`Aborted` は呼出しを記さない。どの場合も別のワーカーのリースは消さない。
+- どの確定の入口でも、実行権のトークンが一致すれば（期限直後でも他者が奪っていなければ）提案の適用、`llm_usage` の記録、必要に応じた失敗回数の更新、リース削除を 1 トランザクションで確定する。返答がある場合（`Generated` の成功または手動の `Reply`）にトークンが一致しなければ、提案を適用せず、`llm_usage` に `'rejected'` と使用量を記して `Rejection::LeaseLost` を返す。`Generated` のエラーと手動の `Failed` は API の失敗として扱い、`NotPermitted`・`Aborted` は呼出しを記さない。どの場合も別のワーカーのリースは消さない。
 - 既存の `run_reflection_step` / `run_consolidation_step` は、開始時に有効なリースがあれば `Error::Leased` を返す。
 - `Learner::step` の `reflection` と `consolidation` は、リースを取得して DB を閉じ、モデルを呼んでから DB を開き直して確定する。内省は確認も同じリースで行う。既定の TTL は内省で `2 × timeout_secs + 660 + 60` 秒、まとめで `timeout_secs + 660 + 60` 秒である。最大呼出し数分の制限時間に、確定を待つ最大 660 秒と余裕の 60 秒を加える。確定待ちの途中で別のワーカーが同じ入力を再送するのを防ぐ分、強制終了後にリースを回収できるまでの時間は長くなる。確定時に `in_use` で競合してもモデルを再び呼ばず、Core 内で確定だけを再試行する（1 回でも呼んでいれば最大 660 秒、呼んでいなければ最大 5 秒）。待ち切れば `Error::CommitInUse` を返す。
 - `knowledge` は背景の仕事ごとに `memory.db` で 30 分間のリースを取る（5.8.2）。生成と確認のあとに DB を開き直して確定する。取消し後も使用量の記録と結果の確定を最大 660 秒、未使用のリースの解放を最大 5 秒待つ。無効な返答を記録したあとの再取得待ちは取消しで中断する。

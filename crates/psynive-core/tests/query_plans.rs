@@ -245,14 +245,14 @@ fn persona_connection_preserves_safety_settings() {
 }
 
 #[test]
-fn legacy_v1_switches_to_wal_without_rebuilding_tables() {
+fn current_schema_switches_to_wal_without_rebuilding_tables() {
     let dir = tempfile::tempdir().unwrap();
     let db = rusqlite::Connection::open(dir.path().join("persona.db")).unwrap();
     db.execute_batch(
         "PRAGMA journal_mode = DELETE;
          CREATE TABLE partner (partner_id TEXT PRIMARY KEY NOT NULL, scope_id BLOB NOT NULL UNIQUE);
          INSERT INTO partner VALUES ('alice', zeroblob(16));
-         PRAGMA user_version = 1;",
+         PRAGMA user_version = 2;",
     )
     .unwrap();
     drop(db);
@@ -272,7 +272,7 @@ fn legacy_v1_switches_to_wal_without_rebuilding_tables() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
     assert_eq!(rowid, 1);
 }
 

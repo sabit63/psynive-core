@@ -14,6 +14,38 @@ fn setup() -> (tempfile::TempDir, Arc<Core>, SharedPersona) {
     (dir, core, sdk)
 }
 
+#[test]
+fn inspect_seed_reads_registered_seed_without_changing_data_version() {
+    let (dir, _core, _sdk) = setup();
+    let db = rusqlite::Connection::open(dir.path().join("persona.db")).unwrap();
+    let data_version = || {
+        db.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = data_version();
+
+    assert_eq!(SharedPersona::inspect_seed(dir.path()).unwrap(), seed());
+    assert_eq!(data_version(), before);
+}
+
+#[test]
+fn inspect_seed_reports_missing_seed_for_unregistered_and_empty_databases() {
+    let unregistered = tempdir().unwrap();
+    let core = Arc::new(Core::open(unregistered.path().join("host.db")).unwrap());
+    let _sdk = SharedPersona::open(unregistered.path(), core).unwrap();
+    assert!(matches!(
+        SharedPersona::inspect_seed(unregistered.path()),
+        Err(Error::SeedMissing)
+    ));
+
+    let empty = tempdir().unwrap();
+    rusqlite::Connection::open(empty.path().join("persona.db")).unwrap();
+    assert!(matches!(
+        SharedPersona::inspect_seed(empty.path()),
+        Err(Error::SeedMissing)
+    ));
+}
+
 fn acquire(sdk: &SharedPersona, limit: u32) -> ReflectionLease {
     let result = sdk
         .acquire_reflection_lease(limit, TTL, &Cancel::new())
@@ -865,4 +897,170 @@ fn abort_learning_lease_checks_version_and_redacts_trigger_errors() {
     db.pragma_update(None, "user_version", SHARED_VERSION)
         .unwrap();
     assert!(SharedPersona::abort_learning_lease(dir.path(), &token).unwrap());
+}
+
+#[test]
+fn shared_usage_reads_do_not_resume_releases_or_need_a_host_handle() {
+    let (dir, core, sdk) = setup();
+    let c = &Cancel::new();
+    save(&sdk, "chat", 1, "hello", "ok");
+    assert_eq!(
+        commit(&sdk, acquire(&sdk, u32::MAX), EMPTY),
+        ReflectionResult::NoProposal
+    );
+    sdk.0
+        .db
+        .execute_batch("UPDATE shared_turn SET text_state = 'releasing'; PRAGMA query_only = ON")
+        .unwrap();
+    let totals = sdk.llm_usage(Period::default(), c).unwrap();
+    assert_eq!(totals.len(), 1);
+    assert_eq!(
+        (totals[0].stage, totals[0].calls),
+        (LlmUsageStage::Reflection, 1)
+    );
+    let bounds = [0, i64::MAX];
+    let intervals = sdk.llm_usage_by_interval(&bounds, c).unwrap();
+    assert_eq!(
+        intervals,
+        [LlmUsageInterval {
+            interval: 0,
+            summary: totals[0].clone()
+        }]
+    );
+    drop(sdk);
+    drop(core);
+
+    let db = Connection::open(dir.path().join("persona.db")).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(
+        SharedPersona::inspect_llm_usage(dir.path(), Period::default(), c).unwrap(),
+        totals
+    );
+    assert_eq!(
+        SharedPersona::inspect_llm_usage_by_interval(dir.path(), &bounds, c).unwrap(),
+        intervals
+    );
+    assert_eq!(
+        db.query_row("SELECT text_state FROM shared_turn", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "releasing"
+    );
+    c.cancel();
+    assert!(matches!(
+        SharedPersona::inspect_llm_usage(dir.path(), Period::default(), c),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+    assert!(matches!(
+        SharedPersona::inspect_llm_usage_by_interval(dir.path(), &bounds, c),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+}
+
+#[test]
+fn inspect_usage_never_creates_or_upgrades_a_database() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("persona.db");
+    let c = &Cancel::new();
+    let read = || SharedPersona::inspect_llm_usage(dir.path(), Period::default(), c);
+    assert!(read().is_err());
+    assert!(!path.exists());
+    let db = Connection::open(&path).unwrap();
+    assert!(read().unwrap().is_empty());
+    assert!(
+        SharedPersona::inspect_llm_usage_by_interval(dir.path(), &[1, 2], c)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        SharedPersona::inspect_llm_usage_by_interval(dir.path(), &[1, 1], c),
+        Err(Error::Invalid("bounds"))
+    ));
+    assert_eq!(path.metadata().unwrap().len(), 0);
+    db.pragma_update(None, "user_version", 0x5053_0004).unwrap();
+    assert!(matches!(
+        read(),
+        Err(Error::UnsupportedSchema {
+            found: 0x5053_0004,
+            expected: 0x5053_0005
+        })
+    ));
+    assert!(!db.table_exists(None, "llm_usage").unwrap());
+}
+
+#[test]
+fn consolidation_usage_survives_reopening_and_retry_without_a_second_charge() {
+    struct Timeout;
+    impl ReflectionGenerator for Timeout {
+        fn provider_id(&self) -> &str {
+            "test-provider"
+        }
+        fn model_id(&self) -> &str {
+            "timeout-model"
+        }
+        fn input_limit_bytes(&self) -> u32 {
+            u32::MAX
+        }
+        fn generate(
+            &self,
+            _: &ReflectionRequest,
+            _: &Cancel,
+        ) -> std::result::Result<ReflectionReply, ApiError> {
+            thread::sleep(Duration::from_millis(5));
+            Err(ApiError::new(ApiErrorKind::Timeout))
+        }
+    }
+    let (dir, core, sdk) = setup();
+    let c = &Cancel::new();
+    prepare_merge(&sdk);
+    let AcquireConsolidation::Acquired(lease) =
+        sdk.acquire_consolidation_lease(u32::MAX, TTL, c).unwrap()
+    else {
+        panic!()
+    };
+    drop(sdk);
+    let attempt = lease.generate(&Timeout, c);
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    thread::sleep(Duration::from_millis(5));
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    for _ in 0..2 {
+        let run = sdk
+            .commit_consolidation_lease(&lease, &attempt, "fallback")
+            .unwrap();
+        assert_eq!(
+            run.result,
+            ConsolidationResult::Failed(ApiErrorKind::Timeout)
+        );
+    }
+    let totals = sdk
+        .llm_usage(
+            Period {
+                from: None,
+                to: Some(after),
+            },
+            c,
+        )
+        .unwrap();
+    let group = totals
+        .iter()
+        .find(|s| s.stage == LlmUsageStage::Consolidation)
+        .unwrap();
+    assert_eq!(group.model_id, "timeout-model");
+    assert_eq!(group.calls, 1);
+    assert!(!group.completed);
+    assert!(group.duration_ms >= 5);
+    assert!(
+        sdk.0
+            .db
+            .prepare(
+                "SELECT 1 FROM llm_usage WHERE provider_id = 'test-provider'
+        AND failure_reason = 'TIMEOUT' AND partner_id IS NULL"
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
 }

@@ -304,19 +304,10 @@ impl KnowledgeCall {
                 if e.kind == ApiErrorKind::Cancelled && e.usage == TokenUsage::default() {
                     return None;
                 }
-                let reason = match e.kind {
-                    ApiErrorKind::Authentication => "AUTHENTICATION_FAILED",
-                    ApiErrorKind::Connection => "CONNECTION_FAILED",
-                    ApiErrorKind::Timeout => "TIMEOUT",
-                    ApiErrorKind::InvalidResponse => "INVALID_RESPONSE",
-                    ApiErrorKind::HttpStatus(404) => "MODEL_UNAVAILABLE",
-                    ApiErrorKind::HttpStatus(_) => "HTTP_ERROR",
-                    ApiErrorKind::InputLimitMismatch | ApiErrorKind::Cancelled => "UNKNOWN",
-                };
                 (
                     e.usage,
                     LlmCallResult::Failed {
-                        reason: reason.into(),
+                        reason: crate::usage::failure_reason(e.kind).into(),
                     },
                 )
             }

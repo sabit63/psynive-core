@@ -173,7 +173,7 @@ fn expired_but_unclaimed_reply_applies_and_commits_atomically() {
     let before = version(&sdk);
     let lease = reflect(&sdk, Duration::ZERO);
     let text = r#"{"beliefs":[{"statement":"Likes tea","replaces":null,"evidence":[{"message":"m1","stance":"support"}]}],"values":[],"archive":[],"links":[]}"#;
-    sdk.db.execute_batch("CREATE TRIGGER fail_call BEFORE INSERT ON model_call BEGIN SELECT RAISE(ABORT, 'stop'); END;").unwrap();
+    sdk.db.execute_batch("CREATE TRIGGER fail_call BEFORE INSERT ON llm_usage BEGIN SELECT RAISE(ABORT, 'stop'); END;").unwrap();
     assert!(matches!(
         sdk.commit_reflection_lease(&lease, answer(text), "test"),
         Err(Error::Sqlite(_))
@@ -347,7 +347,7 @@ fn probe_logging_rolls_back_both_calls_and_keeps_unclaimed_expired_lease() {
     let trace = sdk.record_utterance(&utterance("alice"), &c).unwrap();
     let lease = reflect(&sdk, Duration::ZERO);
     let attempt = checked(lease);
-    sdk.db.execute_batch("CREATE TRIGGER fail_probe BEFORE INSERT ON model_call WHEN NEW.outcome='rejected' BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    sdk.db.execute_batch("CREATE TRIGGER fail_probe BEFORE INSERT ON llm_usage WHEN NEW.outcome='rejected' BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
     assert!(matches!(
         sdk.commit_reflection_attempt(&attempt),
         Err(Error::Sqlite(_))
@@ -404,4 +404,145 @@ fn committing_a_bare_http_failure_never_claims_a_probe_succeeded() {
     assert!(run.probe.is_none());
     assert!(sdk.reflection_status().unwrap().input_rejected.is_empty());
     assert_eq!(sdk.list_model_calls().unwrap().len(), 1);
+}
+
+struct IdentifiedGenerator<'a> {
+    provider: &'a str,
+    model: &'a str,
+    sender: Fake,
+}
+
+impl ReflectionGenerator for IdentifiedGenerator<'_> {
+    fn provider_id(&self) -> &str {
+        // Simulate a custom generator losing its provider before a probe.
+        if self.sender.requests.borrow().is_empty() {
+            self.provider
+        } else {
+            ""
+        }
+    }
+    fn model_id(&self) -> &str {
+        self.model
+    }
+    fn input_limit_bytes(&self) -> u32 {
+        u32::MAX
+    }
+    fn generate(
+        &self,
+        request: &ReflectionRequest,
+        cancel: &Cancel,
+    ) -> std::result::Result<ReflectionReply, ApiError> {
+        self.sender.generate(request, cancel)
+    }
+}
+
+#[test]
+fn invalid_usage_ids_prevent_direct_and_leased_sends() {
+    let (_dir, sdk) = setup();
+    let c = &Cancel::new();
+    pair(&sdk);
+    sdk.record_utterance(&utterance("carol"), c).unwrap();
+    for bad in ["", &"界".repeat(257), "a\0b"] {
+        for (provider, model, field) in [(bad, "m", "provider_id"), ("p", bad, "model_id")] {
+            let generator = IdentifiedGenerator {
+                provider,
+                model,
+                sender: Fake::new(&[]),
+            };
+            assert!(
+                matches!(sdk.run_reflection_step(&generator, c), Err(Error::Invalid(f)) if f == field)
+            );
+            assert!(
+                matches!(sdk.run_consolidation_step(&generator, c), Err(Error::Invalid(f)) if f == field)
+            );
+
+            let attempt = reflect(&sdk, TTL).generate(&generator, std::num::NonZeroU32::MAX, c);
+            assert!(
+                matches!(sdk.commit_reflection_attempt(&attempt), Err(Error::Invalid(f)) if f == field)
+            );
+            let lease = consolidate(&sdk, TTL);
+            let outcome = lease.generate(&generator, c);
+            assert!(
+                matches!(sdk.commit_consolidation_lease(&lease, outcome, "fallback"), Err(Error::Invalid(f)) if f == field)
+            );
+            assert!(generator.sender.requests.borrow().is_empty());
+            assert!(sdk.active_lease().unwrap().is_none());
+        }
+    }
+    assert!(sdk.list_model_calls().unwrap().is_empty());
+    let id = "界".repeat(256);
+    let valid = IdentifiedGenerator {
+        provider: &id,
+        model: &id,
+        sender: Fake::new(&[EMPTY]),
+    };
+    sdk.run_reflection_step(&valid, c).unwrap().unwrap();
+    assert_eq!(sdk.list_model_calls().unwrap()[0].model_id, id);
+}
+
+#[test]
+fn invalid_manual_model_ids_leave_both_leases_retryable() {
+    let (_dir, sdk) = setup();
+    pair(&sdk);
+    sdk.record_utterance(&utterance("carol"), &Cancel::new())
+        .unwrap();
+    let bad_ids = ["", &"x".repeat(257), "a\0b"];
+    let reflection = reflect(&sdk, TTL);
+    for model in bad_ids {
+        assert!(matches!(
+            sdk.commit_reflection_lease(&reflection, answer(EMPTY), model),
+            Err(Error::Invalid("model_id"))
+        ));
+    }
+    assert!(sdk.list_model_calls().unwrap().is_empty());
+    assert_eq!(
+        sdk.commit_reflection_lease(&reflection, answer(EMPTY), "corrected")
+            .unwrap()
+            .result,
+        ReflectionResult::NoProposal
+    );
+
+    let lease = consolidate(&sdk, TTL);
+    for model in bad_ids {
+        let failure = LeaseOutcome::Failed(ApiError::new(ApiErrorKind::Timeout));
+        assert!(matches!(
+            sdk.commit_consolidation_lease(&lease, failure, model),
+            Err(Error::Invalid("model_id"))
+        ));
+    }
+    assert_eq!(sdk.list_model_calls().unwrap().len(), 1);
+    assert_eq!(
+        sdk.commit_consolidation_lease(&lease, answer(r#"{"create":[]}"#), "corrected")
+            .unwrap()
+            .result,
+        ConsolidationResult::NoProposal
+    );
+}
+
+#[test]
+fn invalid_probe_id_keeps_the_sent_primary_and_releases_the_lease() {
+    let (_dir, sdk) = setup();
+    let c = &Cancel::new();
+    sdk.record_utterance(&utterance("alice"), c).unwrap();
+    let generator = IdentifiedGenerator {
+        provider: "p",
+        model: "m",
+        sender: Fake::new(&[]),
+    };
+    generator
+        .sender
+        .replies
+        .borrow_mut()
+        .push_back(Err(ApiError::new(ApiErrorKind::HttpStatus(413))));
+    let attempt = reflect(&sdk, TTL).generate(&generator, std::num::NonZeroU32::MAX, c);
+    assert!(matches!(
+        sdk.commit_reflection_attempt(&attempt),
+        Err(Error::Invalid("provider_id"))
+    ));
+    assert!(sdk.active_lease().unwrap().is_none());
+    assert_eq!(generator.sender.requests.borrow().len(), 1);
+    let calls = sdk.list_model_calls().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].outcome, "failed");
+    assert!(calls[0].probe.is_none());
 }

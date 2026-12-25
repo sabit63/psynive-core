@@ -10,10 +10,10 @@ fn model_call_count_includes_cutoff_and_future_calls() {
     assert_eq!(sdk.count_model_calls_since(0).unwrap(), 0);
     sdk.db
         .execute(
-            "INSERT INTO model_call(kind, model_id, called_at, outcome) VALUES
-         ('reflection', 'model', 99, 'applied'),
-         ('reflection', 'model', 100, 'failed'),
-         ('consolidation', 'model', ?, 'no_proposal')",
+            "INSERT INTO llm_usage(call_id, stage, provider_id, model_id, started_at, duration_ms, result, outcome) VALUES
+         (randomblob(16), 'reflection', 'test', 'model', 99, 0, 'completed', 'applied'),
+         (randomblob(16), 'reflection', 'test', 'model', 100, 0, 'completed', 'failed'),
+         (randomblob(16), 'consolidation', 'test', 'model', ?, 0, 'completed', 'no_proposal')",
             [i64::MAX],
         )
         .unwrap();

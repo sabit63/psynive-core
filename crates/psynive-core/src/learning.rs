@@ -483,8 +483,12 @@ fn lease_ttl(timeout_secs: u32) -> Duration {
 
 fn commit_timeout(outcome: &LeaseOutcome) -> Duration {
     match outcome {
-        LeaseOutcome::Reply(_) | LeaseOutcome::Failed(_) => Duration::from_secs(COMMIT_WAIT_SECS),
-        LeaseOutcome::Aborted | LeaseOutcome::NotPermitted => Duration::from_secs(5),
+        LeaseOutcome::Generated(_) | LeaseOutcome::Reply(_) | LeaseOutcome::Failed(_) => {
+            Duration::from_secs(COMMIT_WAIT_SECS)
+        }
+        LeaseOutcome::Aborted | LeaseOutcome::NotPermitted | LeaseOutcome::InvalidId(_) => {
+            Duration::from_secs(5)
+        }
     }
 }
 

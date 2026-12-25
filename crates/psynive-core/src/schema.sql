@@ -189,23 +189,33 @@ CREATE TABLE IF NOT EXISTS consolidation_event (
     changes_json TEXT NOT NULL
 ) STRICT;
 
-CREATE TABLE IF NOT EXISTS model_call (
-    call_id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('reflection', 'consolidation')),
+CREATE TABLE IF NOT EXISTS llm_usage (
+    batch INTEGER NOT NULL DEFAULT 0 CHECK (batch IN (0, 1)),
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    call_id BLOB NOT NULL UNIQUE CHECK (length(call_id) = 16),
+    stage TEXT NOT NULL CHECK (stage IN ('reflection', 'consolidation')),
     partner_id TEXT,
-    model_id TEXT NOT NULL,
-    called_at INTEGER NOT NULL,
+    provider_id TEXT NOT NULL CHECK (length(provider_id) BETWEEN 1 AND 256
+        AND instr(provider_id, char(0)) = 0),
+    model_id TEXT NOT NULL CHECK (length(model_id) BETWEEN 1 AND 256
+        AND instr(model_id, char(0)) = 0),
+    started_at INTEGER NOT NULL CHECK (started_at >= 0),
+    duration_ms INTEGER NOT NULL CHECK (duration_ms >= 0),
+    result TEXT NOT NULL CHECK (result IN ('completed', 'failed')),
+    failure_reason TEXT CHECK (failure_reason IS NULL OR (length(failure_reason) BETWEEN 1 AND 64
+        AND instr(failure_reason, char(0)) = 0)),
     outcome TEXT NOT NULL CHECK (outcome IN ('applied', 'no_proposal', 'rejected', 'invalid', 'failed')),
-    input_tokens INTEGER,
-    output_tokens INTEGER,
-    cached_input_tokens INTEGER,
-    reasoning_output_tokens INTEGER
+    input_tokens INTEGER CHECK (input_tokens >= 0),
+    output_tokens INTEGER CHECK (output_tokens >= 0),
+    cached_input_tokens INTEGER CHECK (cached_input_tokens >= 0),
+    reasoning_output_tokens INTEGER CHECK (reasoning_output_tokens >= 0),
+    CHECK ((result = 'failed') = (failure_reason IS NOT NULL))
 ) STRICT;
-CREATE INDEX IF NOT EXISTS model_call_by_called_at ON model_call(called_at);
+CREATE INDEX IF NOT EXISTS llm_usage_by_started_at ON llm_usage(started_at);
 
 CREATE TABLE IF NOT EXISTS reflection_probe (
-    call_id INTEGER PRIMARY KEY REFERENCES model_call(call_id),
-    original_call_id INTEGER NOT NULL UNIQUE REFERENCES model_call(call_id),
+    call_id INTEGER PRIMARY KEY REFERENCES llm_usage(row_id),
+    original_call_id INTEGER NOT NULL UNIQUE REFERENCES llm_usage(row_id),
     original_status INTEGER NOT NULL CHECK (original_status IN (400, 413, 422))
 ) STRICT;
 

@@ -448,6 +448,10 @@ pub struct ReflectionInputRejected {
 /// A synchronous sender. Keep the model and settings fixed across both
 /// calls when reflection checks a rejection with a short input.
 pub trait ReflectionGenerator {
+    /// Provider recorded for each request. Both IDs must contain 1–256 Unicode scalars and no NUL.
+    fn provider_id(&self) -> &str {
+        "unknown"
+    }
     fn model_id(&self) -> &str;
     /// Combined UTF-8 byte limit for instructions, input and response schema.
     /// Read once per reflection step.
@@ -489,11 +493,13 @@ pub struct CallRequest<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCall {
+    /// Local row number, also used to link probes to their original calls.
     pub call_id: i64,
     pub probe: Option<ReflectionProbe>,
     pub kind: ModelCallKind,
     pub partner_id: Option<String>,
     pub model_id: String,
+    /// Start time in UTC Unix milliseconds.
     pub called_at: i64,
     pub outcome: String,
     pub input_tokens: Option<u64>,
@@ -509,23 +515,11 @@ pub struct ReflectionProbe {
 }
 
 impl Psynive {
-    pub(crate) fn record_model_call(
-        &self,
-        kind: ModelCallKind,
-        partner: Option<&str>,
-        model: &str,
-        outcome: &str,
-        usage: TokenUsage,
-    ) -> Result<i64> {
-        self.db.execute("INSERT INTO model_call(kind, partner_id, model_id, called_at, outcome, input_tokens, output_tokens, cached_input_tokens, reasoning_output_tokens) VALUES (?, ?, ?, CAST(round(unixepoch('subsec') * 1000) AS INTEGER), ?, ?, ?, ?, ?)", rusqlite::params![kind.as_str(), partner, model, outcome, usage.input_tokens.map(|v| v as i64), usage.output_tokens.map(|v| v as i64), usage.cached_input_tokens.map(|v| v as i64), usage.reasoning_output_tokens.map(|v| v as i64)])?;
-        Ok(self.db.last_insert_rowid())
-    }
-
     /// Counts calls from the given Unix millisecond onward, including future timestamps
     /// if the clock has moved backward.
     pub fn count_model_calls_since(&self, since_ms: i64) -> Result<usize> {
         let count: i64 = self.db.query_row(
-            "SELECT count(*) FROM model_call WHERE called_at >= ?",
+            "SELECT count(*) FROM llm_usage WHERE started_at >= ?",
             [since_ms],
             |row| row.get(0),
         )?;
@@ -534,10 +528,10 @@ impl Psynive {
 
     pub fn list_model_calls(&self) -> Result<Vec<ModelCall>> {
         let mut stmt = self.db.prepare(
-            "SELECT call_id, kind, partner_id, model_id, called_at, outcome, input_tokens,
+            "SELECT row_id, stage, partner_id, model_id, started_at, outcome, input_tokens,
                     output_tokens, cached_input_tokens, reasoning_output_tokens,
                     original_call_id, original_status
-             FROM model_call LEFT JOIN reflection_probe USING (call_id) ORDER BY call_id",
+             FROM llm_usage LEFT JOIN reflection_probe ON reflection_probe.call_id = row_id ORDER BY row_id",
         )?;
         Ok(stmt
             .query_map([], |r| {
@@ -654,9 +648,30 @@ pub enum ReflectionResult {
 pub struct ReflectionAttempt {
     material: ReflectionMaterial,
     token: Option<String>,
-    model_id: String,
     pub(crate) primary: LeaseOutcome,
-    probe: Option<ProbeOutcome>,
+    probe: Option<ProbeAttempt>,
+}
+
+// Discard the probe text immediately, retaining only its accounting data.
+pub(crate) enum ProbeAttempt {
+    InvalidId(&'static str),
+    Skipped(ProbeOutcome),
+    Sent {
+        measurement: crate::usage::CallMeasurement,
+        response: std::result::Result<TokenUsage, ApiError>,
+    },
+}
+
+impl ProbeAttempt {
+    fn outcome(&self) -> Result<ProbeOutcome> {
+        Ok(match self {
+            Self::InvalidId(field) => return Err(Error::Invalid(field)),
+            Self::Skipped(reason) => reason.clone(),
+            Self::Sent { response, .. } => {
+                response.map_or_else(ProbeOutcome::Failed, ProbeOutcome::Responded)
+            }
+        })
+    }
 }
 
 impl ReflectionAttempt {
@@ -667,7 +682,6 @@ impl ReflectionAttempt {
         allow_probe: bool,
         cancel: &Cancel,
     ) -> Self {
-        let model_id = generator.model_id().to_owned();
         let send = |request: &ReflectionRequest| {
             LeaseOutcome::generate(
                 generator,
@@ -681,26 +695,32 @@ impl ReflectionAttempt {
         };
         let primary = send(material.request());
         let probe = if matches!(
-            primary,
-            LeaseOutcome::Failed(ApiError {
+            primary.response(),
+            Some(Err(ApiError {
                 kind: ApiErrorKind::HttpStatus(400 | 413 | 422),
                 ..
-            })
+            }))
         ) {
             Some(if cancel.is_cancelled() {
-                ProbeOutcome::Aborted
+                ProbeAttempt::Skipped(ProbeOutcome::Aborted)
             } else if !allow_probe {
-                ProbeOutcome::BudgetExhausted
+                ProbeAttempt::Skipped(ProbeOutcome::BudgetExhausted)
             } else {
                 let request = ReflectionRequest {
                     input: "psynive".into(),
                     ..material.request
                 };
                 match send(&request) {
-                    LeaseOutcome::Reply(reply) => ProbeOutcome::Responded(reply.usage),
-                    LeaseOutcome::Failed(error) => ProbeOutcome::Failed(error),
-                    LeaseOutcome::NotPermitted => ProbeOutcome::NotPermitted,
-                    LeaseOutcome::Aborted => ProbeOutcome::Aborted,
+                    LeaseOutcome::Generated(call) => ProbeAttempt::Sent {
+                        measurement: call.measurement,
+                        response: call.response.map(|reply| reply.usage),
+                    },
+                    LeaseOutcome::InvalidId(field) => ProbeAttempt::InvalidId(field),
+                    LeaseOutcome::NotPermitted => ProbeAttempt::Skipped(ProbeOutcome::NotPermitted),
+                    LeaseOutcome::Aborted => ProbeAttempt::Skipped(ProbeOutcome::Aborted),
+                    LeaseOutcome::Reply(_) | LeaseOutcome::Failed(_) => {
+                        unreachable!("generated calls carry measurements")
+                    }
                 }
             })
         } else {
@@ -709,7 +729,6 @@ impl ReflectionAttempt {
         Self {
             material,
             token,
-            model_id,
             primary,
             probe,
         }
@@ -945,11 +964,11 @@ impl Psynive {
             &attempt.material,
             attempt.token.as_deref(),
             &attempt.primary,
-            &attempt.model_id,
+            None,
             attempt.probe.as_ref(),
         )?;
         if matches!(attempt.primary, LeaseOutcome::Aborted)
-            || matches!(attempt.probe, Some(ProbeOutcome::Aborted))
+            || matches!(run.probe.as_deref(), Some(ProbeOutcome::Aborted))
         {
             return Err(memnive_core::Error::Cancelled.into());
         }
@@ -1008,40 +1027,46 @@ impl Psynive {
     fn finish_probe(
         &self,
         material: &ReflectionMaterial,
-        model: &str,
         owned: bool,
         link: ReflectionProbe,
-        probe: &ProbeOutcome,
+        probe: &ProbeAttempt,
     ) -> Result<ReflectionResult> {
         let original = ReflectionResult::Failed(ApiErrorKind::HttpStatus(link.original_status));
-        let (label, usage, result) = match probe {
-            ProbeOutcome::Responded(usage) => {
+        let ProbeAttempt::Sent {
+            measurement,
+            response,
+        } = probe
+        else {
+            return Ok(original);
+        };
+        let (label, result) = match response {
+            Ok(_) => {
                 let result = if owned {
-                    self.mark_input_rejected(material, model, link.original_status)?
+                    self.mark_input_rejected(material, &measurement.model_id, link.original_status)?
                 } else {
                     ReflectionResult::Rejected(Rejection::LeaseLost)
                 };
-                ("rejected", *usage, result)
+                ("rejected", result)
             }
-            ProbeOutcome::Failed(error) => {
+            Err(error) => {
                 let result = if error.kind == ApiErrorKind::Cancelled {
                     ReflectionResult::Failed(ApiErrorKind::Cancelled)
                 } else {
                     original
                 };
-                ("failed", error.usage, result)
-            }
-            ProbeOutcome::NotPermitted | ProbeOutcome::BudgetExhausted | ProbeOutcome::Aborted => {
-                return Ok(original);
+                ("failed", result)
             }
         };
-        let call_id = self.record_model_call(
-            ModelCallKind::Reflection,
+        let Some(call_id) = measurement.record(
+            &self.db,
+            crate::LlmUsageStage::Reflection,
             Some(material.partner_id()),
-            model,
+            *response,
             label,
-            usage,
-        )?;
+        )?
+        else {
+            return Ok(result);
+        };
         self.db.execute(
             "INSERT INTO reflection_probe(call_id, original_call_id, original_status) VALUES (?, ?, ?)",
             rusqlite::params![call_id, link.original_call_id, link.original_status],
@@ -1088,20 +1113,18 @@ impl Psynive {
         material: &ReflectionMaterial,
         token: Option<&str>,
         outcome: &LeaseOutcome,
-        model_id: &str,
-        probe: Option<&ProbeOutcome>,
+        manual_model: Option<&str>,
+        probe: Option<&ProbeAttempt>,
     ) -> Result<ReflectionRun> {
-        let (mut tx, owned) = self.begin_learning_commit(token)?;
-        let (usage, mut result) = match outcome {
-            LeaseOutcome::NotPermitted | LeaseOutcome::Aborted => {
-                (TokenUsage::default(), ReflectionResult::NotPermitted)
-            }
-            LeaseOutcome::Failed(error) => (error.usage, ReflectionResult::Failed(error.kind)),
-            LeaseOutcome::Reply(reply) if !owned => (
+        let (mut tx, owned) = self.begin_learning_commit(token, outcome, manual_model)?;
+        let (usage, mut result) = match outcome.response() {
+            None => (TokenUsage::default(), ReflectionResult::NotPermitted),
+            Some(Err(error)) => (error.usage, ReflectionResult::Failed(error.kind)),
+            Some(Ok(reply)) if !owned => (
                 reply.usage,
                 ReflectionResult::Rejected(Rejection::LeaseLost),
             ),
-            LeaseOutcome::Reply(reply) => {
+            Some(Ok(reply)) => {
                 let result = match material.proposal(&reply.text) {
                     Err(reason) => ReflectionResult::Invalid(reason),
                     Ok(proposal) => {
@@ -1139,21 +1162,24 @@ impl Psynive {
             }
         };
         if let Some(label) = label {
-            let original_call_id = self.record_model_call(
-                ModelCallKind::Reflection,
+            let original_call_id = outcome.record(
+                &self.db,
+                crate::LlmUsageStage::Reflection,
                 Some(material.partner_id()),
-                model_id,
+                manual_model,
                 label,
-                usage,
             )?;
-            if let (ReflectionResult::Failed(ApiErrorKind::HttpStatus(status)), Some(probe)) =
-                (&result, probe)
+            if let (
+                ReflectionResult::Failed(ApiErrorKind::HttpStatus(status)),
+                Some(probe),
+                Some(original_call_id),
+            ) = (&result, probe, original_call_id)
             {
                 let link = ReflectionProbe {
                     original_call_id,
                     original_status: *status,
                 };
-                result = self.finish_probe(material, model_id, owned, link, probe)?;
+                result = self.finish_probe(material, owned, link, probe)?;
             }
         }
         let count_failure = match &result {
@@ -1176,7 +1202,8 @@ impl Psynive {
             session_id: material.session_id.clone(),
             targets: material.targets.clone(),
             usage,
-            probe: probe.cloned().map(Box::new),
+            // A bad probe ID must not roll back a primary request already sent.
+            probe: probe.map(ProbeAttempt::outcome).transpose()?.map(Box::new),
             result,
         })
     }

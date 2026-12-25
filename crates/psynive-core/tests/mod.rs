@@ -666,15 +666,15 @@ fn persona_schema_version_is_set_and_survives_reopening() {
             .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
             .unwrap()
     };
-    assert_eq!(schema_version(&sdk), 1);
+    assert_eq!(schema_version(&sdk), 2);
     drop(sdk);
     let reopened = Psynive::open(dir.path()).unwrap();
-    assert_eq!(schema_version(&reopened), 1);
+    assert_eq!(schema_version(&reopened), 2);
     assert_eq!(reopened.seed().unwrap(), seed());
 }
 
 #[test]
-fn opening_legacy_v1_restores_missing_indexes_without_changing_version() {
+fn opening_current_schema_restores_missing_indexes_without_changing_version() {
     let indexes = [
         "trace_unreviewed",
         "trace_unreviewed_by_partner",
@@ -683,7 +683,7 @@ fn opening_legacy_v1_restores_missing_indexes_without_changing_version() {
         "belief_replacement_by_replaces",
         "belief_read_by_read",
         "consolidation_recognition_by_belief",
-        "model_call_by_called_at",
+        "llm_usage_by_started_at",
         "forgotten_input_uncleaned",
     ];
     let (dir, sdk) = setup();
@@ -698,7 +698,7 @@ fn opening_legacy_v1_restores_missing_indexes_without_changing_version() {
             .db
             .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
             .unwrap(),
-        1
+        2
     );
     for name in indexes {
         assert!(
@@ -750,7 +750,7 @@ fn locked_memory_leaves_persona_uninitialized() {
 
 #[test]
 fn unsupported_schema_leaves_both_stores_untouched() {
-    for version in [-1, 0, 2, 18, 19, 20, 21] {
+    for version in [-1, 0, 1, 3, 18, 19, 20, 21] {
         let dir = tempdir().unwrap();
         let persona = dir.path().join("persona.db");
         let memory = dir.path().join("memory.db");
@@ -764,7 +764,7 @@ fn unsupported_schema_leaves_both_stores_untouched() {
         drop(db);
         let before = std::fs::read(&persona).unwrap();
         assert!(
-            matches!(Psynive::open(dir.path()), Err(Error::UnsupportedSchema { found, expected: 1 }) if found == version)
+            matches!(Psynive::open(dir.path()), Err(Error::UnsupportedSchema { found, expected: 2 }) if found == version)
         );
         assert_eq!(std::fs::read(persona).unwrap(), before);
         if version == 0 {
@@ -778,6 +778,7 @@ fn unsupported_schema_leaves_both_stores_untouched() {
 mod consolidation;
 mod forget;
 mod host_read_inputs;
+mod usage;
 
 fn message(sdk: &Psynive, at: i64) -> Trace {
     sdk.record_utterance(
@@ -867,7 +868,7 @@ fn blocks(items: &[&str]) -> String {
 }
 
 #[test]
-fn opening_current_v1_with_only_a_probe_table_missing_repairs_it() {
+fn opening_current_schema_repairs_missing_tables() {
     let (dir, mut sdk) = setup();
     for table in [
         "reflection_input_rejected",
@@ -882,7 +883,7 @@ fn opening_current_v1_with_only_a_probe_table_missing_repairs_it() {
             sdk.db
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            1
+            2
         );
         assert_eq!(sdk.seed().unwrap(), seed());
     }
