@@ -819,3 +819,50 @@ fn reflection_earlier_stops_at_the_first_turn_of_the_session() {
     assert!(earlier.contains("Before"), "{input}");
     assert!(!earlier.contains("Parallel"), "{input}");
 }
+
+#[test]
+fn abort_learning_lease_preserves_a_replacement_without_core() {
+    let (dir, core, sdk) = setup();
+    save(&sdk, "chat", 1, "first", "ok");
+    let old = acquire(&sdk, u32::MAX).token();
+    assert!(SharedPersona::abort_learning_lease(dir.path(), &old).unwrap());
+    let current = acquire(&sdk, u32::MAX).token();
+    drop((sdk, core));
+    assert!(!SharedPersona::abort_learning_lease(dir.path(), &old).unwrap());
+    assert!(SharedPersona::abort_learning_lease(dir.path(), &current).unwrap());
+    assert!(!SharedPersona::abort_learning_lease(dir.path(), &current).unwrap());
+}
+
+#[test]
+fn abort_learning_lease_checks_version_and_redacts_trigger_errors() {
+    let (dir, core, sdk) = setup();
+    prepare_merge(&sdk);
+    let AcquireConsolidation::Acquired(lease) = sdk
+        .acquire_consolidation_lease(u32::MAX, TTL, &Cancel::new())
+        .unwrap()
+    else {
+        panic!("expected consolidation lease")
+    };
+    let token = lease.token();
+    drop((sdk, core));
+    let db = rusqlite::Connection::open(dir.path().join("persona.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail BEFORE DELETE ON learning_lease
+                      BEGIN SELECT RAISE(ABORT, 'private message'); END;",
+    )
+    .unwrap();
+    let err = SharedPersona::abort_learning_lease(dir.path(), &token).unwrap_err();
+    assert!(!err.to_string().contains("private message"));
+    db.execute_batch("DROP TRIGGER fail; PRAGMA user_version = 1")
+        .unwrap();
+    assert!(matches!(
+        SharedPersona::abort_learning_lease(dir.path(), &token),
+        Err(Error::UnsupportedSchema {
+            found: 1,
+            expected: SHARED_VERSION
+        })
+    ));
+    db.pragma_update(None, "user_version", SHARED_VERSION)
+        .unwrap();
+    assert!(SharedPersona::abort_learning_lease(dir.path(), &token).unwrap());
+}

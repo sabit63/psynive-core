@@ -960,3 +960,58 @@ fn shared_open_rejects_the_version_without_piece_progress() {
         })
     ));
 }
+
+#[test]
+fn inspect_scope_bindings_without_core_rejects_cross_table_duplicates() {
+    let dir = tempdir().unwrap();
+    let c = &Cancel::new();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    save(&sdk, "chat", 1, "first", "ok");
+    sdk.ensure_notes_scope(PARTNER, c).unwrap();
+    let expected = sdk.scope_bindings(c).unwrap();
+    drop(sdk);
+    std::fs::remove_file(dir.path().join("host.db")).unwrap();
+    assert_eq!(
+        SharedPersona::inspect_scope_bindings(dir.path()).unwrap(),
+        expected
+    );
+    let db = rusqlite::Connection::open(dir.path().join("persona.db")).unwrap();
+    db.execute("UPDATE shared_material SET scope_id = (SELECT scope_id FROM partner WHERE partner_id = 'alice')", []).unwrap();
+    assert!(matches!(
+        SharedPersona::inspect_scope_bindings(dir.path()),
+        Err(Error::Invalid("scope binding"))
+    ));
+}
+
+#[test]
+fn inspect_scope_bindings_does_not_create_or_migrate() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("persona.db");
+    assert!(SharedPersona::inspect_scope_bindings(dir.path()).is_err());
+    assert!(!path.exists());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    assert!(
+        SharedPersona::inspect_scope_bindings(dir.path())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    db.execute("CREATE TABLE unknown(id)", []).unwrap();
+    for version in [0, 1] {
+        db.pragma_update(None, "user_version", version).unwrap();
+        assert!(matches!(SharedPersona::inspect_scope_bindings(dir.path()),
+            Err(Error::UnsupportedSchema { found, expected: SHARED_VERSION }) if found == version));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn inspect_scope_bindings_refuses_symlinks() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("target.db");
+    std::fs::File::create(&target).unwrap();
+    std::os::unix::fs::symlink(target, dir.path().join("persona.db")).unwrap();
+    assert!(SharedPersona::inspect_scope_bindings(dir.path()).is_err());
+}

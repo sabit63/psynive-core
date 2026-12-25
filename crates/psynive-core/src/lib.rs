@@ -55,7 +55,7 @@ pub use knowledge::{KnowledgeItem, KnowledgeReport, SearchKnowledgeInput};
 pub use learning::{LearnStep, Learner, Learning, ModelsJson};
 pub use lease::{
     AcquireConsolidation, AcquireReflection, ConsolidationLease, ConsolidationStatus,
-    LearningLeaseInfo, LeaseOutcome, ReflectionLease,
+    LearningLeaseInfo, LearningLeaseToken, LeaseOutcome, ReflectionLease,
 };
 pub use markdown::fence;
 pub use memnive_core::{
@@ -161,6 +161,25 @@ impl Default for Policy {
 const STANDALONE_VERSION: i32 = 1;
 const SHARED_VERSION: i32 = 0x5053_0004;
 
+fn check_schema(db: &Connection, version: i32, allow_empty: bool) -> Result<i32> {
+    let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let fresh = allow_empty
+        && found == 0
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type = 'table' AND name NOT GLOB 'sqlite_*')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if !fresh && found != version {
+        return Err(Error::UnsupportedSchema {
+            found,
+            expected: version,
+        });
+    }
+    Ok(found)
+}
+
 /// One persona and its partners' memories.
 pub struct Psynive {
     memory: Arc<Core>,
@@ -208,22 +227,6 @@ impl Psynive {
         } else {
             STANDALONE_VERSION
         };
-        let check_schema = |db: &Connection| -> Result<i32> {
-            let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            let fresh = found == 0 && !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*')",
-                [],
-                |row| row.get::<_, bool>(0),
-            )?;
-            if !fresh && found != version {
-                return Err(Error::UnsupportedSchema {
-                    found,
-                    expected: version,
-                });
-            }
-            Ok(found)
-        };
-
         // Earlier version 1 databases may lack some of these indexes.
         fn has_required_indexes(db: &Connection) -> rusqlite::Result<bool> {
             db.query_row(
@@ -249,7 +252,7 @@ impl Psynive {
         db.busy_timeout(Duration::from_secs(5))?;
         // Keep STAT4 from re-preparing range queries for each bound value.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
-        let found = check_schema(&db)?;
+        let found = check_schema(&db, version, true)?;
         let memory = match memory {
             Some(core) => core,
             None => Arc::new(Core::open(dir.join("memory.db"))?),
@@ -274,7 +277,7 @@ impl Psynive {
             || !has_required_indexes(&db)?
         {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let found = check_schema(&tx)?;
+            let found = check_schema(&tx, version, true)?;
             if found == version
                 && tx.table_exists(None, "recorded_input")?
                 && tx.column_exists(None, "recorded_input", "speaker")?

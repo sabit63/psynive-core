@@ -27,6 +27,26 @@ pub struct LearningLeaseInfo {
     pub expires_at: i64,
 }
 
+/// Identifies one acquisition even after its persona has been closed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LearningLeaseToken(String);
+
+impl std::fmt::Debug for LearningLeaseToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LearningLeaseToken").finish_non_exhaustive()
+    }
+}
+
+impl LearningLeaseToken {
+    pub(crate) fn abort(&self, db: &Connection) -> Result<bool> {
+        delete_learning_lease(db, &self.0)
+    }
+}
+
+fn delete_learning_lease(db: &Connection, token: &str) -> Result<bool> {
+    Ok(db.execute("DELETE FROM learning_lease WHERE token = ?", [token])? == 1)
+}
+
 /// Owned input and proof of acquisition, independent of the database handle.
 #[derive(Debug)]
 pub struct LearningLease<M> {
@@ -36,6 +56,11 @@ pub struct LearningLease<M> {
 }
 
 impl<M> LearningLease<M> {
+    /// Keep this token to abort the lease with [crate::SharedPersona::abort_learning_lease].
+    pub fn token(&self) -> LearningLeaseToken {
+        LearningLeaseToken(self.token.clone())
+    }
+
     pub fn material(&self) -> &M {
         &self.material
     }
@@ -517,7 +542,7 @@ impl Psynive {
     ) -> Result<(Transaction<'_>, bool)> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let owned = match token {
-            Some(token) => tx.execute("DELETE FROM learning_lease WHERE token = ?", [token])? == 1,
+            Some(token) => delete_learning_lease(&tx, token)?,
             None => true,
         };
         Ok((tx, owned))

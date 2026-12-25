@@ -218,6 +218,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - **Scope。** 会話、覚え書き、背景の分け方は、単体と同じである。Scope は、要るときに SDK が作る。名前は、`psynive-` に乱数の ID（32 桁の小文字の 16 進）を付けた 40 字で、人格や相手の ID を含まない。どの Scope がこの人格のものかは、`persona.db` に記した Scope の ID だけで決める。名前が合っていても、記していない Scope は、この人格のものとして扱わない。
 - **ほかの Scope に触れない。** 同じ DB にある、ホストの Scope とほかの人格の Scope は、読まず、相手として数えず、検索せず、忘却の後片付けでも消さない。
 - **ホストに知らせること。** `scope_bindings` は、この人格の Scope の ID と用途（`ScopePurpose`: 会話とその相手、覚え書きとその相手、背景と共通か相手か）を返す。ホストは、Scope の作成や書込みのあとにこれを読み、自分の設定に対応を持つ。SDK が作る Scope の名前の形は、`is_shared_scope_name` で見分ける。この形の名前は、対応のないものも含めて、ほかの用途に使わない。
+- **復旧時の操作。** ホストの DB を閉じたまま、既存の `persona.db` を移行せずに使える。`SharedPersona::inspect_scope_bindings(dir)` は登録済みの Scope と用途を読み取り専用で返す。版が 0 でユーザーテーブルがなければ空の一覧を返し、Scope ID の重複は拒む。`SharedPersona::abort_learning_lease(dir, &token)` は、内省・まとめのリースから `token()` で取得したトークンに一致するリースだけを解放し、解放できたときに `true` を返す。
 - **版。** 借りた DB の形の `persona.db` の `user_version` は `0x50530004` である。新規作成を除き、この版だけを開く。版が違えば移行せずに `Error::UnsupportedSchema` を返す。単体の入口は、借りた DB の人格の `persona.db` を開かない。逆も同じである。原文の ID が、別の DB を指しているためである。単体の `Persona::delete` と `Persona::reset` も、下見と実行のどちらでも、借りた DB の人格を拒む（`Error::UnsupportedSchema`）。`force` でも拒む。ホストの DB に原文を残したまま、Scope の対応と忘却の控えを失うためである。
 
 | 用途 | 入口 | 動作 |

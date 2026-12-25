@@ -3,13 +3,13 @@ mod release;
 use crate::{
     AcquireConsolidation, AcquireReflection, BeliefScope, Cancel, ConsolidationLease,
     ConsolidationRun, ConsolidationStatus, ContextBelief, EarlierSelection, Embedding, Error,
-    FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LeaseOutcome, MemoryItem,
-    MemoryPage, NewBackground, Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result,
-    SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput, SearchMemoriesOutput,
-    Seed, SeedTemplate, Trace, TurnContext, TurnContextInput, validate_ids,
+    FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LearningLeaseToken,
+    LeaseOutcome, MemoryItem, MemoryPage, NewBackground, Psynive, ReflectionAttempt, ReflectionRun,
+    ReflectionStatus, Result, SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput,
+    SearchMemoriesOutput, Seed, SeedTemplate, Trace, TurnContext, TurnContextInput, validate_ids,
 };
 use memnive_core::{ConversationId, Core, SaveInput, SaveManyOutcome, ScopeId};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{path::Path, sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -239,19 +239,88 @@ impl Psynive {
                 .map(|s| (s.name, s.id))
                 .collect());
         }
-        cancel.check()?;
-        let mut stmt = self.db.prepare(
-            "SELECT name, scope_id FROM shared_material
-             UNION ALL SELECT 'partner-' || partner_id, scope_id FROM partner ORDER BY 1",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut scopes = Vec::new();
-        while let Some(row) = rows.next()? {
-            cancel.check()?;
-            scopes.push((row.get(0)?, row.get(1)?));
-        }
-        Ok(scopes)
+        shared_scopes(&self.db, cancel)
     }
+}
+
+fn shared_scopes(db: &Connection, cancel: &Cancel) -> Result<Vec<(String, ScopeId)>> {
+    cancel.check()?;
+    let mut stmt = db.prepare(
+        "SELECT name, scope_id FROM shared_material
+             UNION ALL SELECT 'partner-' || partner_id, scope_id FROM partner ORDER BY 1",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut scopes = Vec::new();
+    while let Some(row) = rows.next()? {
+        cancel.check()?;
+        scopes.push((row.get(0)?, row.get(1)?));
+    }
+    Ok(scopes)
+}
+
+fn parse_bindings(scopes: Vec<(String, ScopeId)>) -> Result<Vec<(ScopeId, ScopePurpose)>> {
+    let mut seen = std::collections::HashSet::new();
+    scopes
+        .into_iter()
+        .map(|(name, id)| {
+            if !seen.insert(id) {
+                return Err(Error::Invalid("scope binding"));
+            }
+            let purpose = match name.split_once('-') {
+                Some(("partner", p)) if !p.is_empty() => ScopePurpose::Conversation(p.into()),
+                Some(("notes", p)) if !p.is_empty() => ScopePurpose::Notes(p.into()),
+                Some(("background", p)) if !p.is_empty() => {
+                    ScopePurpose::Background(BeliefScope::Partner(p.into()))
+                }
+                None if name == "background" => ScopePurpose::Background(BeliefScope::Global),
+                _ => return Err(Error::Invalid("scope binding")),
+            };
+            Ok((id, purpose))
+        })
+        .collect()
+}
+
+fn with_shared_db<T>(
+    dir: &Path,
+    flags: OpenFlags,
+    operation: impl FnOnce(&Connection, i32) -> Result<T>,
+) -> Result<T> {
+    let run = || -> Result<T> {
+        // NOFOLLOW also rejects system aliases such as /var on macOS.
+        // Resolve only ancestors, keeping the persona directory and file protected.
+        let dir = match (dir.parent(), dir.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                parent.canonicalize().map_err(Error::Io)?.join(name)
+            }
+            _ => dir.to_path_buf(),
+        };
+        let mut db = Connection::open_with_flags(
+            dir.join("persona.db"),
+            flags | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        let read_only = flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY);
+        let behavior = if read_only {
+            TransactionBehavior::Deferred
+        } else {
+            db.pragma_update(None, "secure_delete", true)?;
+            db.pragma_update(None, "synchronous", "FULL")?;
+            TransactionBehavior::Immediate
+        };
+        let tx = db.transaction_with_behavior(behavior)?;
+        let version = crate::check_schema(&tx, crate::SHARED_VERSION, read_only)?;
+        let result = operation(&tx, version)?;
+        tx.commit()?;
+        Ok(result)
+    };
+    // SQLite diagnostics can include schema text or trigger messages.
+    run().map_err(|error| match error {
+        Error::Sqlite(e) => match e.sqlite_error() {
+            Some(code) => Error::Sqlite(rusqlite::Error::SqliteFailure(*code, None)),
+            None => Error::Invalid("persona.db"),
+        },
+        other => other,
+    })
 }
 
 /// One persona using a host-owned memory store.
@@ -299,22 +368,32 @@ impl SharedPersona {
 
     /// Lists the bindings to persist in the host configuration after writes.
     pub fn scope_bindings(&self, cancel: &Cancel) -> Result<Vec<(ScopeId, ScopePurpose)>> {
-        self.ready(cancel)?
-            .local_scopes(cancel)?
-            .into_iter()
-            .map(|(name, id)| {
-                let purpose = match name.split_once('-') {
-                    Some(("partner", p)) => ScopePurpose::Conversation(p.into()),
-                    Some(("notes", p)) => ScopePurpose::Notes(p.into()),
-                    Some(("background", p)) => {
-                        ScopePurpose::Background(BeliefScope::Partner(p.into()))
-                    }
-                    None if name == "background" => ScopePurpose::Background(BeliefScope::Global),
-                    _ => return Err(Error::Invalid("scope binding")),
-                };
-                Ok((id, purpose))
-            })
-            .collect()
+        parse_bindings(self.ready(cancel)?.local_scopes(cancel)?)
+    }
+
+    /// Reads registered bindings without opening the host store or migrating persona.db.
+    /// An empty, unversioned database has no bindings.
+    ///
+    /// # Errors
+    /// Fails for an inaccessible database, unsupported schema, invalid name or repeated scope ID.
+    pub fn inspect_scope_bindings(dir: &Path) -> Result<Vec<(ScopeId, ScopePurpose)>> {
+        with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, |db, version| {
+            if version == 0 {
+                return Ok(Vec::new());
+            }
+            parse_bindings(shared_scopes(db, &Cancel::new())?)
+        })
+    }
+
+    /// Releases only the matching lease without opening the host store or resuming releases.
+    /// Returns false if the lease has already ended or been replaced.
+    ///
+    /// # Errors
+    /// Fails if persona.db cannot be updated or its schema is unsupported.
+    pub fn abort_learning_lease(dir: &Path, token: &LearningLeaseToken) -> Result<bool> {
+        with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_WRITE, |db, _| {
+            token.abort(db)
+        })
     }
 
     pub fn list_partners(&self, cancel: &Cancel) -> Result<Vec<String>> {
