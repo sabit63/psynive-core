@@ -12,7 +12,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-memnive-core = { git = "https://github.com/sabit63/memnive-core", rev = "ec29c12088feb50ed3eb227e578f0a355be5aa39" }
+memnive-core = { git = "https://github.com/sabit63/memnive-core", rev = "c60e94cc2d1fdd658e7f0a58fcfdb51f10814d03" }
 psynive-core = { path = "crates/psynive-core" }
 psynive-ops = { path = "crates/psynive-ops" }
 
