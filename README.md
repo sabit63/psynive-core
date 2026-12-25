@@ -23,7 +23,7 @@
 
 ## 動作環境・ビルドとテスト
 
-`rust-toolchain.toml` で Rust `1.100.1`（Edition 2024、`clippy` / `rustfmt`）を指定しています。
+`rust-toolchain.toml` で Rust `1.101.0`（Edition 2024、`clippy` / `rustfmt`）を指定しています。
 
 ```sh
 # ワークスペース全体のテスト（モデルを呼ばない固定試験）
