@@ -1,6 +1,7 @@
 use crate::{
-    AdminEvent, Belief, BeliefId, BeliefTrace, Cancel, ConsolidationEvent, Error, EvolutionEvent,
-    InputId, MemoryItem, MemorySource, Psynive, Result, SharedPersona, Stance, TraceId, ValueState,
+    AdminEvent, Belief, BeliefId, BeliefTrace, Cancel, ConsolidationEvent, ContextDelivery, Error,
+    EvolutionEvent, InputId, MemoryItem, MemorySource, MemoryTargets, Psynive, Result,
+    SharedPersona, Stance, TraceId, ValueState,
 };
 use memnive_core::ScopeId;
 use rusqlite::params;
@@ -8,6 +9,34 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 const PAGE_SIZE: usize = 20;
+
+// Start with the requested ledgers even when a partner has a long history.
+// Limit distinct utterances before expanding all their links.
+pub(crate) const BELIEF_EVIDENCE: &str = "
+    WITH ledgers AS (
+        SELECT belief_id FROM belief
+        WHERE belief_id = ?1 AND (partner_id IS NULL OR partner_id = ?2)
+        UNION ALL
+        SELECT src.belief_id FROM belief_source bs
+        CROSS JOIN belief src ON src.belief_id = bs.source_id
+        WHERE bs.belief_id = ?1 AND src.partner_id = ?2 AND src.closed IS NULL
+    ), turns AS (
+        SELECT DISTINCT t.session_id, s.utterance_id, s.reply_id, s.context_supplied,
+                        t.occurred_at, t.trace_id
+        FROM ledgers b
+        CROSS JOIN belief_trace l ON l.belief_id = b.belief_id
+        CROSS JOIN experience_trace t ON t.trace_id = l.trace_id
+        CROSS JOIN shared_turn s ON s.utterance_id = t.input_id
+        WHERE t.partner_id = ?2 AND s.partner_id = ?2 AND s.text_state = 'present'
+          AND (t.occurred_at, t.trace_id) > (?3, ?4)
+          AND NOT EXISTS (SELECT 1 FROM forgotten_input WHERE input_id = t.input_id)
+        ORDER BY t.occurred_at, t.trace_id LIMIT ?5
+    )
+    SELECT t.session_id, t.utterance_id, t.reply_id, t.context_supplied,
+           t.occurred_at, t.trace_id, l.belief_id, l.stance = 'support', l.origin
+    FROM turns t CROSS JOIN ledgers b
+    CROSS JOIN belief_trace l ON l.belief_id = b.belief_id AND l.trace_id = t.trace_id
+    ORDER BY t.occurred_at, t.trace_id, l.belief_id";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryEvent {
@@ -28,12 +57,14 @@ pub struct BeliefEvidenceItem {
     /// Each link names the belief it belongs to (the requested belief or an open source).
     pub links: Vec<(BeliefId, BeliefTrace)>,
     pub session_id: String,
+    pub context_delivery: ContextDelivery,
     pub utterance: MemoryItem,
     pub reply: Option<MemoryItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationTurn {
+    pub context_delivery: ContextDelivery,
     pub utterance: MemoryItem,
     pub reply: MemoryItem,
 }
@@ -57,6 +88,21 @@ struct ConversationCursor {
     max_turn_id: i64,
     completed_at: i64,
     turn_id: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BeliefEvidencePage {
+    pub items: Vec<BeliefEvidenceItem>,
+    /// Opaque continuation for the same persona, partner and belief.
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct EvidenceCursor {
+    scope: String,
+    belief_id: i64,
+    occurred_at: i64,
+    trace_id: i64,
 }
 
 impl SharedPersona {
@@ -111,65 +157,126 @@ impl SharedPersona {
         Ok(page)
     }
 
-    /// Evidence in utterance time order, including open sources of consolidated rules.
+    /// Reads one visible conversation message, note or background by its original ID.
+    pub fn get_memory(
+        &self,
+        partner: &str,
+        input_id: InputId,
+        cancel: &Cancel,
+    ) -> Result<Option<MemoryItem>> {
+        let sdk = self.ready(cancel)?;
+        let scopes = sdk.read_scopes(partner, MemoryTargets::default(), cancel)?;
+        for scope in scopes.ids() {
+            if let Some(item) = sdk.read_item(partner, &scopes, scope, input_id, cancel)? {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Up to 20 utterances in time and trace order, including open sources of consolidated rules.
     /// Returns each readable utterance once, only for this partner, with its reply if available.
     pub fn list_belief_evidence(
         &self,
         partner: &str,
         belief_id: BeliefId,
+        cursor: Option<&str>,
         cancel: &Cancel,
-    ) -> Result<Vec<BeliefEvidenceItem>> {
+    ) -> Result<BeliefEvidencePage> {
         Psynive::validate_partner_id(partner)?;
         let sdk = self.ready(cancel)?;
         let Some(scope) = sdk.scope(partner)? else {
-            return Ok(Vec::new());
+            return if cursor.is_some() {
+                Err(Error::Invalid("cursor"))
+            } else {
+                Ok(BeliefEvidencePage::default())
+            };
         };
-        // Start from the ledgers, as in ContextBelief::said, not the partner's full history.
-        let mut stmt = sdk.db.prepare_cached(
-            "WITH ledgers AS (
-                 SELECT belief_id FROM belief
-                 WHERE belief_id = ?1 AND (partner_id IS NULL OR partner_id = ?2)
-                 UNION ALL
-                 SELECT src.belief_id FROM belief_source bs
-                 JOIN belief src ON src.belief_id = bs.source_id
-                 WHERE bs.belief_id = ?1 AND src.partner_id = ?2 AND src.closed IS NULL
-             )
-             SELECT t.session_id, s.utterance_id, s.reply_id, l.belief_id,
-                    l.trace_id, l.stance = 'support', l.origin
-             FROM ledgers b CROSS JOIN belief_trace l USING (belief_id)
-             CROSS JOIN experience_trace t USING (trace_id)
-             CROSS JOIN shared_turn s ON s.utterance_id = t.input_id
-             WHERE t.partner_id = ?2 AND s.partner_id = ?2 AND s.text_state = 'present'
-             ORDER BY t.occurred_at, t.trace_id, l.belief_id",
-        )?;
-        let links = stmt
-            .query_map((belief_id.0, partner), |row| {
+        let mut position = if let Some(cursor) = cursor {
+            let position: EvidenceCursor =
+                serde_json::from_str(cursor).map_err(|_| Error::Invalid("cursor"))?;
+            if position.scope != scope.to_string() || position.belief_id != belief_id.0 {
+                return Err(Error::Invalid("cursor"));
+            }
+            position
+        } else {
+            EvidenceCursor {
+                scope: scope.to_string(),
+                belief_id: belief_id.0,
+                occurred_at: i64::MIN,
+                trace_id: 0,
+            }
+        };
+        let mut stmt = sdk.db.prepare_cached(BELIEF_EVIDENCE)?;
+        let mut page = BeliefEvidencePage::default();
+        loop {
+            let mut rows = stmt.query(params![
+                belief_id.0,
+                partner,
+                position.occurred_at,
+                position.trace_id,
+                PAGE_SIZE as i64 + 1
+            ])?;
+            let mut batch = Vec::<EvidenceTurn>::new();
+            let mut more = false;
+            while let Some(row) = rows.next()? {
+                let trace_id = row.get(5)?;
+                if batch.last().is_none_or(|last| last.trace_id != trace_id) {
+                    if batch.len() == PAGE_SIZE {
+                        more = true;
+                        break;
+                    }
+                    batch.push(EvidenceTurn {
+                        occurred_at: row.get(4)?,
+                        trace_id,
+                        turn: TurnIds::read(row)?,
+                        links: Vec::new(),
+                    });
+                }
                 let link = BeliefTrace {
-                    trace_id: TraceId(row.get(4)?),
-                    stance: if row.get(5)? {
+                    trace_id: TraceId(trace_id),
+                    stance: if row.get(7)? {
                         Stance::Support
                     } else {
                         Stance::Counter
                     },
-                    origin: row.get(6)?,
+                    origin: row.get(8)?,
                 };
-                Ok((TurnIds::read(row)?, (BeliefId(row.get(3)?), link)))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let groups = || links.chunk_by(|a, b| a.0.utterance == b.0.utterance);
-        let mut texts =
-            sdk.turn_texts(partner, scope, groups().map(|group| &group[0].0), cancel)?;
-        Ok(groups()
-            .filter_map(|group| {
-                let turn = &group[0].0;
-                Some(BeliefEvidenceItem {
-                    links: group.iter().map(|(_, link)| *link).collect(),
-                    session_id: turn.session_id.clone(),
-                    utterance: texts.remove(&turn.utterance)?,
-                    reply: texts.remove(&turn.reply),
-                })
-            })
-            .collect())
+                batch
+                    .last_mut()
+                    .unwrap()
+                    .links
+                    .push((BeliefId(row.get(6)?), link));
+            }
+            let mut texts =
+                sdk.turn_texts(partner, scope, batch.iter().map(|item| &item.turn), cancel)?;
+            // A refill may contain more visible turns than fit. Advance only as consumed.
+            for item in batch {
+                if page.items.len() == PAGE_SIZE {
+                    more = true;
+                    break;
+                }
+                position.occurred_at = item.occurred_at;
+                position.trace_id = item.trace_id;
+                let turn = item.turn;
+                if let Some(utterance) = texts.remove(&turn.utterance) {
+                    page.items.push(BeliefEvidenceItem {
+                        links: item.links,
+                        session_id: turn.session_id,
+                        context_delivery: turn.context_delivery,
+                        utterance,
+                        reply: texts.remove(&turn.reply),
+                    });
+                }
+            }
+            if !more {
+                return Ok(page);
+            }
+            if page.items.len() == PAGE_SIZE {
+                page.next_cursor = Some(serde_json::to_string(&position)?);
+                return Ok(page);
+            }
+        }
     }
 
     /// Up to 20 complete pairs, newest reply time first, then newest save.
@@ -209,7 +316,7 @@ impl SharedPersona {
             }
         };
         let mut stmt = sdk.db.prepare_cached(
-            "SELECT t.session_id, s.utterance_id, s.reply_id, s.completed_at, s.turn_id
+            "SELECT t.session_id, s.utterance_id, s.reply_id, s.context_supplied, s.completed_at, s.turn_id
              FROM shared_turn s JOIN experience_trace t ON t.input_id = s.utterance_id
              WHERE s.partner_id = ?1 AND t.partner_id = ?1 AND s.text_state = 'present'
                AND s.turn_id <= ?2 AND (s.completed_at, s.turn_id) <= (?3, ?4)
@@ -222,7 +329,7 @@ impl SharedPersona {
                 position.completed_at,
                 position.turn_id
             ],
-            |row| Ok((TurnIds::read(row)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((TurnIds::read(row)?, row.get(4)?, row.get(5)?)),
         )?;
         let mut page = ConversationPage::default();
         let mut count = 0;
@@ -251,7 +358,11 @@ impl SharedPersona {
                     })?);
                     return Ok(page);
                 }
-                let pair = ConversationTurn { utterance, reply };
+                let pair = ConversationTurn {
+                    utterance,
+                    reply,
+                    context_delivery: turn.context_delivery,
+                };
                 if let Some(session) = page
                     .sessions
                     .iter_mut()
@@ -270,7 +381,15 @@ impl SharedPersona {
     }
 }
 
+struct EvidenceTurn {
+    occurred_at: i64,
+    trace_id: i64,
+    turn: TurnIds,
+    links: Vec<(BeliefId, BeliefTrace)>,
+}
+
 struct TurnIds {
+    context_delivery: ContextDelivery,
     session_id: String,
     utterance: InputId,
     reply: InputId,
@@ -282,6 +401,11 @@ impl TurnIds {
             session_id: row.get(0)?,
             utterance: row.get(1)?,
             reply: row.get(2)?,
+            context_delivery: if row.get(3)? {
+                ContextDelivery::Supplied
+            } else {
+                ContextDelivery::NotSupplied
+            },
         })
     }
 }

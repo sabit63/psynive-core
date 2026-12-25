@@ -152,15 +152,20 @@ fn evidence_is_partner_local_survives_release_and_hides_forgotten_originals() {
         vec![link(seed_id, &foreign, Stance::Support)],
     );
 
-    save(&sdk, "released", 3, "gone", "gone");
+    let released = save(&sdk, "released", 3, "gone", "gone");
     for n in 4..=23 {
         save(&sdk, "recent", n, "question", "reply");
     }
     assert_eq!(sdk.release_turn_text("alice", false, c).unwrap(), 1);
+    assert_eq!(sdk.get_memory("alice", released.0, c).unwrap(), None);
+    assert_eq!(sdk.get_memory("alice", released.1, c).unwrap(), None);
     let beliefs = sdk.list_beliefs("alice").unwrap();
     assert_eq!(beliefs[0].evidence.support.traces, 2);
     assert_eq!(beliefs[0].evidence.counter.traces, 1);
-    let evidence = sdk.list_belief_evidence("alice", seed_id, c).unwrap();
+    let evidence = sdk
+        .list_belief_evidence("alice", seed_id, None, c)
+        .unwrap()
+        .items;
     assert_eq!(evidence.len(), 2);
     assert_eq!(evidence[0].links[0].1.stance, Stance::Support);
     assert_eq!(evidence[0].session_id, "old");
@@ -171,13 +176,18 @@ fn evidence_is_partner_local_survives_release_and_hides_forgotten_originals() {
     assert_eq!(evidence[1].links[0].1.stance, Stance::Counter);
     assert_eq!(evidence[1].utterance.input_id, two.0);
     assert_eq!(
-        sdk.list_belief_evidence("bob", seed_id, c).unwrap()[0]
+        sdk.list_belief_evidence("bob", seed_id, None, c)
+            .unwrap()
+            .items[0]
             .utterance
             .input_id,
         bob.0
     );
     assert_eq!(
-        other.list_belief_evidence("alice", seed_id, c).unwrap()[0]
+        other
+            .list_belief_evidence("alice", seed_id, None, c)
+            .unwrap()
+            .items[0]
             .utterance
             .text,
         "foreign"
@@ -201,10 +211,14 @@ fn evidence_is_partner_local_survives_release_and_hides_forgotten_originals() {
     assert_eq!(old.next_cursor, None);
 
     interrupt_after_commit(&mut sdk.0, "alice", &[one.1, two.0]);
-    let remaining = sdk.list_belief_evidence("alice", seed_id, c).unwrap();
+    let remaining = sdk
+        .list_belief_evidence("alice", seed_id, None, c)
+        .unwrap()
+        .items;
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].utterance.input_id, one.0);
     assert_eq!(remaining[0].reply, None);
+    assert_eq!(remaining[0].context_delivery, Supplied);
     assert_eq!(
         sdk.list_conversations("alice", Some(cursor), c).unwrap(),
         ConversationPage::default()
@@ -263,7 +277,7 @@ fn conversation_pages_group_interleaved_sessions_break_ties_and_allow_a_lease() 
     let seed = sdk.list_beliefs("alice").unwrap()[0].id;
     sdk.list_values().unwrap();
     sdk.list_history("alice", None).unwrap();
-    sdk.list_belief_evidence("alice", seed, c).unwrap();
+    sdk.list_belief_evidence("alice", seed, None, c).unwrap();
     let mut page = sdk.list_conversations("alice", None, c).unwrap();
     assert_eq!(sdk.0.db.total_changes(), changes);
     save(&sdk, "backdated", 50, "later save", "reply");
@@ -293,4 +307,164 @@ fn conversation_pages_group_interleaved_sessions_break_ties_and_allow_a_lease() 
             .unwrap();
     }
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn get_memory_checks_visibility_for_each_source() {
+    let (dir, mut sdk) = fixture();
+    let c = &Cancel::new();
+    let (question, answer) = save(&sdk, "s", 1, "question", "answer");
+    let note = sdk.record_note("alice", "note", 2, c).unwrap();
+    let alice = BeliefScope::Partner("alice".into());
+    let personal = sdk
+        .record_background(&alice, "personal", None, None, c)
+        .unwrap();
+    let global = sdk
+        .record_background(&BeliefScope::Global, "global", None, None, c)
+        .unwrap();
+    let other = open(&dir.path().join("other"), sdk.0.memory.clone());
+    for (id, source, text) in [
+        (question, MemorySource::Utterance, "question"),
+        (answer, MemorySource::Reply, "answer"),
+        (note, MemorySource::Note, "note"),
+        (personal, MemorySource::Background(alice), "personal"),
+        (
+            global,
+            MemorySource::Background(BeliefScope::Global),
+            "global",
+        ),
+    ] {
+        let item = sdk.get_memory("alice", id, c).unwrap().unwrap();
+        assert_eq!(item.source, source);
+        assert_eq!(item.text, text);
+        assert_eq!(item.input_id, id);
+        assert_eq!(
+            sdk.get_memory("bob", id, c).unwrap(),
+            (id == global).then_some(item)
+        );
+        assert_eq!(other.get_memory("alice", id, c).unwrap(), None);
+    }
+    let conversation = sdk.0.scope("alice").unwrap().unwrap();
+    let notes = sdk.ensure_notes_scope("alice", c).unwrap();
+    interrupt_after_commit(&mut sdk.0, "alice", &[question, note]);
+    for (scope, id) in [(conversation, question), (notes, note)] {
+        assert!(sdk.0.memory.get(scope, id, c).unwrap().is_some());
+        assert_eq!(sdk.get_memory("alice", id, c).unwrap(), None);
+    }
+    assert!(sdk.get_memory("alice", answer, c).unwrap().is_some());
+}
+
+#[test]
+fn evidence_pages_keep_source_links_together_and_check_cursor_ownership() {
+    let (dir, sdk) = fixture();
+    let c = &Cancel::new();
+    for day in 1..=19 {
+        save(
+            &sdk,
+            &format!("s{day}"),
+            day * 86_400_000,
+            "question",
+            "reply",
+        );
+    }
+    let at = 20 * 86_400_000;
+    let boundary = save(&sdk, "s20", at, "boundary", "reply");
+    let last = sdk
+        .commit_turn(
+            "alice",
+            "s21",
+            TurnMessage {
+                occurred_at: at,
+                ..message("last")
+            },
+            TurnMessage {
+                occurred_at: at + 1,
+                ..REPLY
+            },
+            NotSupplied,
+            c,
+        )
+        .unwrap();
+    let ids = alice_traces(&sdk);
+    let sources = apply(
+        &sdk.0,
+        &ids,
+        vec![
+            create(ProposedScope::Partner, "First.", &ids[..20]),
+            create(ProposedScope::Partner, "Second.", &ids[19..]),
+        ],
+    );
+    let rule = consolidation::merge(&sdk.0, &sources);
+    let exact = sdk
+        .list_belief_evidence("alice", sources[0], None, c)
+        .unwrap();
+    assert_eq!(exact.items.len(), 20);
+    assert_eq!(exact.next_cursor, None);
+    assert!(matches!(
+        sdk.list_belief_evidence("alice", rule, Some("invalid"), c),
+        Err(Error::Invalid("cursor"))
+    ));
+    let first = sdk.list_belief_evidence("alice", rule, None, c).unwrap();
+    assert_eq!(first.items.len(), 20);
+    let item = &first.items[19];
+    assert_eq!(item.utterance.input_id, boundary.0);
+    assert_eq!(item.context_delivery, Supplied);
+    assert_eq!(item.links.iter().map(|l| l.0).collect::<Vec<_>>(), sources);
+    let cursor = first.next_cursor.as_deref().unwrap();
+    let rest = sdk
+        .list_belief_evidence("alice", rule, Some(cursor), c)
+        .unwrap();
+    assert_eq!(rest.items.len(), 1);
+    assert_eq!(rest.items[0].utterance.input_id, last.0);
+    assert_eq!(rest.items[0].context_delivery, NotSupplied);
+    assert_eq!(rest.next_cursor, None);
+    let conversations = sdk.list_conversations("alice", None, c).unwrap();
+    assert_eq!(
+        conversations.sessions[0].turns[0].context_delivery,
+        NotSupplied
+    );
+    assert_eq!(
+        conversations.sessions[1].turns[0].context_delivery,
+        Supplied
+    );
+    let other = open(&dir.path().join("other"), sdk.0.memory.clone());
+    save(&other, "s", 1, "foreign", "reply");
+    sdk.commit_turn("bob", "s", message("bob"), REPLY, Supplied, c)
+        .unwrap();
+    for (persona, partner, belief) in [
+        (&sdk, "alice", sources[0]),
+        (&sdk, "bob", rule),
+        (&other, "alice", rule),
+        (&sdk, "unknown", rule),
+    ] {
+        assert!(matches!(
+            persona.list_belief_evidence(partner, belief, Some(cursor), c),
+            Err(Error::Invalid("cursor"))
+        ));
+    }
+}
+
+#[test]
+fn evidence_refills_one_slot_without_skipping_the_rest_of_the_batch() {
+    let (_dir, sdk) = fixture();
+    let c = &Cancel::new();
+    let seed = sdk.list_beliefs("alice").unwrap()[0].id;
+    let pairs: Vec<_> = (1..=42)
+        .map(|at| save(&sdk, "s", at, "question", "reply"))
+        .collect();
+    let ids = alice_traces(&sdk);
+    apply(&sdk.0, &ids, vec![link(seed, &ids, Stance::Support)]);
+    for &(utterance, _) in &pairs[19..40] {
+        remove_recorded_input(&sdk.0, utterance);
+    }
+    let first = sdk.list_belief_evidence("alice", seed, None, c).unwrap();
+    assert_eq!(first.items.len(), 20);
+    assert_eq!(first.items[19].utterance.input_id, pairs[40].0);
+    let cursor = first.next_cursor.as_deref().unwrap();
+    let rest = sdk
+        .list_belief_evidence("alice", seed, Some(cursor), c)
+        .unwrap();
+    assert_eq!(rest.items.len(), 1);
+    assert_eq!(rest.items[0].utterance.input_id, pairs[41].0);
+    assert_eq!(rest.next_cursor, None);
 }

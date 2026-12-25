@@ -1,9 +1,12 @@
 mod read;
 mod release;
 
+#[cfg(test)]
+pub(crate) use read::BELIEF_EVIDENCE;
+
 pub use read::{
-    BeliefEvidenceItem, ConversationPage, ConversationSession, ConversationTurn, HistoryEvent,
-    HistoryPage,
+    BeliefEvidenceItem, BeliefEvidencePage, ConversationPage, ConversationSession,
+    ConversationTurn, HistoryEvent, HistoryPage,
 };
 
 use crate::{

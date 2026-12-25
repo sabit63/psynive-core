@@ -140,7 +140,7 @@ impl Scopes {
             || (embedding.materials.background && !self.background.is_empty())
     }
 
-    fn ids(&self) -> Vec<ScopeId> {
+    pub(super) fn ids(&self) -> Vec<ScopeId> {
         self.conversation
             .into_iter()
             .chain(self.notes)
@@ -248,7 +248,7 @@ impl Psynive {
         Ok(forgotten)
     }
 
-    fn read_item(
+    pub(super) fn read_item(
         &self,
         partner: &str,
         scopes: &Scopes,

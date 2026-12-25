@@ -151,6 +151,32 @@ fn said_messages_start_from_belief_ledgers() {
 }
 
 #[test]
+fn shared_evidence_starts_from_belief_ledgers() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = std::sync::Arc::new(memnive_core::Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = crate::SharedPersona::open(dir.path(), host).unwrap();
+    let plan = plan_on(&sdk.0, crate::shared::BELIEF_EVIDENCE);
+    assert!(!plan.contains("trace_by_partner"), "{plan}");
+    assert!(
+        plan.contains("belief_source_by_belief (belief_id=?)"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("SEARCH l USING PRIMARY KEY (belief_id=?)"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("SEARCH t USING INTEGER PRIMARY KEY"),
+        "{plan}"
+    );
+    assert!(
+        plan.lines()
+            .any(|step| step.starts_with("SEARCH s ") && step.contains("(utterance_id=?)")),
+        "{plan}"
+    );
+}
+
+#[test]
 fn shared_earlier_candidates_use_the_partner_index() {
     let dir = tempfile::tempdir().unwrap();
     let host = std::sync::Arc::new(memnive_core::Core::open(dir.path().join("host.db")).unwrap());

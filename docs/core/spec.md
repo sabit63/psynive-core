@@ -238,9 +238,10 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 背景の保存 | `record_background`、`record_backgrounds` | 単体と同じ。まとめて保存するときも、時刻と文から同じ重複防止のキーを作るので、途中で止まった保存を同じ入力でやり直すと、保存済みの背景は元の `InputId` を返す |
 | 背景を探す | `search_backgrounds(input, embedding, cancel)` | 共通の背景とその相手の背景から、問いに合う背景を最大 5 件と、問いの埋め込みの結果（`SemanticSearch`）を返す（下の「背景を意味でも探す」） |
 | 記憶を引く | `search_memories`、`find_memories`、`memory_context` | 単体と同じ規則（5.6.1）で、この人格の Scope から読む |
+| 原文を 1 件読む | `get_memory(partner, input_id, cancel)` | `find_memories` と同じ範囲から、指定の相手の発言・応答・覚え書き・背景または共通の背景を `MemoryItem` で返す。該当なし、忘却済み、本文の片づけ済み、ほかの相手や人格だけに見える原文は `None` を返す |
 | 考えと価値観 | `list_beliefs(partner)`、`list_values()` | 単体と同じ。共通と指定の相手の考えを、Seed と棄却済みも含め、状態、支持・反証の集計、置き換えた元の ID とともに返す。価値観は Seed の段階と現在の段階を返す |
 | 変化の履歴 | `list_history(partner, before_version)` | 指定の相手の提案と忘却（`EvolutionEvent`）、人格共通のまとめ（`ConsolidationEvent`）と人の操作（`AdminEvent`）を版の降順に最大 20 件、`HistoryPage` で返す。最初は `None`、続きは `next_before_version` を渡し、その版を含めずに読む |
-| 考えの根拠 | `list_belief_evidence(partner, belief_id, cancel)` | 考えと、棄却していないまとめの元に結んだ指定の相手の発言を、同じ発言は 1 回だけ発言時刻順に返す。`BeliefEvidenceItem` は結び付けた考えの ID、支持・反証と痕跡の ID、会話の ID、発言の時刻と本文、残っていれば応答を持つ。共通の考えでも他の相手の発言は返さない |
+| 考えの根拠 | `list_belief_evidence(partner, belief_id, cursor, cancel)` | 指定の考えと、棄却していないまとめの元に結んだ、指定の相手の本文が読める発言を `BeliefEvidencePage.items` に最大 20 件返す。発言時刻の古い順、同時刻なら痕跡 ID の昇順。発言ごとに 1 件の `BeliefEvidenceItem` に全リンク（考えの ID、支持・反証、痕跡の ID）、会話の ID、発言、残っていれば応答をまとめる。最初は `None`、続きは `next_cursor` をそのまま渡す。別の人格・相手・考えのカーソルは `Error::Invalid("cursor")` で拒む |
 | 会話の一覧 | `list_conversations(partner, cursor, cancel)` | 指定の相手の発言と応答を組にし、最大 20 組をページ内で会話ごとにまとめて `ConversationPage` で返す。最初は `None`、続きは同じ人格と相手で `next_cursor` を渡す |
 | 忘却 | `forget_preview`、`forget_execute_checked` | 影響を調べ、下見と一致するときだけ消す |
 | 忘却の後片付け | `finish_forgetting`、`finish_all_forgetting` | 忘却済みの原文を、その相手の Scope から、またはこの人格のすべての Scope から消す |
@@ -248,6 +249,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 - **応答の材料。** ホストが今の会話を持っているので、指定の会話の発言と応答は、`recent`、`memories`、`said` のどれにも入れない。`recent` はいつも空である。検索の 5 件と、考えに添える 3 件は、外したあとから選ぶ。その会話から生まれた考えの文は返す。指定の会話が未登録でも、登録しない。
   - `prepare_turn_context_with_selection` では、ホストの関数が、人物像、固定の考え、覚え書き、背景、前の会話の候補を見て、`SharedTurnSelection` を 1 回返す。中身は、残す前の会話（`earlier`）、変わりうる考えに使える量（`belief_budget`）、考え 1 件の長さを添える発言も含めて数える関数（`belief_len`）である。どの考えから残すか、例外と経験則を一緒に残すかは、5.6 の文字予算と同じである。固定の Seed の考えは、いつも残し、この量から引かない。長さを聞くときの考えには、効いている例外の関係を付けて渡す。選んだあとで経験則が落ちれば、返す材料ではその関係を外す。この入口では `TurnContextInput.belief_budget` を使わず、指定があれば `Error::Invalid("belief_budget")` を返す。
+- **文脈の受け渡し。** `ConversationTurn` と `BeliefEvidenceItem` の `context_delivery` は、応答のためにホストが人格の文脈を渡せたときは `ContextDelivery::Supplied`、渡せなかったときや確認できなかったときは `ContextDelivery::NotSupplied`。応答の本文が残っていない根拠にも保存時の印を返す。
 - **`list_conversations`** は借りた DB の形で、発言と応答の両方の本文が読める組だけを、終了時刻の新しい順、同時刻なら後に保存した順で選ぶ。保存の途中、片づけ済み、片方でも忘却済みの組は出さない。会話はページ内で最初の組が出た順に並び、複数のページにまたがる会話は `session_id` でつなげられる。続きでは最初のページのあとに保存した組を除き、いま読めるかを照合し直す。
 - **ターンの記録。** 借りた DB の形だけが、`persona.db` の `shared_turn` に、保存の済んだターンを 1 組 1 行で持つ。本文がなくても組をたどれるように、相手、発言と応答の原文の ID、ホストの鍵 2 つ、終了時刻、文脈を渡せたかの印、本文の状態（`present`、`releasing`、`released`）を記す。分けて読む発言には、どこまで読んだかをバイト数（`read_bytes`、初めは 0）で持つ。終了時刻は応答の元の時刻で、同時刻なら表に書いた順とする。出所と痕跡と同じトランザクションで記し、呼び直しても最初の印を変えない。
 - **学び。** ホストは実行権を取り、人格を閉じたまま別のスレッドでモデルを呼び、同じ人格を開き直して結果を確定できる。まとめの結果も借りて確定し、エラーのときは同じ結果でやり直せる。呼出し中も保存と忘却を受け付ける。保存だけでは版は進まない。忘却で版が進むと、忘却前の材料から作った提案は確定のときに `StaleVersion` で却下する。

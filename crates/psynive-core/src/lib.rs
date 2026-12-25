@@ -82,9 +82,9 @@ pub use reflection::{
     ReflectionRequest, ReflectionResult, ReflectionRun, ReflectionStatus, ReflectionTooLarge,
 };
 pub use shared::{
-    BeliefEvidenceItem, ContextDelivery, ConversationPage, ConversationSession, ConversationTurn,
-    HistoryEvent, HistoryPage, ScopePurpose, SharedPersona, SharedTurnSelection, TurnMessage,
-    is_shared_scope_name,
+    BeliefEvidenceItem, BeliefEvidencePage, ContextDelivery, ConversationPage, ConversationSession,
+    ConversationTurn, HistoryEvent, HistoryPage, ScopePurpose, SharedPersona, SharedTurnSelection,
+    TurnMessage, is_shared_scope_name,
 };
 pub use usage::{LlmUsageInterval, LlmUsageStage, LlmUsageSummary};
 pub use value::{ValueState, ValueTrace};
