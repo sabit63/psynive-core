@@ -19,9 +19,9 @@ impl TempDir {
     pub fn new(provider: &str) -> io::Result<Self> {
         let id = crate::measure::run_id(provider).map_err(|e| io::Error::other(e.to_string()))?;
         let root = std::env::temp_dir().join(format!("psynive-{id}"));
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
         builder.create(&root)?;
         Ok(Self(root))
     }

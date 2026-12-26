@@ -5,7 +5,7 @@ use crate::{
 };
 use psynive_core::{ApiError, ApiErrorKind, ReflectionReply, TokenUsage};
 use serde_json::Value;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::time::Duration;
 use std::{
     ffi::OsString,

@@ -141,7 +141,7 @@ fn stage(
     cancel: &Cancel,
     import_backgrounds: impl FnOnce(&Psynive) -> Result<()>,
 ) -> Result<tempfile::TempDir> {
-    let mut temp = tempfile::Builder::new();
+    let temp = &mut tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -432,8 +432,8 @@ fn check_knowledge_leases(memory: &Core, cancel: &Cancel) -> Result<()> {
     Ok(())
 }
 
-// Missing or corrupt stores must remain removable. Keep a successful lock
-// until the old folder has been moved out of the persona namespace.
+// Missing or corrupt stores must remain removable. Return the memory
+// lock so the caller can hold it until the platform permits the move.
 fn removal_lock(dir: &Path, force: bool) -> Result<Option<Core>> {
     if force {
         return Ok(None);
@@ -457,6 +457,17 @@ fn removal_lock(dir: &Path, force: bool) -> Result<Option<Core>> {
         Err(Error::Sqlite(error)) if corrupt(error.sqlite_error_code()) => lock,
         Err(error) => Err(error),
     }
+}
+
+// The caller holds the exclusive sibling lock throughout the move.
+// Windows requires closing memory.db first. Unix can keep it locked across rename.
+fn move_to_backup<T>(dir: &Path, backup: &Path, lock: Option<T>) -> Result<()> {
+    #[cfg(not(unix))]
+    drop(lock);
+    fs::rename(dir, backup).map_err(Error::Io)?;
+    #[cfg(unix)]
+    drop(lock);
+    Ok(())
 }
 
 fn remove_backup(backup: &Path) -> Result<()> {
@@ -545,8 +556,7 @@ impl Persona {
         if kind.is_dir() {
             let lock = removal_lock(&dir, force)?;
             let backup = dir.with_file_name(format!(".deleting-{}", uuid::Uuid::new_v4()));
-            fs::rename(&dir, &backup).map_err(Error::Io)?;
-            drop(lock);
+            move_to_backup(&dir, &backup, lock)?;
             drop(guard);
             remove_backup(&backup)?;
         } else {
@@ -560,7 +570,14 @@ impl Persona {
             } else {
                 None
             };
-            fs::remove_file(dir).map_err(Error::Io)?;
+            #[cfg(windows)]
+            use std::os::windows::fs::FileTypeExt;
+            match kind {
+                #[cfg(windows)]
+                kind if kind.is_symlink_dir() => fs::remove_dir(dir),
+                _ => fs::remove_file(dir),
+            }
+            .map_err(Error::Io)?;
         }
         Ok(DeleteReport {
             removed_symlink: kind.is_symlink(),
@@ -642,8 +659,8 @@ impl Persona {
         };
         cancel.check()?;
         let backup = dir.with_file_name(format!(".resetting-{id}-{}", uuid::Uuid::new_v4()));
-        fs::rename(&dir, &backup).map_err(Error::Io)?;
-        drop(lock);
+        move_to_backup(&dir, &backup, lock)?;
+        // Keep the exclusive guard through publication and any rollback.
         if let Err(error) = fs::rename(staging.path(), &dir) {
             if let Err(rollback) = fs::rename(&backup, &dir) {
                 return Err(Error::Io(io::Error::other(format!(
