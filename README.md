@@ -13,8 +13,6 @@
 - **単体では** `<home>/personas/<id>/` に `persona.db` と `memory.db`（および任意の `models.json`）を配置します。
 - **ホストの記憶を共有する場合は** [`SharedPersona`](docs/core/spec.md#借りた-db-で動く人格) がホストの DB を借り、人格専用の Scope に原文を保存します。人格ごとの状態は `persona.db` に持ちます。
 
-![psynive-core の構成](docs/core/architecture.svg)
-
 ## ワークスペース構成
 
 | クレート | 役割 | 主な入口・対象 |
