@@ -1,5 +1,7 @@
 # psynive-core
 
+> Rust SDK and CLI for stateful, evolving AI personas backed by memory.
+
 記憶と経験から変わり、育つ AI 人格の状態・規則・応答材料を扱う Rust SDK と運用・検証ツールのワークスペースです。
 
 会話や背景の原文・知識グラフの記憶は [`memnive-core`](https://github.com/sabit63/memnive-core)（`memory.db`）に持ち、人格の状態（`Seed`・考え・証拠の台帳・価値観・忘却の控え・履歴・リース）と更新規則を `psynive-core`（`persona.db`）が受け持ちます。
@@ -74,3 +76,7 @@ cargo run -p psynive-verify -- run \
 
 - **Core（SDK）**: [案内](docs/core/README.md) / [仕様](docs/core/spec.md) / [設計判断](docs/core/decisions.md) / [測定結果・検証 CLI](docs/core/experiments.md)
 - **Operation（運用）**: [案内](docs/operation/README.md) / [仕様](docs/operation/spec.md) / [設計判断](docs/operation/decisions.md)
+
+## ライセンス
+
+[MIT License](LICENSE-MIT) または [Apache License, Version 2.0](LICENSE-APACHE) のいずれかを選択できます。
