@@ -1,14 +1,14 @@
 # psynive-core
 
-> Rust SDK and CLI for stateful, evolving AI personas backed by memory.
+> Rust core library and CLI for stateful, evolving AI personas backed by memory.
 
-記憶と経験から変わり、育つ AI 人格の状態・規則・応答材料を扱う Rust SDK と運用・検証ツールのワークスペースです。
+記憶と経験から変わり、育つ AI 人格の状態・規則・応答材料を扱う Rust コアライブラリと運用・検証ツールのワークスペースです。
 
 会話や背景の原文・知識グラフの記憶は [`memnive-core`](https://github.com/sabit63/memnive-core)（`memory.db`）に持ち、人格の状態（`Seed`・考え・証拠の台帳・価値観・忘却の控え・履歴・リース）と更新規則を `psynive-core`（`persona.db`）が受け持ちます。
 
 ## 特徴と役割分担
 
-- **SDK が守る線**: 人格の続く状態を変えてよい条件（証拠の多様性・反証・係争・例外・忘却・版照合）と、だれの材料をだれに渡してよいかを守ります。ある相手との会話の原文を別の相手へ渡しません。
+- **コアが守る線**: 人格の続く状態を変えてよい条件（証拠の多様性・反証・係争・例外・忘却・版照合）と、だれの材料をだれに渡してよいかを守ります。ある相手との会話の原文を別の相手へ渡しません。
 - **ホスト AI に委ねる線**: 応答の生成や材料の解釈は使う側（ホスト）に委ねます。内省・経験則のまとめ・意味検索・知識グラフは使う側が選ぶ拡張であり、モデルを呼ばない基本機能だけでも動作します。
 - **単体では** `<home>/personas/<id>/` に `persona.db` と `memory.db`（および任意の `models.json`）を配置します。
 - **ホストの記憶を共有する場合は** [`SharedPersona`](docs/core/spec.md#借りた-db-で動く人格) がホストの DB を借り、人格専用の Scope に原文を保存します。人格ごとの状態は `persona.db` に持ちます。
@@ -19,7 +19,7 @@
 
 | クレート | 役割 | 主な入口・対象 |
 | --- | --- | --- |
-| [`crates/psynive-core`](crates/psynive-core) | 人格の状態・規則・忘却・応答材料・内省とまとめを提供する Rust SDK | `Home` / `Persona` / `Psynive` / `SharedPersona` |
+| [`crates/psynive-core`](crates/psynive-core) | 人格の状態・規則・忘却・応答材料・内省とまとめを提供する Rust コアライブラリ | `Home` / `Persona` / `Psynive` / `SharedPersona` |
 | [`crates/psynive-ops`](crates/psynive-ops) | 人格の作成・背景の追記・削除とリセット・学びの実行・人手での取り消し・点検・忘却の後片付けを行う運用 CLI | `psynive-ops` |
 | [`crates/psynive-verify`](crates/psynive-verify) | 55 本の台本による応答変化・内省・まとめの測定と集計を行う検証 CLI | `psynive-verify` |
 
@@ -39,7 +39,7 @@ cargo clippy --workspace --all-targets
 cargo fmt --all -- --check
 ```
 
-## Git 依存で SDK を導入する
+## Git 依存でライブラリを導入する
 
 このワークスペースは [Cargo.toml](Cargo.toml) で `publish = false` を指定しています。利用側の `Cargo.toml` に次の依存を加え、`rev` を使うコミットのハッシュに置き換えてください。
 
@@ -52,9 +52,9 @@ tempfile = "3"
 
 `SharedPersona::open` にホストの `Arc<Core>` を渡す場合は、型が一致するよう、ホスト側の `memnive-core` も選んだコミットの `[workspace.dependencies]` と同じ Git URL・リビジョンに揃えてください。
 
-### オフライン SDK Quick Start
+### オフライン Quick Start
 
-依存を取得したあとはモデルも API キーも不要です。次の例を `src/main.rs` に置き、`cargo run --offline` で実行します。[SDK の使用例](crates/psynive-core/src/lib.rs) と同じく、埋め込みに `None` を渡し、発言が文脈に入ったことを確かめて固定の応答を保存します。終了時に一時ディレクトリごと削除します。
+依存を取得したあとはモデルも API キーも不要です。次の例を `src/main.rs` に置き、`cargo run --offline` で実行します。[ライブラリの使用例](crates/psynive-core/src/lib.rs) と同じく、埋め込みに `None` を渡し、発言が文脈に入ったことを確かめて固定の応答を保存します。終了時に一時ディレクトリごと削除します。
 
 ```rust
 use psynive_core::{Cancel, Home, Persona, Seed, TurnContextInput, TurnInput, UtteranceInput};
@@ -140,7 +140,7 @@ cargo run -p psynive-verify -- run \
 
 全体の案内は [docs/README.md](docs/README.md) にあります。
 
-- **Core（SDK）**: [案内](docs/core/README.md) / [仕様](docs/core/spec.md) / [設計判断](docs/core/decisions.md) / [測定結果・検証 CLI](docs/core/experiments.md)
+- **Core（ライブラリ）**: [案内](docs/core/README.md) / [仕様](docs/core/spec.md) / [設計判断](docs/core/decisions.md) / [測定結果・検証 CLI](docs/core/experiments.md)
 - **Operation（運用）**: [案内](docs/operation/README.md) / [仕様](docs/operation/spec.md) / [設計判断](docs/operation/decisions.md)
 
 ## ライセンス

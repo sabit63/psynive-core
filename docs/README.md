@@ -1,8 +1,8 @@
 # psynive のドキュメント
 
-導入と最初の 1 往復は [オフライン SDK Quick Start](../README.md#オフライン-sdk-quick-start)、ホストの記憶を使う場合は [SharedPersona の仕様](core/spec.md#借りた-db-で動く人格) を参照。
+導入と最初の 1 往復は [オフライン Quick Start](../README.md#オフライン-quick-start)、ホストの記憶を使う場合は [SharedPersona の仕様](core/spec.md#借りた-db-で動く人格) を参照。
 
-## SDK と運用の役割
+## Core と運用の役割
 
 | 領域 | 受け持つもの | 主な入口・対象 | 案内 |
 | --- | --- | --- | --- |
@@ -11,7 +11,7 @@
 
 ## 構成
 
-### `core/`（SDK）
+### `core/`（ライブラリ）
 
 | 文書 | 中身 |
 | --- | --- |

@@ -2,7 +2,7 @@
 # Tests live in tests/ but compile into the crate through #[path], so cargo must not build them as separate targets.
 autotests = false
 name = "psynive-core"
-description = "Rust SDK for stateful, evolving AI personas backed by memory"
+description = "Rust core library for stateful, evolving AI personas backed by memory"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
