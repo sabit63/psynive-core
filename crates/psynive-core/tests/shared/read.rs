@@ -468,3 +468,54 @@ fn evidence_refills_one_slot_without_skipping_the_rest_of_the_batch() {
     assert_eq!(rest.items[0].utterance.input_id, pairs[41].0);
     assert_eq!(rest.next_cursor, None);
 }
+
+#[test]
+fn cursor_limits_apply_before_decoding_and_ids_must_be_consistent() {
+    use serde_json::json;
+    let (_dir, sdk) = fixture();
+    save(&sdk, "s", 1, "question", "reply");
+    let scope = sdk.0.scope("alice").unwrap().unwrap().to_string();
+    let c = &Cancel::new();
+    let conversation = json!({"scope":scope, "max_turn_id":1, "completed_at":0, "turn_id":1});
+    let evidence = json!({"scope":scope, "belief_id":1, "occurred_at":0, "trace_id":1});
+    for (cursor, invalid) in [
+        (
+            &conversation,
+            vec![
+                ("turn_id", -1),
+                ("max_turn_id", -1),
+                ("turn_id", 2),
+                ("unknown", 1),
+            ],
+        ),
+        (
+            &evidence,
+            vec![("belief_id", -1), ("trace_id", -1), ("unknown", 1)],
+        ),
+    ] {
+        let read = |value: &str| {
+            if cursor.get("turn_id").is_some() {
+                sdk.list_conversations("alice", Some(value), c).map(|_| ())
+            } else {
+                sdk.list_belief_evidence("alice", BeliefId(1), Some(value), c)
+                    .map(|_| ())
+            }
+        };
+        let positional = json!([scope, 1, 0, 1]).to_string();
+        assert!(matches!(read(&positional), Err(Error::Invalid("cursor"))));
+        let boundary = format!("{:<1024}", cursor.to_string());
+        read(&boundary).unwrap();
+        assert!(matches!(
+            read(&(boundary + " ")),
+            Err(Error::Invalid("cursor"))
+        ));
+        for (field, value) in invalid {
+            let mut bad = cursor.clone();
+            bad[field] = json!(value);
+            assert!(matches!(
+                read(&bad.to_string()),
+                Err(Error::Invalid("cursor"))
+            ));
+        }
+    }
+}

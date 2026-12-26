@@ -39,19 +39,83 @@ cargo clippy --workspace --all-targets
 cargo fmt --all -- --check
 ```
 
+## Git 依存で SDK を導入する
+
+このワークスペースは [Cargo.toml](Cargo.toml) で `publish = false` を指定しています。利用側の `Cargo.toml` に次の依存を加え、`rev` を使うコミットのハッシュに置き換えてください。
+
+```toml
+[dependencies]
+psynive-core = { git = "https://github.com/sabit63/psynive-core", rev = "<コミットハッシュ>" }
+serde_json = "1"
+tempfile = "3"
+```
+
+`SharedPersona::open` にホストの `Arc<Core>` を渡す場合は、型が一致するよう、ホスト側の `memnive-core` も選んだコミットの `[workspace.dependencies]` と同じ Git URL・リビジョンに揃えてください。
+
+### オフライン SDK Quick Start
+
+依存を取得したあとはモデルも API キーも不要です。次の例を `src/main.rs` に置き、`cargo run --offline` で実行します。[SDK の使用例](crates/psynive-core/src/lib.rs) と同じく、埋め込みに `None` を渡し、発言が文脈に入ったことを確かめて固定の応答を保存します。終了時に一時ディレクトリごと削除します。
+
+```rust
+use psynive_core::{Cancel, Home, Persona, Seed, TurnContextInput, TurnInput, UtteranceInput};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let home = Home::resolve(Some(temp.path()))?;
+    let cancel = Cancel::new();
+    let seed: Seed = serde_json::from_str(r#"{
+        "name": "Mira", "profile": "A garden guide", "beliefs": []
+    }"#)?;
+    let persona = Persona::create(&home, "mira", &seed, &[], None, &cancel)?;
+
+    persona.operate(|sdk| {
+        let message = UtteranceInput {
+            partner_id: "alex".into(),
+            session_id: "garden".into(),
+            text: "I planted basil.".into(),
+            occurred_at: 1_700_000_000_000,
+            dedupe_key: Some("message-1".into()),
+        };
+        let trace = sdk.record_utterance(&message, &cancel)?;
+        let context = sdk.prepare_turn_context(&TurnContextInput {
+            partner_id: message.partner_id.clone(),
+            session_id: message.session_id.clone(),
+            query: message.text,
+            belief_budget: None,
+            min_similarity: None,
+        }, None, &cancel)?;
+        assert!(context.recent.iter().any(|m| m.input_id == trace.input_id));
+        sdk.record_turn(&TurnInput {
+            partner_id: message.partner_id,
+            session_id: message.session_id,
+            text: "How much sun does it get?".into(),
+            occurred_at: message.occurred_at + 1_000,
+            dedupe_key: Some("reply-1".into()),
+        }, &cancel)?;
+        Ok(())
+    })?;
+    Ok(())
+}
+```
+
 ## CLI の基本的な使い方
 
 ### 運用 CLI（`psynive-ops`）
 
+リポジトリのルートで、未使用の人格 ID を指定します。作成・一覧・文脈の確認にはモデルを使いません。
+
 ```sh
 # 人格の作成
-cargo run -p psynive-ops -- create --seed seed.json --persona aoi
+cargo run -p psynive-ops -- create --seed crates/psynive-verify/scripts/seed.json --persona aoi
 
 # 人格一覧・状態の確認
 cargo run -p psynive-ops -- ls
 cargo run -p psynive-ops -- inspect context --persona aoi --partner alice --query "こんにちは"
+```
 
-# 学びの実行（reflection / consolidation / vector / knowledge）
+内省を試すには、[モデルの設定](docs/operation/spec.md#210-モデルの設定) に従って人格の `models.json` で `reflection` を有効にし、指定した環境変数に API キーを設定します。未処理の発言があるとモデルに材料を送ります。作成直後は対象がありません。
+
+```sh
 cargo run -p psynive-ops -- learn reflection --persona aoi
 ```
 
@@ -59,10 +123,12 @@ cargo run -p psynive-ops -- learn reflection --persona aoi
 
 ### 検証 CLI（`psynive-verify`）
 
+この例では `ANTHROPIC_API_KEY` または `ANTHROPIC_AUTH_TOKEN` が必要です。台本や人格の材料を外部 API に送信し、課金が発生し得ます。出力先の同名の作業用人格は作り直すため、専用のフォルダを使ってください。
+
 ```sh
 cargo run -p psynive-verify -- run \
   --seed crates/psynive-verify/scripts/seed.json \
-  --out runs/preference \
+  --out reports/preference \
   --model claude-haiku-5-5 \
   --reflection-effort high \
   crates/psynive-verify/scripts/01-preference.json

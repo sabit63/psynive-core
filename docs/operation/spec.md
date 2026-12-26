@@ -23,7 +23,7 @@
 
 **ヘルプと版。** `psynive-ops --help`（`-h`）と `psynive-ops help` はコマンドを準備、データとモデル、学習、点検と保守の 4 組に分けて示す。`psynive-ops help models set` と `psynive-ops models set --help` は同じ操作の引数を示す。`psynive-ops --version`（`-V`）は道具の版を示す。`admin apply --version <N>` の N は従来どおり人格の状態の版である。
 
-**出力と終了コード。** 結果と待機の案内は標準出力、警告とエラーは標準エラー出力に出す。正常終了は 0、引数の誤り、確認の不一致、SDK の操作の失敗などは 1 である。`learn` では各回の結果とコマンドの成否を分ける（2.2）。
+**出力と終了コード。** 結果と待機の案内は標準出力、警告とエラーは標準エラー出力に出す。正常終了は 0、引数の誤り、`--confirm` の ID 不一致、非対話での実行時の確認省略、SDK の操作の失敗などは 1 である。端末で確認中の取消しは変更せず 0 で終わる。`learn` では各回の結果とコマンドの成否を分ける（2.2）。
 
 **JSON 出力。** 下記の書式で `[--json]` と記した操作では、`--json` を付けると成功時に標準出力へ JSON の値を 1 つ書く。空の一覧は `[]` である。変更を伴う操作では `action`、`persona`、`dry_run` を含むオブジェクトを返す。時刻は Unix 時刻のミリ秒で表す。エラーは標準エラー出力に出す。
 
@@ -159,8 +159,11 @@ psynive-ops inspect context --persona <人格の ID> [--home <家>] --partner <i
 
 ### 2.2 学び
 
+オプションの一覧は `psynive-ops help learn` で確認する。`learn` の処理名は位置引数で、処理ごとに指定できる組合せは次の 3 通りである。
+
 ```
-psynive-ops learn <reflection|consolidation|vector|knowledge> --persona <人格の ID> [--home <家>] [--partner <id>] [--max-steps <N>] [--wait-in-use <秒>] [--retry-api <N>] [--max-calls-24h <N>]
+psynive-ops learn <reflection|consolidation> --persona <人格の ID> [--home <家>] [--max-steps <N>] [--wait-in-use <秒>] [--retry-api <N>] [--max-calls-24h <N>]
+psynive-ops learn <vector|knowledge> --persona <人格の ID> --partner <id> [--home <家>] [--max-steps <N>] [--wait-in-use <秒>]
 psynive-ops learn run --persona <人格の ID> [--home <家>] [--partner <id>] [--max-steps <N>] [--deadline-secs <秒>] [--wait-in-use <秒>] [--retry-api <N>] [--max-calls-24h <N>]
 ```
 
@@ -171,7 +174,7 @@ psynive-ops learn run --persona <人格の ID> [--home <家>] [--partner <id>] [
 | `vector` | 許した会話、背景と背景由来の知識を、1 回分だけ埋め込む（[Core の仕様](../core/spec.md)の 5.8.1） |
 | `knowledge` | 背景から知識グラフを作る（[Core の仕様](../core/spec.md)の 5.8.2）。`vector` の設定から背景の埋め込みを組む。組めなければ、Entity が同じかの判断を省き、組み立てに失敗したときは警告する |
 
-**一巡する。** `learn run` は、指定した人格の `models.json` で有効な処理を一巡して終了する。ファイルがなければ全処理を、節がないか `null` または `enabled: false` ならその処理を飛ばす。測定用の `Hooks` とは併用できない。
+**一巡する。** `learn run` は、指定した人格の `models.json` で有効な処理を一巡して終了する。ファイルがなければ全処理を、節がないか `null` または `enabled: false` ならその処理を飛ばす。測定用の [`psynive_ops::Hooks`](../../crates/psynive-ops/src/learn.rs) とは併用できない。
 
 1. `reflection` で内省する。
 2. `consolidation` で相手ごとの考えをまとめる。
@@ -224,7 +227,7 @@ psynive-ops learn run --persona aoi --max-steps 4 --deadline-secs 600 --wait-in-
 - 回数の上限は、読んでから呼ぶまでのあいだにほかのプロセスが呼べば、超えうる。記録の漏れ（[Core の仕様](../core/spec.md)の 7）も、数えられない。
 - `reflection` と `consolidation` は、モデルを呼ぶあいだ DB のロックを解放し、人格単位のリース（[Core の仕様](../core/spec.md)の 5.9）で実行権を守る。この間はほかのプロセスも人格を開ける。材料の準備中と結果の確定中は `in_use` になりうる。別のプロセスが有効なリースを保持していれば、`{処理} leased by {種別} until {期限}` を 1 行出して終了する（通常は成功で終わる。実行管理オプションを付けていて直前の回が `Failed` だった場合は失敗で終わる）。測定で使うライブラリの `Hooks` 経由では `models.json` を使わず、内省かまとめの生成器と観測用の関数を渡す。実行管理の 3 オプションとは併用できず、生成中も DB を保持する。有効なリースがあればエラーになる。
 - `knowledge` は背景の仕事を 1 件予約し、両 DB を閉じて生成と入力拒否の確認を行う。開き直して使用量と結果を記録する。確定時の競合ではモデルを呼び直さない（[Core の仕様](../core/spec.md)の 5.8.2）。
-- `vector` は対象を選んで人格単位の `vector_lease` を取り、両 DB を閉じて埋め込む。複数の `learn run` が重なっても、リースが有効な間は後続の処理が `vector leased by vector until {期限}` を表示し、同じ埋め込みを呼ばない。内省・まとめと対話は続けられる。完了・失敗・取消しでリースを解放する。API 障害や送信の不許可では `memory.db` を開き直さない。確定時の `in_use` では埋め込みを呼び直さず、同じ結果の確定を最大 660 秒間再試行する（[Core の仕様](../core/spec.md)の 5.8.1）。
+- `vector` は対象を選んで人格単位の `vector_lease` を取り、両 DB を閉じて埋め込む。複数の `learn run` が重なっても、リースが有効な間は後続の処理が `vector leased by vector until {期限}` を表示し、同じ埋め込みを呼ばない。内省・まとめと対話は続けられる。完了・失敗・取消しのいずれでもリースの解放を試み、`in_use` なら最大 5 秒間再試行する。解放に失敗しても元の結果を返し、リースは期限切れ後に回収されるまで残り得る。API 障害や送信の不許可では `memory.db` を開き直さない。確定時の `in_use` では埋め込みを呼び直さず、同じ結果の確定を最大 660 秒間再試行する（[Core の仕様](../core/spec.md)の 5.8.1）。
 - リース喪失による却下（`LeaseLost`）は `{処理} rejected (lease lost)` と出す。確定時の `in_use` は Core 内で再試行し（モデルを二重には呼ばない）、待ち切れば失敗で終わる。
 
 ```sh
@@ -240,6 +243,11 @@ psynive-ops learn reflection --persona aoi --max-steps 20 --wait-in-use 60 --ret
 ```
 psynive-ops admin ls --persona <人格の ID> [--home <家>] --partner <id>
 psynive-ops admin preview --persona <人格の ID> [--home <家>] <操作>
+```
+
+適用時は下見で得た版を指定する。
+
+```
 psynive-ops admin apply --persona <人格の ID> [--home <家>] --version <N> <操作>
 ```
 
@@ -257,14 +265,24 @@ psynive-ops admin apply --persona <人格の ID> [--home <家>] --version <N> <�
 ```sh
 psynive-ops admin ls --persona aoi --partner alice
 psynive-ops admin preview --persona aoi delete-belief 12
-psynive-ops admin apply --persona aoi --version 35 delete-belief 12
 psynive-ops admin preview --persona aoi remove-support 18 42
-psynive-ops admin apply --persona aoi --version 36 remove-support 18 42
 psynive-ops admin preview --persona aoi remove-counter 18 43
 psynive-ops admin preview --persona aoi remove-replacement 18
 psynive-ops admin preview --persona aoi remove-exception 15
 psynive-ops admin preview --persona aoi remove-value-evidence respect_autonomy 42
 psynive-ops admin preview --persona aoi reset-value respect_autonomy
+```
+
+以下は実際に状態を変更する例である。対象の ID と版は、その操作の直前に `preview` で確認する。
+
+```sh
+psynive-ops admin apply --persona aoi --version 35 delete-belief 12
+```
+
+支持を 1 件だけ取り消す場合も、その操作の下見で表示された版を使う。
+
+```sh
+psynive-ops admin apply --persona aoi --version 36 remove-support 18 42
 ```
 
 ### 2.4 内省の運用
@@ -302,7 +320,7 @@ psynive-ops inspect traces --persona <人格の ID> [--home <家>] --partner <id
 - 人格の名前と同じ相手の ID は拒む。
 - `--query` を省くか空白だけを渡すと、背景と一致する発言を検索しない。
 
-- `calls` は、内省とまとめる手順でモデルを呼んだ回を 1 回 1 行で示し、最後に処理とモデルごとの合計を出す（`list_model_calls`）。確認の行には `probe_of`（初回の呼出し ID）と `original_status` が付く。確認の `rejected` は返答を受け取って捨てたことを表す。`clear` 後も呼出しは残る。各回と合計の `model_id` は、`admin ls` と同じく制御文字などをエスケープして 1 行で示す。`vector` と `knowledge` の呼出しは、記録しない。
+- `calls` は、内省とまとめる手順でモデルを呼んだ回を 1 回 1 行で示し、最後に処理とモデルごとの合計を出す（`list_model_calls`）。確認の行には `probe_of`（初回の呼出し ID）と `original_status` が付く。確認の `rejected` は返答を受け取って捨てたことを表す。`clear` 後も呼出しは残る。表示するのは適用結果の `outcome` で、`persona.db` に記録した API 障害の分類 `failure_reason` は表示しない。各回と合計の `model_id` は、`admin ls` と同じく制御文字などをエスケープして 1 行で示す。`vector` と `knowledge` の呼出しは `persona.db` には記録せず、`inspect calls` と `--max-calls-24h` の対象外である。`knowledge` の生成・確認の呼出しは `memory.db` 側に記録する。
 - 使用量の分からない欄は `?` と出す。合計は分かる値を足し、一部の回に値がなければ `+?` を付ける。
 - `history` は、提案の適用、忘却、まとめる手順、人の手での取り消しを、版の順に示す（`list_evolution_events`、`list_consolidation_events`、`list_admin_events`）。考えと痕跡は ID で示す。いまある考えの文と証拠の原文は、`admin ls` で読む。
 - `traces` は、指定した相手の痕跡を、発言時刻、同時刻なら痕跡の ID の順に、1 件 1 行で示す（`list_traces`）。行には、会話の ID、内省した時刻（まだなら `no`）、いま結ばれている考えの ID と支持か反証か、発言の抜粋を出す。考えに結ばれていない痕跡も出る。
@@ -340,7 +358,7 @@ psynive-ops background delete --persona <人格の ID> [--home <家>] --id <原�
 
 `ls` は共通の背景と、指定した相手の背景を一覧する。`--partner` を省くと、会話のない相手を含む全相手の背景を表示する。共通の背景は一度だけ出す。各行に原文の ID（`input_id`）、範囲（`global` または `partner:<id>`）、時刻（`occurred_at`、UTC、時刻なしは `none`）、本文の先頭 80 文字を示す。続きを省いたときは末尾に `…` を付け、改行や制御文字はエスケープする。
 
-`delete` は `--id` で指定した背景を 1 件だけ消す。`--dry-run` は対象を表示するだけである。非対話で実行するには `--confirm` に同じ原文の ID を渡す。確認がない場合、ID が一致しない場合、該当する背景がない場合は失敗する。
+`background delete` は `--id` で指定した背景を 1 件だけ消す。`--dry-run` は対象を表示するだけである。`--confirm` に指定した原文の ID が一致しない場合、非対話で実行時に確認を省いた場合、該当する背景がない場合は終了コード 1 を返す。端末での確認中に ID が一致しない場合や、空入力・Esc・Ctrl-C で取りやめた場合は変更せず 0 を返す。
 
 `background ls --json` の各要素は `input_id`、`scope`（`global` または `partner`）、`partner_id`（共通なら `null`）、`occurred_at`（時刻がなければ `null`）、`excerpt` を持つ。`background delete --dry-run --json` では同じ内容を `background` に入れる。
 
@@ -353,10 +371,11 @@ psynive-ops reset --persona <人格の ID> [--home <家>] [--dry-run] [--confirm
 
 - `delete` は、`<home>/personas/<id>/` の人格データを丸ごと消す（`Persona::delete`）。消したあとは、同じ ID で `create` し直せる。`persona.db` や `memory.db` が欠けた・壊れた不完全なフォルダも消せる。
 - `reset` は、会話・覚え書き・痕跡・学んだ考え・価値観の証拠・履歴・モデル呼出し記録・リース・Vector・知識グラフをすべて消し、`state_version = 0` の初期状態に戻す（`Persona::reset`）。`Seed`、`models.json`（あれば）、既定では背景（共通・相手ごと）を残す。`--drop-backgrounds` を付けると背景も消す。
-- 確認の手順は `memnive` に揃える。
+- **共有 DB の保護。** `persona.db` の `user_version` が共有用の `0x5053xxxx` なら、[reject_shared](../../crates/psynive-core/src/folder/manage.rs) が下見と実行の両方で `Error::UnsupportedSchema` を返す。`--force` でも削除・リセットできない。ホスト側の原文だけを残し、Scope の対応や忘却の控えを失うのを防ぐ。
+- **下見と確認。**
   - `--dry-run` は、対象（人格 ID、パス、Seed 名または異常理由、シンボリックリンクか、有効なリースを読めた場合は種別と期限、`reset` で残す・消すもの）を読み取り専用で下見表示し、何も変更しない（`Persona::preview`）。
-  - `--confirm <人格の ID>` は、対象の人格 ID と完全一致したときだけ非対話で実行する。一致しなければ、対象に触れずに失敗する。
-  - `--confirm` を省いたときは 2 節冒頭の「端末での確認」に従う。`--dry-run --json` ではパス、Seed 名、リンク・リースの状態、`force` と `drop_backgrounds` の指定などを返す。
+  - `--confirm <人格の ID>` は、対象の人格 ID と完全一致したときだけ非対話で実行する。一致しなければ、対象に触れずに終了コード 1 を返す。
+  - 下見以外で `--confirm` を省くと、対話できなければ 1 を返す。端末で確認中の ID 不一致・空入力・Esc・Ctrl-C は、変更せず 0 で終わる（2 節冒頭）。`--dry-run --json` ではパス、Seed 名、リンク・リースの状態、`force` と `drop_backgrounds` の指定などを返す。
   - `reset` が実行できない対象（シンボリックリンク、Seed 欠損、背景を残す指定で `memory.db` 欠損）では、対話入力を求める前に `Persona::preview_reset` で失敗する。`--dry-run` はこの検査をせず、`--confirm` を併用したときは ID の一致だけは先に確かめる。
 - 成功時は、`delete` は人格を消したかリンクだけを外したかを示し、`reset` は残した背景の数を共通と相手ごとに分けて示す。
 - **使用中・リース中と `--force`。** 既定では、`memory.db` が使用中（`in_use`）のとき、または内省・まとめ・埋め込み・背景の知識抽出に有効なリースがあるときは拒む。知識抽出のリースは下見には表示せず、実行時に全相手と共通の背景を調べる。`--force` を付けると、使用中・リース中の検査を飛ばして実行する（ただし、背景を残す `reset` では背景を読むために `memory.db` の排他取得が必要であり、`in_use` のままでは実行できない）。使用中のプロセスがある状態で強制実行すると、相手側プロセスがエラーや不整合になりうる。
@@ -366,8 +385,25 @@ psynive-ops reset --persona <人格の ID> [--home <家>] [--dry-run] [--confirm
 
 ```sh
 psynive-ops delete --persona aoi-trial-1 --dry-run
+psynive-ops reset --persona aoi --dry-run
+psynive-ops reset --persona aoi --drop-backgrounds --dry-run
+```
+
+下見で対象と残すデータを確認し、必要な操作だけを実行する。次の例は人格を削除する。
+
+```sh
 psynive-ops delete --persona aoi-trial-1 --confirm aoi-trial-1
+```
+
+Seed・設定・背景を残してリセットする場合は次を使う。
+
+```sh
 psynive-ops reset --persona aoi --confirm aoi
+```
+
+背景も削除する場合に限り、次を使う。
+
+```sh
 psynive-ops reset --persona aoi --drop-backgrounds --confirm aoi
 ```
 
@@ -406,6 +442,7 @@ psynive-ops models enable <reflection|consolidation|vector|knowledge> --persona 
 psynive-ops models disable <reflection|consolidation|vector|knowledge> --persona <人格の ID> [--home <家>] [--dry-run] [--json]
 ```
 
+- `create --models` や `learn` で設定の JSON が読めない場合、[safe_error](../../crates/psynive-ops/src/models.rs) が構文・欄・型のエラーを共通の文面に置き換え、拒否したキーや値を表示しない。
 - `show` は人格のフォルダの `models.json` を整形して表示する。なければ未設定と知らせる。API キーには `api_key_env` で環境変数名を指定する。環境変数の値は読み出さない。`api_key_env` が環境変数名の形式（`[A-Za-z_][A-Za-z0-9_]*`）に合わないときは、その値も `[redacted]` と表示する。`--json` では設定そのものを返し、未設定なら `null` を返す。表示時には `api_key` などの認証情報や、認証情報・クエリを含む URL を伏せる。
 - `set`、`enable`、`disable` の `--dry-run` は実行時と同じ検査を行い、置換元と置換先、または変更する節と有効・無効の指定を示す。`models.json` は作成も更新もしない。`--json` を併用すると、`path`、`file`、`section`、`enabled` を含む下見を返す（該当しない項目は `null`）。下見の後は `--dry-run` を外して実行する。
 - `set` は指定したファイルで設定全体を置き換える。埋め込みに送る材料は `vector.materials` の `conversation` と `background` で選ぶ（[Core の仕様](../core/spec.md)の 5.8.1）。

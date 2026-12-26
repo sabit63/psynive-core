@@ -6,7 +6,7 @@ use memnive_core::{FindHit, FindInput, FindRecord, Period};
 pub struct ForgetCandidateInput {
     /// The partner whose originals to search.
     pub partner_id: String,
-    /// All words must match. None lists every record.
+    /// All words must match. `None` lists every record.
     pub words: Option<String>,
     /// Inclusive start in UTC Unix milliseconds.
     pub from: Option<i64>,
@@ -36,7 +36,7 @@ pub struct ForgetCandidate {
     pub kind: CandidateKind,
     /// The ordering time in UTC Unix milliseconds.
     pub at: i64,
-    /// The text window returned by memnive.
+    /// The text window returned by `memnive-core`.
     pub excerpt: String,
     /// False for a conversation original missing its provenance record.
     pub recorded: bool,
@@ -53,6 +53,9 @@ pub struct ForgetCandidates {
 
 impl Psynive {
     /// Finds originals for forgetting, including those ineligible for response context.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner, cursor or filter, cancellation or a store read error.
     pub fn find_forget_candidates(
         &self,
         input: &ForgetCandidateInput,

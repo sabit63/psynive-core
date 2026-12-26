@@ -542,11 +542,17 @@ fn replay(
 ) -> Result<()> {
     let cancel = &Cancel::new();
     let mut turns = HashMap::new();
+    let replay = Replay {
+        llm,
+        options,
+        name,
+        cancel,
+    };
     for session in &script.sessions {
         let partner = script.session_partner(session);
         persona.operate(|sdk| {
             Ok(replay_session(
-                sdk, session, partner, llm, options, name, cancel, run, &mut turns,
+                sdk, session, partner, &replay, run, &mut turns,
             ))
         })??;
         let start = run.reviews.len();
@@ -592,18 +598,27 @@ fn replay(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct Replay<'a> {
+    llm: &'a dyn Llm,
+    options: &'a Options,
+    name: &'a str,
+    cancel: &'a Cancel,
+}
+
 fn replay_session<'a>(
     sdk: &psynive_core::Psynive,
     session: &'a Session,
     partner: &str,
-    llm: &dyn Llm,
-    options: &Options,
-    name: &str,
-    cancel: &Cancel,
+    replay: &Replay<'_>,
     run: &mut Run,
     turns: &mut HashMap<(&'a str, usize), (psynive_core::InputId, psynive_core::InputId)>,
 ) -> Result<()> {
+    let Replay {
+        llm,
+        options,
+        name,
+        cancel,
+    } = *replay;
     for (i, turn) in session.turns.iter().enumerate() {
         let (utterance, branch) = select_partner(&turn.partner, llm, &options.answer, run)
             .map_err(|error| {
@@ -730,6 +745,11 @@ fn reflect(
             let stopped = if let ReflectionResult::InputRejected(status) = run.result {
                 Some(format!(
                     "Reflection input rejected for {} (HTTP {status}) in {}.",
+                    run.partner_id, run.session_id
+                ))
+            } else if let ReflectionResult::InputTooLarge { required_bytes } = run.result {
+                Some(format!(
+                    "Reflection input too large for {} ({required_bytes} bytes) in {}.",
                     run.partner_id, run.session_id
                 ))
             } else if let Some(reason) = failure(&run.result) {

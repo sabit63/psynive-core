@@ -46,10 +46,13 @@ impl SharedPersona {
     /// Returns the number newly selected and released by this call.
     ///
     /// # Errors
-    /// Returns [Error::Leased] while learning holds the lease, [Error::UtteranceMissing]
+    /// Returns [`Error::Leased`] while learning holds the lease, [`Error::UtteranceMissing`]
     /// for a missing original, or an error on invalid partner, cancellation or store
-    /// failure. A committed release resumes on the next operation or open,
-    /// except for [Self::consolidation_status], which only reads the current state.
+    /// failure. Opening the persona or reading originals resumes a committed
+    /// release. Reads that skip recovery include [`Self::consolidation_status`],
+    /// [`Self::llm_usage`], [`Self::llm_usage_by_interval`] and all `inspect_*`
+    /// methods ([`Self::inspect_seed`], [`Self::inspect_scope_bindings`],
+    /// [`Self::inspect_llm_usage`] and [`Self::inspect_llm_usage_by_interval`]).
     pub fn release_turn_text(
         &self,
         partner: &str,

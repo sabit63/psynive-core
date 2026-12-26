@@ -17,10 +17,14 @@ fn lease_bounds(now: i64) -> [i64; 2] {
     [now, now.saturating_add(CLOCK_SKEW_TOLERANCE_MS)]
 }
 
+/// Snapshot of an active learning reservation without its private token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LearningLeaseInfo {
+    /// Stage holding the reservation.
     pub kind: ModelCallKind,
+    /// Selected partner when the work is partner-specific.
     pub partner_id: Option<String>,
+    /// Session selected for reflection, if applicable.
     pub session_id: Option<String>,
     /// Unix milliseconds.
     pub acquired_at: i64,
@@ -49,23 +53,32 @@ fn delete_learning_lease(db: &Connection, token: &str) -> Result<bool> {
 }
 
 /// Owned input and proof of acquisition, independent of the database handle.
-#[derive(Debug)]
 pub struct LearningLease<M> {
-    token: String,
+    token: LearningLeaseToken,
     material: Box<M>,
     expires_at: i64,
 }
 
+impl<M> std::fmt::Debug for LearningLease<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LearningLease")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<M> LearningLease<M> {
-    /// Keep this token to abort the lease with [crate::SharedPersona::abort_learning_lease].
+    /// Keep this token to abort the lease with [`crate::SharedPersona::abort_learning_lease`].
     pub fn token(&self) -> LearningLeaseToken {
-        LearningLeaseToken(self.token.clone())
+        self.token.clone()
     }
 
+    /// Borrows the prepared input without consuming the lease.
     pub fn material(&self) -> &M {
         &self.material
     }
 
+    /// Returns the exclusive expiry time in Unix milliseconds.
     pub fn expires_at(&self) -> i64 {
         self.expires_at
     }
@@ -107,8 +120,8 @@ impl VectorLease {
         sdk.commit_vector_step(completed)
     }
 
-    pub(crate) fn release(self, persona: &Persona) -> Result<()> {
-        persona.with_lease_db(|db| {
+    pub(crate) fn release(&self, persona: &Persona) -> Result<()> {
+        persona.try_with_lease_db(|db| {
             db.execute("DELETE FROM vector_lease WHERE token = ?", [&self.token])?;
             Ok(())
         })
@@ -124,37 +137,59 @@ pub(crate) enum AcquireVector<'a> {
     Idle,
 }
 
+/// Reserved review input that can be generated after closing the persona.
 pub type ReflectionLease = LearningLease<ReflectionMaterial>;
+/// Reserved consolidation input that can be generated after closing the persona.
 pub type ConsolidationLease = LearningLease<ConsolidationMaterial>;
 
+/// Result of attempting to reserve a pending review.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AcquireReflection {
+    /// The caller owns the prepared review until the lease is released or reclaimed.
     Acquired(ReflectionLease),
+    /// Another reservation prevents acquisition.
     Leased {
+        /// Stage holding the current reservation.
         kind: ModelCallKind,
+        /// Exclusive expiry in Unix milliseconds.
         expires_at: i64,
     },
+    /// No eligible pending review was found.
     Idle,
+    /// The selected review cannot fit the request budget.
     InputTooLarge {
+        /// Partner whose request exceeded the limit.
         partner_id: String,
+        /// Session containing the oversized input.
         session_id: String,
+        /// Traces selected before the size check failed.
         targets: Vec<TraceId>,
+        /// Byte count required by the prepared request.
         required_bytes: usize,
     },
 }
 
+/// Result of attempting to reserve the next consolidation decision.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AcquireConsolidation {
+    /// The caller owns the prepared decision until release or reclamation.
     Acquired(ConsolidationLease),
+    /// Another reservation prevents acquisition.
     Leased {
+        /// Stage holding the current reservation.
         kind: ModelCallKind,
+        /// Exclusive expiry in Unix milliseconds.
         expires_at: i64,
     },
+    /// No unanswered consolidation input is ready.
     Idle,
 }
 
 /// Snapshot of the next consolidation step. No work is reserved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConsolidationStatus {
     /// No unanswered input is ready.
     Idle,
@@ -162,12 +197,16 @@ pub enum ConsolidationStatus {
     Pending,
     /// The next input exceeds the supplied limit.
     InputTooLarge {
+        /// Byte count required by the prepared request.
         required_bytes: usize,
+        /// Supplied maximum request size in bytes.
         limit_bytes: u32,
     },
     /// Reflection or consolidation holds the lease until this Unix millisecond.
     Leased {
+        /// Stage holding the current reservation.
         kind: ModelCallKind,
+        /// Exclusive expiry in Unix milliseconds.
         expires_at: i64,
     },
 }
@@ -179,19 +218,24 @@ pub struct GeneratedCall {
     pub(crate) measurement: CallMeasurement,
 }
 
+/// Result to commit against a reserved request, including reasons for skipping generation.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LeaseOutcome {
-    /// Returned by `ConsolidationLease::generate` for every sent request.
-    /// Use [Self::response] to inspect the reply or error before committing.
+    /// A sent request with its measurement. Use the corresponding `commit_*_attempt` method.
+    /// Passing this to `commit_*_lease` returns `Error::Invalid("outcome")` and keeps the lease.
+    /// [`Self::InvalidId`] releases the lease.
+    /// Use [`Self::response`] to inspect the reply or error before committing.
     Generated(Box<GeneratedCall>),
-    /// No request was sent. Commit releases the lease and returns [Error::Invalid].
+    /// No request was sent. Commit releases the lease and returns [`Error::Invalid`].
     InvalidId(&'static str),
     /// Manually supplied replies use the commit time, zero duration and provider `unknown`.
     Reply(ReflectionReply),
-    /// Manually supplied errors use the same defaults as [Self::Reply].
+    /// Manually supplied errors use the same defaults as [`Self::Reply`].
     Failed(ApiError),
+    /// The generator declined permission before sending.
     NotPermitted,
-    /// Release without recording a call. The run reports NotPermitted.
+    /// Release without recording a call. The run reports `NotPermitted`.
     Aborted,
 }
 
@@ -206,7 +250,7 @@ impl ReflectionLease {
     ) -> ReflectionAttempt {
         ReflectionAttempt::generate(
             *self.material,
-            Some(self.token),
+            Some(self.token.0),
             generator,
             budget.get() >= 2,
             cancel,
@@ -214,10 +258,39 @@ impl ReflectionLease {
     }
 }
 
+/// A generated outcome bound to the material and token of one acquisition.
+pub struct ConsolidationAttempt {
+    lease: ConsolidationLease,
+    outcome: LeaseOutcome,
+}
+
+impl ConsolidationAttempt {
+    /// Borrows the reserved input used to produce this attempt.
+    pub fn material(&self) -> &ConsolidationMaterial {
+        self.lease.material()
+    }
+
+    /// Returns the response or reason generation was skipped, without committing it.
+    pub fn outcome(&self) -> &LeaseOutcome {
+        &self.outcome
+    }
+
+    /// `Some` for every sent call, including failed calls with unknown counts.
+    pub fn usage(&self) -> Option<crate::TokenUsage> {
+        self.outcome
+            .response()
+            .map(|result| result.map_or_else(|error| error.usage, |reply| reply.usage))
+    }
+}
+
 impl ConsolidationLease {
-    /// Generate outside the database lock. Keep the lease for `commit_consolidation_lease`.
-    pub fn generate(&self, generator: &dyn ReflectionGenerator, cancel: &Cancel) -> LeaseOutcome {
-        LeaseOutcome::generate(
+    /// Generate outside the database lock. Commit with [`Psynive::commit_consolidation_attempt`].
+    pub fn generate(
+        self,
+        generator: &dyn ReflectionGenerator,
+        cancel: &Cancel,
+    ) -> ConsolidationAttempt {
+        let outcome = LeaseOutcome::generate(
             generator,
             CallRequest {
                 kind: ModelCallKind::Consolidation,
@@ -225,7 +298,11 @@ impl ConsolidationLease {
                 request: self.material().request(),
             },
             cancel,
-        )
+        );
+        ConsolidationAttempt {
+            lease: self,
+            outcome,
+        }
     }
 }
 
@@ -247,7 +324,7 @@ impl LeaseOutcome {
             return Self::InvalidId("model_id");
         }
         let permitted = generator.permit(&call);
-        if call.kind == ModelCallKind::Reflection && cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Self::Aborted;
         }
         if !permitted {
@@ -318,25 +395,25 @@ impl Psynive {
     }
 
     fn active_lease_at(db: &Connection, now: i64) -> Result<Option<LearningLeaseInfo>> {
-        Ok(db
-            .query_row(
-                "SELECT kind, partner_id, session_id, acquired_at, expires_at FROM learning_lease
-                 WHERE acquired_at <= ?2 AND ?1 < expires_at",
-                lease_bounds(now),
-                |r| {
-                    Ok(LearningLeaseInfo {
-                        kind: match r.get_ref(0)?.as_str()? {
-                            "reflection" => ModelCallKind::Reflection,
-                            _ => ModelCallKind::Consolidation,
-                        },
-                        partner_id: r.get(1)?,
-                        session_id: r.get(2)?,
-                        acquired_at: r.get(3)?,
-                        expires_at: r.get(4)?,
-                    })
-                },
-            )
-            .optional()?)
+        let mut stmt = db.prepare(
+            "SELECT kind, partner_id, session_id, acquired_at, expires_at FROM learning_lease
+             WHERE acquired_at <= ?2 AND ?1 < expires_at",
+        )?;
+        let mut rows = stmt.query(lease_bounds(now))?;
+        let Some(r) = rows.next()? else {
+            return Ok(None);
+        };
+        Ok(Some(LearningLeaseInfo {
+            kind: match r.get::<_, String>(0)?.as_str() {
+                "reflection" => ModelCallKind::Reflection,
+                "consolidation" => ModelCallKind::Consolidation,
+                _ => return Err(Error::Invalid("kind")),
+            },
+            partner_id: r.get(1)?,
+            session_id: r.get(2)?,
+            acquired_at: r.get(3)?,
+            expires_at: r.get(4)?,
+        }))
     }
 
     // Psynive holds the exclusive memory.db lock throughout preparation and insertion.
@@ -383,6 +460,16 @@ impl Psynive {
             .optional()?)
     }
 
+    pub(crate) fn reclaim_vector_lease(&self) -> Result<Option<LearningLeaseInfo>> {
+        // Retire an expired token before selection, even when the queue is idle.
+        let now = Self::lease_time(&self.db)?;
+        self.db.execute(
+            "DELETE FROM vector_lease WHERE acquired_at > ?2 OR expires_at <= ?1",
+            lease_bounds(now),
+        )?;
+        Self::active_vector_lease_at(&self.db, now)
+    }
+
     // All partners can select the same global background. Serialize selection
     // and reservation under the memory lock, independently of generation.
     pub(crate) fn acquire_vector_lease<'a>(
@@ -392,13 +479,7 @@ impl Psynive {
         ttl: Duration,
         cancel: &Cancel,
     ) -> Result<AcquireVector<'a>> {
-        // Retire an expired token before selection, even when the queue is idle.
-        let now = Self::lease_time(&self.db)?;
-        self.db.execute(
-            "DELETE FROM vector_lease WHERE acquired_at > ?2 OR expires_at <= ?1",
-            lease_bounds(now),
-        )?;
-        if let Some(info) = Self::active_vector_lease_at(&self.db, now)? {
+        if let Some(info) = self.reclaim_vector_lease()? {
             return Ok(AcquireVector::Leased(info));
         }
         let Some(work) = self.prepare_vector_step(partner, embedding, cancel)? else {
@@ -424,7 +505,7 @@ impl Psynive {
         partner: Option<&str>,
         session: Option<&str>,
         ttl: Duration,
-    ) -> Result<(String, i64)> {
+    ) -> Result<(LearningLeaseToken, i64)> {
         let token = uuid::Uuid::new_v4().to_string();
         let now = Self::lease_time(&self.db)?;
         let expires_at = lease_expiry(now, ttl);
@@ -433,10 +514,14 @@ impl Psynive {
              VALUES (1, ?, ?, ?, ?, ?, ?)",
             params![kind.as_str(), token, partner, session, now, expires_at],
         )?;
-        Ok((token, expires_at))
+        Ok((LearningLeaseToken(token), expires_at))
     }
 
     /// Reserves a prepared reflection until another worker reclaims its token.
+    ///
+    /// # Errors
+    /// Fails on cancellation, missing review material or a store error preparing or reserving
+    /// the input.
     pub fn acquire_reflection_lease(
         &self,
         input_limit_bytes: u32,
@@ -524,6 +609,10 @@ impl Psynive {
     }
 
     /// Shares the persona's single lease with reflection.
+    ///
+    /// # Errors
+    /// Fails on cancellation, an oversized request or a store error preparing or reserving the
+    /// decision.
     pub fn acquire_consolidation_lease(
         &self,
         input_limit_bytes: u32,
@@ -553,17 +642,14 @@ impl Psynive {
         }))
     }
 
-    /// Commit once per generated outcome. Expiry alone does not invalidate the reply.
+    /// Commit a manually supplied outcome. Expiry alone does not invalidate the reply.
+    ///
+    /// # Errors
+    /// Fails for invalid call metadata or errors checking the reservation or persisting the
+    /// result. [`LeaseOutcome::Generated`] returns `Error::Invalid("outcome")` and keeps
+    /// the lease. Use [`Self::commit_reflection_attempt`] for generated calls.
+    /// [`LeaseOutcome::InvalidId`] releases the lease and returns [`Error::Invalid`].
     pub fn commit_reflection_lease(
-        &self,
-        lease: &ReflectionLease,
-        outcome: LeaseOutcome,
-        model_id: &str,
-    ) -> Result<ReflectionRun> {
-        self.commit_reflection_ref(lease, &outcome, model_id)
-    }
-
-    pub(crate) fn commit_reflection_ref(
         &self,
         lease: &ReflectionLease,
         outcome: &LeaseOutcome,
@@ -571,31 +657,55 @@ impl Psynive {
     ) -> Result<ReflectionRun> {
         self.finish_reflection(
             lease.material(),
-            Some(&lease.token),
+            Some(&lease.token.0),
             outcome,
             Some(model_id),
             None,
         )
     }
 
-    /// Commit once per generated outcome. Expiry alone does not invalidate the reply.
-    /// Generated calls carry their own model ID. `model_id` is for manually supplied outcomes.
+    /// Commit a manually supplied outcome. Expiry alone does not invalidate the reply.
+    ///
+    /// # Errors
+    /// Fails for invalid call metadata or errors checking the reservation or persisting the
+    /// result. [`LeaseOutcome::Generated`] returns `Error::Invalid("outcome")` and keeps
+    /// the lease. Use [`Self::commit_consolidation_attempt`] for generated calls.
+    /// [`LeaseOutcome::InvalidId`] releases the lease and returns [`Error::Invalid`].
     pub fn commit_consolidation_lease(
-        &self,
-        lease: &ConsolidationLease,
-        outcome: LeaseOutcome,
-        model_id: &str,
-    ) -> Result<ConsolidationRun> {
-        self.commit_consolidation_ref(lease, &outcome, model_id)
-    }
-
-    pub(crate) fn commit_consolidation_ref(
         &self,
         lease: &ConsolidationLease,
         outcome: &LeaseOutcome,
         model_id: &str,
     ) -> Result<ConsolidationRun> {
-        self.finish_consolidation(lease.material(), Some(&lease.token), outcome, model_id)
+        self.finish_consolidation(
+            lease.material(),
+            Some(&lease.token.0),
+            outcome,
+            Some(model_id),
+        )
+    }
+
+    /// Retry the same attempt after a storage error without repeating the call.
+    /// A second commit after success reports lease loss for a reply and never duplicates usage.
+    /// If cancelled before sending, release the lease and return the cancellation error.
+    ///
+    /// # Errors
+    /// Fails on cancellation, invalid call metadata or failure to commit the decision and
+    /// usage.
+    pub fn commit_consolidation_attempt(
+        &self,
+        attempt: &ConsolidationAttempt,
+    ) -> Result<ConsolidationRun> {
+        let run = self.finish_consolidation(
+            attempt.material(),
+            Some(&attempt.lease.token.0),
+            attempt.outcome(),
+            None,
+        )?;
+        if matches!(attempt.outcome(), LeaseOutcome::Aborted) {
+            return Err(memnive_core::Error::Cancelled.into());
+        }
+        Ok(run)
     }
 
     // A matching delete proves ownership and rolls back with the result on any error.
@@ -607,6 +717,10 @@ impl Psynive {
         manual_model: Option<&str>,
     ) -> Result<(Transaction<'_>, bool)> {
         match outcome {
+            // Generated calls can only be committed with their original attempt.
+            LeaseOutcome::Generated(_) if manual_model.is_some() => {
+                return Err(Error::Invalid("outcome"));
+            }
             // Generation was skipped. Release only this worker's reservation.
             LeaseOutcome::InvalidId(field) => {
                 if let Some(token) = token {

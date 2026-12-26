@@ -1,8 +1,8 @@
 use super::*;
 use crate::tests::{setup_consolidation_persona, setup_persona, utterance};
 use crate::{
-    ApiError, ApiErrorKind, ConsolidationResult, Embedder, ReflectionReply, ReflectionRequest,
-    TargetId, VectorTarget,
+    ApiError, ApiErrorKind, CallRequest, ConsolidationResult, Embedder, ReflectionReply,
+    ReflectionRequest, TargetId, VectorTarget,
 };
 use std::sync::{
     Arc,
@@ -149,7 +149,7 @@ fn cancelled_step_retries_only_commit_and_records_the_reply() {
         LearnStep::Leased { .. }
     ));
     persona
-        .operate(|sdk| sdk.commit_reflection_lease(&lease, LeaseOutcome::Aborted, ""))
+        .operate(|sdk| sdk.commit_reflection_lease(&lease, &LeaseOutcome::Aborted, ""))
         .unwrap();
     let LearnStep::Reflection(run) = learner.step(&cancel).unwrap() else {
         panic!()
@@ -205,28 +205,23 @@ fn aborted_step_retries_release_before_returning_cancellation() {
     let Job::Reflection(generator) = &learner.job else {
         panic!()
     };
-    let call = CallRequest {
-        kind: ModelCallKind::Reflection,
-        partner_id: Some(lease.material().partner_id()),
-        request: lease.material().request(),
-    };
-    let attempts = std::cell::Cell::new(0);
+    let mut attempts = 0;
     cancel.cancel();
-    let result = learner.generate_and_commit(generator, call, &cancel, |sdk, outcome| {
-        assert!(matches!(outcome, LeaseOutcome::Aborted));
-        assert_eq!(commit_timeout(outcome), Duration::from_secs(5));
-        attempts.set(attempts.get() + 1);
-        if attempts.get() == 1 {
+    let attempt = lease.generate(learner.generator(generator), NonZeroU32::MAX, &cancel);
+    assert!(matches!(attempt.primary, LeaseOutcome::Aborted));
+    assert_eq!(commit_timeout(&attempt.primary), Duration::from_secs(5));
+    let result = retry_commit(commit_timeout(&attempt.primary), || {
+        attempts += 1;
+        if attempts == 1 {
             return Err(memnive_core::Error::InUse.into());
         }
-        sdk.commit_reflection_ref(&lease, outcome, "test")
-            .map(LearnStep::Reflection)
+        persona.operate(|sdk| sdk.commit_reflection_attempt(&attempt))
     });
     assert!(matches!(
         result,
         Err(Error::Memory(memnive_core::Error::Cancelled))
     ));
-    assert_eq!(attempts.get(), 2);
+    assert_eq!(attempts, 2);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(
         persona
@@ -269,7 +264,7 @@ fn reflection_lease_survives_contention_through_the_commit_wait() {
         // Simulate a competing worker just before the 660s wait ends.
         let now = info.acquired_at + 6_000 + 659_000;
         assert_eq!(sdk.reclaim_lease_at(now)?.as_ref(), Some(&info));
-        sdk.commit_reflection_ref(&lease, &outcome, "test")
+        sdk.commit_reflection_lease(&lease, &outcome, "test")
     })
     .unwrap();
     assert_eq!(run.result, ReflectionResult::NoProposal);
@@ -630,6 +625,7 @@ fn learner_releases_both_calls_and_retries_only_the_probe_commit() {
 const PLAN: &str = r#"{"claims":[{"id":"c1","text":"Beacon shared","memoryIds":["m1"],"position":null,"validTime":{"from":{"kind":"unknown"},"to":{"kind":"unknown"}},"occurredTime":null}]}"#;
 
 struct ReopeningGenerator {
+    limit: u32,
     persona: Persona,
     result: std::result::Result<&'static str, ApiError>,
     probe: Option<std::result::Result<&'static str, ApiError>>,
@@ -647,7 +643,7 @@ impl Generator for ReopeningGenerator {
         memnive_core::GeneratorId::from_bytes([1; 32])
     }
     fn input_limit_bytes(&self, _: memnive_core::Stage) -> u32 {
-        65_536
+        self.limit
     }
 
     fn generate(
@@ -690,6 +686,7 @@ fn knowledge_learner_with_options(
     cancel_on_return: bool,
 ) -> Learner {
     let generator = ReopeningGenerator {
+        limit: 65_536,
         persona: persona.clone(),
         result,
         probe,
@@ -1021,7 +1018,7 @@ fn vector_lease_blocks_other_embeddings_and_removal_but_allows_reflection() {
         panic!("reflection should be independent")
     };
     persona
-        .operate(|sdk| sdk.commit_reflection_lease(&lease, LeaseOutcome::Aborted, ""))
+        .operate(|sdk| sdk.commit_reflection_lease(&lease, &LeaseOutcome::Aborted, ""))
         .unwrap();
     reply.send(Ok(())).unwrap();
     assert_eq!(vector_report(result).saved, 1);
@@ -1041,9 +1038,16 @@ fn cancelled_embedding_releases_its_lease() {
     drop(sdk);
     let persona = Persona::open(&home, "aoi").unwrap();
     let (reply, result) = blocked_vector_step(&persona);
+    let held = rusqlite::Connection::open(persona.dir().join("persona.db")).unwrap();
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
     reply
         .send(Err(ApiError::new(ApiErrorKind::Cancelled)))
         .unwrap();
+    assert!(matches!(
+        result.recv_timeout(Duration::from_millis(100)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    held.execute_batch("ROLLBACK").unwrap();
     assert!(matches!(
         result.recv_timeout(Duration::from_secs(5)).unwrap(),
         Err(Error::Memory(memnive_core::Error::Cancelled))
@@ -1128,4 +1132,168 @@ fn vector_probe_renews_the_lease_without_opening_memory() {
             .active_lease
             .is_none()
     );
+}
+
+#[test]
+fn cancelled_oversized_knowledge_input_remains_eligible() {
+    let (_dir, home, sdk) = setup_persona();
+    let cancel = Cancel::new();
+    sdk.record_background(
+        &crate::BeliefScope::Global,
+        "Beacon shared",
+        None,
+        None,
+        &cancel,
+    )
+    .unwrap();
+    let generator = ReopeningGenerator {
+        limit: 1,
+        persona: Persona::open(&home, "aoi").unwrap(),
+        result: Ok(PLAN),
+        probe: None,
+        cancel_on_return: false,
+    };
+    let work = sdk
+        .lease_knowledge("alice", &generator, None, &cancel)
+        .unwrap()
+        .unwrap();
+    assert!(work.request.is_none());
+    cancel.cancel();
+    assert!(
+        sdk.commit_knowledge(&work, None, &cancel)
+            .unwrap_err()
+            .is_cancelled()
+    );
+    let next = sdk
+        .lease_knowledge("alice", &generator, None, &Cancel::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.work_hash, next.work_hash);
+    assert!(next.request.is_none());
+    assert_eq!(
+        sdk.commit_knowledge(&next, None, &Cancel::new()).unwrap(),
+        Some(LlmStepOutcome::Marked(LlmMarkReason::InputTooLarge))
+    );
+}
+
+#[test]
+fn direct_vector_step_retires_expired_worker_even_when_idle() {
+    let (_dir, home, sdk) = setup_persona();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (reply, result) = blocked_vector_step(&persona);
+    persona
+        .operate(|sdk| {
+            sdk.db
+                .execute("UPDATE vector_lease SET expires_at = 0", [])?;
+            let embedding = Embedding {
+                embedder: &BlockingEmbedder(mpsc::sync_channel(0).0),
+                materials: crate::VectorMaterials {
+                    conversation: true,
+                    background: false,
+                },
+                texts_per_call: 8,
+                min_similarity: None,
+            };
+            assert_eq!(
+                sdk.run_vector_step("bob", &embedding, &Cancel::new())?
+                    .calls,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+    reply.send(Ok(())).unwrap();
+    assert!(matches!(
+        result.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Err(Error::Leased)
+    ));
+}
+
+#[test]
+fn failed_vector_release_preserves_paid_result_until_expiry() {
+    let (_root, home, sdk) = setup_persona();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    sdk.db.execute_batch("CREATE TRIGGER block_release BEFORE DELETE ON vector_lease BEGIN SELECT raise(ABORT,'blocked'); END;").unwrap();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (reply, result) = blocked_vector_step(&persona);
+    reply.send(Ok(())).unwrap();
+    assert_eq!(vector_report(result).saved, 1);
+    persona
+        .operate(|sdk| {
+            assert!(sdk.reclaim_vector_lease()?.is_some());
+            sdk.db.execute_batch(
+                "DROP TRIGGER block_release; UPDATE vector_lease SET expires_at = 0;",
+            )?;
+            assert!(sdk.reclaim_vector_lease()?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn unsent_steps_release_while_conversation_still_holds_memory() {
+    struct Deny(mpsc::Sender<mpsc::Sender<()>>);
+    impl ReflectionGenerator for Deny {
+        fn model_id(&self) -> &str {
+            "test"
+        }
+        fn input_limit_bytes(&self) -> u32 {
+            u32::MAX
+        }
+        fn permit(&self, _: &CallRequest<'_>) -> bool {
+            let (resume, wait) = mpsc::channel();
+            self.0.send(resume).unwrap();
+            wait.recv().unwrap();
+            false
+        }
+        fn generate(
+            &self,
+            _: &ReflectionRequest,
+            _: &Cancel,
+        ) -> std::result::Result<ReflectionReply, ApiError> {
+            panic!("unsent request")
+        }
+    }
+
+    let (_root, persona) = setup_consolidation_persona();
+    persona
+        .operate(|sdk| sdk.record_utterance(&utterance("carol"), &Cancel::new()))
+        .unwrap();
+    for kind in [ModelCallKind::Reflection, ModelCallKind::Consolidation] {
+        for abort in [true, false] {
+            let (mut learner, _) = learner_for(&persona, kind);
+            let (ready, waiting) = mpsc::channel();
+            learner.test_generator = Some(Box::new(Deny(ready)));
+            let cancel = Cancel::new();
+            let flag = cancel.clone();
+            let worker = thread::spawn(move || learner.step(&flag));
+            let resume = waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let sdk = Psynive::open(persona.dir()).unwrap();
+            assert_eq!(sdk.active_lease().unwrap().unwrap().kind, kind);
+            if abort {
+                cancel.cancel();
+            }
+            resume.send(()).unwrap();
+            let result = worker.join().unwrap();
+            if abort {
+                assert!(result.unwrap_err().is_cancelled());
+            } else {
+                match result.unwrap() {
+                    LearnStep::Reflection(run) => {
+                        assert!(matches!(run.result, ReflectionResult::NotPermitted))
+                    }
+                    LearnStep::Consolidation(run) => {
+                        assert_eq!(run.result, ConsolidationResult::NotPermitted)
+                    }
+                    other => panic!("unexpected step {other:?}"),
+                }
+            }
+            assert!(sdk.active_lease().unwrap().is_none());
+        }
+    }
 }

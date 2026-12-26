@@ -1,3 +1,5 @@
+//! Exercises the operations binary through subprocesses on Unix.
+
 #![cfg(unix)]
 
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
@@ -258,6 +260,15 @@ fn grouped_help_topics_and_version_are_stdout_only() {
             .1;
     }
     assert!(invoke(&["help", "delete"]).contains("--confirm"));
+    assert!(invoke(&["help", "inspect"]).contains("Show beliefs, state version and event count"));
+    let learn = invoke(&["help", "learn"])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        learn.contains("24 hours for reflection, consolidation or run"),
+        "{learn}"
+    );
     assert!(!invoke(&["help", "models"]).contains("worker"));
     for action in ["enable", "disable"] {
         let topic = invoke(&["help", "models", action]);
@@ -460,5 +471,53 @@ fn argument_errors_only_name_known_commands_and_options() {
             message.contains(&format!("Run psynive-ops {help}.")),
             "{message}"
         );
+    }
+}
+
+#[test]
+fn model_errors_never_echo_rejected_keys_or_values_in_create_or_learn() {
+    let root = tempfile::tempdir().unwrap();
+    let seed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../psynive-verify/scripts/seed.json"
+    );
+    let models = root.path().join("candidate.json");
+    let invoke = |args: &[&str]| {
+        let output = Command::new(CLI)
+            .env("PSYNIVE_HOME", root.path())
+            .args(args)
+            .args(["--persona", "aoi"])
+            .output()
+            .unwrap();
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("sk-secret"));
+        }
+        output
+    };
+    let invalid = [
+        r#"{"sk-secret":1,"sk-secret":2}"#,
+        r#"{"reflection":{"enabled":true,"provider":"sk-secret"}}"#,
+        r#"{"reflection":{"enabled":"sk-secret"}}"#,
+    ];
+    for config in invalid {
+        std::fs::write(&models, config).unwrap();
+        let output = invoke(&[
+            "create",
+            "--seed",
+            seed,
+            "--models",
+            models.to_str().unwrap(),
+        ]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("models.json"));
+    }
+    assert!(invoke(&["create", "--seed", seed]).status.success());
+    for config in invalid {
+        std::fs::write(root.path().join("personas/aoi/models.json"), config).unwrap();
+        for stage in ["reflection", "run"] {
+            let output = invoke(&["learn", stage]);
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("models.json"));
+        }
     }
 }

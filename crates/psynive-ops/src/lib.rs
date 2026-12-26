@@ -18,6 +18,7 @@ mod ui;
 use psynive_core::{Cancel, Error, Home, Persona};
 use std::{io::Write, path::Path};
 
+/// Command result preserving argument, storage and output errors.
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "Usage: psynive-ops <COMMAND> [OPTIONS]\nRun psynive-ops --help to list commands or psynive-ops help <command> for details.";
@@ -123,9 +124,10 @@ pub(crate) fn shell_arg(s: &str) -> String {
     }
 }
 
+pub use create::validate_voice;
 pub use learn::Hooks;
 
-/// Execute arguments without the program name. Injected learning bypasses models.json
+/// Execute arguments without the program name. Injected learning bypasses `models.json`
 /// and sends each step to its observer instead of printing it.
 ///
 /// # Errors

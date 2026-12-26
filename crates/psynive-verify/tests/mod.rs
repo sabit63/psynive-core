@@ -969,3 +969,46 @@ fn rejected_input_stops_before_answer_and_reports_both_calls() {
     assert!(report.contains("| Reflection | 2 | 15 (1/2, rest unknown)"));
     assert!(!report.contains("discard me"));
 }
+
+#[test]
+fn oversized_reflection_stops_before_answers() {
+    let dir = tempdir().unwrap();
+    let mut opts = options(dir.path(), &FILES[..1]);
+    let mut seed = read_json(&opts.seed);
+    seed["beliefs"][0] = json!("a".repeat(262_144));
+    opts.seed = dir.path().join("large-seed.json");
+    fs::write(&opts.seed, seed.to_string()).unwrap();
+    let fake = Fake::new(&[]);
+    run(&opts, &fake, &Credentials::default()).unwrap();
+    let record = read_json(dir.path().join("preference.json"));
+    assert!(
+        record["stopped"]
+            .as_str()
+            .unwrap()
+            .contains("Reflection input too large for alice")
+    );
+    assert_eq!(record["inputs"], json!([]));
+    assert!(fake.inputs.borrow().is_empty() && fake.systems.borrow().is_empty());
+}
+
+#[test]
+fn cli_and_http_responses_have_the_same_inclusive_limit() {
+    use psynive_core::ApiErrorKind;
+    let dir = tempdir().unwrap();
+    let stdout = dir.path().join("stdout");
+    let file = fs::File::create(&stdout).unwrap();
+    let limit = MAX_RESPONSE_BYTES as u64;
+    file.set_len(limit).unwrap();
+    assert_eq!(cli::read_output(&stdout).unwrap().len(), MAX_RESPONSE_BYTES);
+    file.set_len(limit + 1).unwrap();
+    let err = cli::read_output(&stdout).unwrap_err();
+    assert_eq!(
+        cli::transport_error("test", err).kind,
+        ApiErrorKind::InvalidResponse
+    );
+    let error = read_response(std::io::repeat(1)).unwrap_err();
+    assert_eq!(
+        anthropic::HttpSettings::read_error(&error),
+        ApiErrorKind::InvalidResponse
+    );
+}

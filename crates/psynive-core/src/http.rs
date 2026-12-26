@@ -25,6 +25,14 @@ pub struct HttpReflectionGenerator {
     runtime: Runtime,
 }
 
+fn append_response(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), ApiError> {
+    if bytes.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
+        return Err(Kind::InvalidResponse.into());
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
 impl HttpReflectionGenerator {
     pub(crate) fn timeout_secs(&self) -> u32 {
         self.settings.timeout_secs
@@ -113,10 +121,7 @@ impl HttpReflectionGenerator {
         let status = response.status().as_u16();
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            if bytes.len() + chunk.len() > 16 * 1024 * 1024 {
-                return Err(Kind::InvalidResponse.into());
-            }
-            bytes.extend_from_slice(&chunk);
+            append_response(&mut bytes, &chunk)?;
         }
         Ok((status, bytes))
     }
@@ -236,6 +241,9 @@ fn parse(provider: Provider, status: u16, v: &Value) -> Result<ReflectionReply, 
             )
         }
         Provider::Anthropic => {
+            if v["stop_reason"] == "refusal" {
+                return Err(invalid);
+            }
             let mut text = String::new();
             for block in v["content"].as_array().ok_or(invalid)? {
                 if block["type"] == "text" {

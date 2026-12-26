@@ -6,19 +6,28 @@ use std::collections::HashMap;
 /// A seed value and its priority computed from the remaining evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValueState {
+    /// Stable seed identifier for evidence lookup.
     pub id: String,
+    /// Original wording of the principle.
     pub statement: String,
+    /// Commitment governing eligibility for adjustment.
     pub rigidity: Rigidity,
+    /// Priority band before any experience.
     pub seed_level: LevelLabel,
+    /// Priority after bounded adjustments in either direction.
     pub level: LevelLabel,
+    /// Backing units from partners with established supporting evidence.
     pub up_units: u32,
+    /// Backing units from partners with established opposing evidence.
     pub down_units: u32,
 }
 
 /// A value's direct link to one experience trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValueTrace {
+    /// Utterance trace contributing to priority.
     pub trace_id: TraceId,
+    /// Whether the trace supports raising or lowering priority.
     pub stance: Stance,
 }
 
@@ -46,12 +55,18 @@ impl LevelLabel {
 
 impl Psynive {
     /// Lists current values in seed order.
+    ///
+    /// # Errors
+    /// Fails if the seed or evidence cannot be read.
     pub fn list_values(&self) -> Result<Vec<ValueState>> {
         let seed = self.seed()?;
         self.value_states(seed.values, seed.value_shift_steps)
     }
 
-    /// Lists links across partners in trace time order, or None for an unknown value.
+    /// Lists links across partners in trace time order, or `None` for an unknown value.
+    ///
+    /// # Errors
+    /// Fails if the seed or stored links cannot be read.
     pub fn list_value_traces(&self, value_id: &str) -> Result<Option<Vec<ValueTrace>>> {
         let seed = self.seed()?;
         if !seed.values.iter().any(|value| value.id == value_id) {

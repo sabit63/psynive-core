@@ -1,4 +1,4 @@
-use crate::{Error, Result, reflection::Object, validate_id};
+use crate::{Error, Result, validate_id};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -6,65 +6,83 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Seed {
+    /// Single-line speaker name used to attribute replies.
     pub name: String,
+    /// Description included in reply and learning context.
     pub profile: String,
     /// Fixed beliefs always included in the response context.
     pub beliefs: Vec<String>,
     /// Initially established beliefs that counterevidence can withhold from context.
     #[serde(default)]
     pub revisable_beliefs: Vec<String>,
-    #[serde(default, deserialize_with = "object_list")]
+    /// Baseline characteristics in presentation order.
+    #[serde(default, deserialize_with = "crate::json::object_list")]
     pub traits: Vec<SeedTrait>,
-    #[serde(default, deserialize_with = "object_list")]
+    /// Guiding principles with initial priorities.
+    #[serde(default, deserialize_with = "crate::json::object_list")]
     pub values: Vec<SeedValue>,
     /// Number of levels experience can move a value from its seed level (0..=2).
     #[serde(default = "default_value_shift_steps")]
     pub value_shift_steps: u8,
-    #[serde(default, deserialize_with = "crate::learning::unique_json")]
+    /// Host-defined speaking style passed through to reply context.
+    #[serde(default, deserialize_with = "crate::json::unique_json")]
     pub voice: serde_json::Value,
 }
 
-fn object_list<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> std::result::Result<Vec<T>, D::Error> {
-    let items = Vec::<Object<T>>::deserialize(deserializer)?;
-    Ok(items.into_iter().map(|Object(item)| item).collect())
-}
-
+/// A named characteristic with a normalized starting score.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedTrait {
+    /// Unique identifier within the seed's traits.
     pub id: String,
+    /// Nonempty name shown in context.
     pub label: String,
+    /// Optional explanation of how the trait manifests.
     #[serde(default)]
     pub description: String,
+    /// Initial strength from zero to one, inclusive.
     pub baseline: f64,
 }
 
+/// A principle whose priority may change with experience.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedValue {
+    /// Unique identifier used to attach value evidence.
     pub id: String,
+    /// Nonempty description supplied to the host.
     pub statement: String,
+    /// Determines whether evidence can shift priority.
     pub rigidity: Rigidity,
+    /// Initial priority from zero to one, inclusive.
     pub priority: f64,
 }
 
+/// Commitment attached to a seed value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rigidity {
+    /// Fixed commitment that cannot receive evidence.
     HardBoundary,
+    /// Central principle eligible for evidence.
     CoreValue,
+    /// Preference eligible for evidence.
     Preference,
 }
 
+/// Qualitative band of a normalized score or its adjusted priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LevelLabel {
+    /// Lowest band, initially below 0.2.
     VeryLow,
+    /// Initial scores from 0.2 up to but excluding 0.4.
     Low,
+    /// Initial scores from 0.4 up to but excluding 0.6.
     Neutral,
+    /// Initial scores from 0.6 up to but excluding 0.8.
     High,
+    /// Highest band, initially at least 0.8.
     VeryHigh,
 }
 
@@ -84,17 +102,25 @@ impl LevelLabel {
     }
 }
 
+/// Trait description with a qualitative strength for composing replies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContextTrait {
+    /// Display name from the seed.
     pub label: String,
+    /// Explanation supplied alongside the label.
     pub description: String,
+    /// Strength derived from the baseline.
     pub level: LevelLabel,
 }
 
+/// A guiding principle as presented when composing a reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ContextValue {
+    /// Original wording from the seed.
     pub statement: String,
+    /// Commitment attached to this principle.
     pub rigidity: Rigidity,
+    /// Priority after applicable evidence shifts.
     pub level: LevelLabel,
 }
 

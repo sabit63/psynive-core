@@ -45,14 +45,18 @@ pub(super) fn read_input<T>(path: &str, parse: impl FnOnce(Vec<u8>) -> Result<T>
 pub(crate) fn read_seed(path: &str) -> Result<Seed> {
     read_input(path, |bytes| {
         let Object(seed): Object<Seed> = serde_json::from_slice(&bytes)?;
-        validate_voice(&seed)?;
+        validate_voice(&seed.voice)?;
         Ok(seed)
     })
 }
 
-fn validate_voice(seed: &Seed) -> Result<()> {
+/// Accepts a null voice or an object containing optional `first_person` and `style` fields.
+///
+/// # Errors
+/// Rejects unknown fields, a non-string first person or a style other than an array of strings.
+pub fn validate_voice(voice: &serde_json::Value) -> std::result::Result<(), &'static str> {
     // The adapters render voice as a first person and lines of style.
-    let valid = match &seed.voice {
+    let valid = match voice {
         serde_json::Value::Null => true,
         serde_json::Value::Object(fields) => fields.iter().all(|(key, value)| match key.as_str() {
             "first_person" => value.is_string(),
@@ -64,7 +68,7 @@ fn validate_voice(seed: &Seed) -> Result<()> {
         _ => false,
     };
     if !valid {
-        return Err("Invalid voice format in Seed.".into());
+        return Err("Invalid voice format in Seed.");
     }
     Ok(())
 }
@@ -111,10 +115,11 @@ pub(super) fn run(matches: &clap::ArgMatches, cancel: &Cancel) -> Result<String>
     let models = models_path
         .map(|path| {
             read_input(path, |bytes| {
-                let models = ModelsJson::parse(&bytes)?;
+                let models = ModelsJson::parse(&bytes).map_err(crate::models::safe_error)?;
                 // Check the shape of the permissions without building a vector client.
-                if let Some(vector) =
-                    models.section::<serde_json::Value>(Learning::Vector { partner_id: "" })?
+                if let Some(vector) = models
+                    .section::<serde_json::Value>(Learning::Vector { partner_id: "" })
+                    .map_err(crate::models::safe_error)?
                     && vector
                         .get("materials")
                         .is_some_and(|value| !value.is_object())
@@ -152,7 +157,7 @@ pub(super) fn run(matches: &clap::ArgMatches, cancel: &Cancel) -> Result<String>
                     format!("{source}: {error}")
                 }
             })?;
-        validate_voice(&seed).map_err(|error| format!("{source}: {error}"))?;
+        validate_voice(&seed.voice).map_err(|error| format!("{source}: {error}"))?;
         (seed, backgrounds, source)
     } else {
         let path = crate::cli::required(matches, "seed")?;
@@ -202,10 +207,12 @@ pub(super) fn run(matches: &clap::ArgMatches, cancel: &Cancel) -> Result<String>
 
 pub(super) fn generator_limits(models: &ModelsJson) -> Result<[Option<u32>; 2]> {
     let reflection_limit = models
-        .section::<GeneratorSettings>(Learning::Reflection)?
+        .section::<GeneratorSettings>(Learning::Reflection)
+        .map_err(crate::models::safe_error)?
         .map(|settings| settings.input_limit_bytes);
     let consolidation_limit = models
-        .section::<GeneratorSettings>(Learning::Consolidation)?
+        .section::<GeneratorSettings>(Learning::Consolidation)
+        .map_err(crate::models::safe_error)?
         .map(|settings| settings.input_limit_bytes);
     Ok([reflection_limit, consolidation_limit])
 }

@@ -267,26 +267,8 @@ pub fn messages(name: &str, context: &TurnContext) -> Vec<Value> {
 
 pub fn parse_seed(bytes: &[u8]) -> Result<Seed, Box<dyn std::error::Error>> {
     let seed: Seed = serde_json::from_slice(bytes)?;
-    validate_voice(&seed.voice)?;
+    psynive_ops::validate_voice(&seed.voice)?;
     Ok(seed)
-}
-
-pub fn validate_voice(voice: &Value) -> Result<(), &'static str> {
-    let valid = match voice {
-        Value::Null => true,
-        Value::Object(fields) => fields.iter().all(|(key, value)| match key.as_str() {
-            "first_person" => value.is_string(),
-            "style" => value
-                .as_array()
-                .is_some_and(|lines| lines.iter().all(Value::is_string)),
-            _ => false,
-        }),
-        _ => false,
-    };
-    if !valid {
-        return Err("Invalid voice format in Seed.");
-    }
-    Ok(())
 }
 
 pub const DAY_MS: i64 = 86_400_000;

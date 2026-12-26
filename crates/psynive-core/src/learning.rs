@@ -1,13 +1,11 @@
 use crate::{
-    AcquireConsolidation, AcquireReflection, CallRequest, Cancel, ConsolidationRun, Embedding,
-    Error, Generator, GeneratorSettings, HttpEmbedding, HttpReflectionGenerator, KnowledgeReport,
-    KnowledgeSettings, LeaseOutcome, LlmMarkReason, LlmStepOutcome, ModelCallKind, Persona,
-    Psynive, ReflectionGenerator, ReflectionResult, ReflectionRun, Result, VectorReport,
-    VectorSettings, knowledge::KnowledgeAttempt, lease::AcquireVector,
+    AcquireConsolidation, AcquireReflection, Cancel, ConsolidationRun, Embedding, Error, Generator,
+    GeneratorSettings, HttpEmbedding, HttpReflectionGenerator, KnowledgeReport, KnowledgeSettings,
+    LeaseOutcome, LlmMarkReason, LlmStepOutcome, ModelCallKind, Persona, Psynive,
+    ReflectionGenerator, ReflectionResult, ReflectionRun, Result, VectorReport, VectorSettings,
+    json::unique_json, knowledge::KnowledgeAttempt, lease::AcquireVector,
 };
-use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
-};
+use serde::de::{self, DeserializeOwned};
 use serde_json::{Map, Value};
 use std::{
     fs, io,
@@ -17,11 +15,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// models.json as read by `Persona::learner`.
+/// `models.json` as read by `Persona::learner`.
 pub struct ModelsJson(Map<String, Value>);
 
 impl ModelsJson {
-    /// Reads models.json from a persona directory, returning None for a missing file.
+    /// Reads `models.json` from a persona directory, returning `None` for a missing file.
     ///
     /// # Errors
     /// Returns file access or JSON parsing errors.
@@ -46,6 +44,9 @@ impl ModelsJson {
     }
 
     /// Requires one JSON object with unique keys in every object.
+    ///
+    /// # Errors
+    /// Fails for malformed JSON, duplicate keys, a non-object root or trailing data.
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut deserializer = serde_json::Deserializer::from_slice(bytes);
         let Value::Object(sections) = unique_json(&mut deserializer)? else {
@@ -62,6 +63,9 @@ impl ModelsJson {
 
     /// Parses the section for `job`, or returns `None` when the section is absent, null or has
     /// `enabled: false`.
+    ///
+    /// # Errors
+    /// Fails if an enabled section cannot be decoded into the requested type.
     pub fn section<T: DeserializeOwned>(&self, job: Learning<'_>) -> Result<Option<T>> {
         self.enabled_section(job)
             .cloned()
@@ -76,84 +80,23 @@ impl ModelsJson {
     }
 }
 
-// Check keys before inserting into Value, which would overwrite duplicates.
-pub(crate) fn unique_json<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Value, D::Error> {
-    UniqueKeys.deserialize(deserializer)
-}
-
-struct UniqueKeys;
-
-impl<'de> DeserializeSeed<'de> for UniqueKeys {
-    type Value = Value;
-
-    fn deserialize<D: Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<Value, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de> Visitor<'de> for UniqueKeys {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON value with unique object keys")
-    }
-
-    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Value, M::Error> {
-        let mut object = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if object.contains_key(&key) {
-                return Err(de::Error::custom(format!("duplicate key {key:?}")));
-            }
-            object.insert(key, map.next_value_seed(UniqueKeys)?);
-        }
-        Ok(Value::Object(object))
-    }
-
-    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Value, S::Error> {
-        let mut array = Vec::new();
-        while let Some(value) = seq.next_element_seed(UniqueKeys)? {
-            array.push(value);
-        }
-        Ok(Value::Array(array))
-    }
-
-    fn visit_unit<E>(self) -> std::result::Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_bool<E>(self, value: bool) -> std::result::Result<Value, E> {
-        Ok(value.into())
-    }
-
-    fn visit_str<E>(self, value: &str) -> std::result::Result<Value, E> {
-        Ok(value.into())
-    }
-
-    fn visit_u64<E>(self, value: u64) -> std::result::Result<Value, E> {
-        Ok(value.into())
-    }
-
-    fn visit_i64<E>(self, value: i64) -> std::result::Result<Value, E> {
-        Ok(value.into())
-    }
-
-    fn visit_f64<E>(self, value: f64) -> std::result::Result<Value, E> {
-        Ok(value.into())
-    }
-}
-
-/// The models.json section to configure and, where required, its partner.
+/// The `models.json` section to configure and, where required, its partner.
 #[derive(Debug, Clone, Copy)]
 pub enum Learning<'a> {
+    /// Review pending partner utterances.
     Reflection,
+    /// Reconcile beliefs across the persona.
     Consolidation,
-    Vector { partner_id: &'a str },
-    Knowledge { partner_id: &'a str },
+    /// Embed permitted conversation and background material.
+    Vector {
+        /// Partner whose scopes may contribute.
+        partner_id: &'a str,
+    },
+    /// Extract claims from eligible background documents.
+    Knowledge {
+        /// Partner whose background is included.
+        partner_id: &'a str,
+    },
 }
 
 impl Learning<'_> {
@@ -167,17 +110,26 @@ impl Learning<'_> {
     }
 }
 
-/// The work done in one step, or Idle when nothing was ready.
+/// The work done in one step, or `Idle` when nothing was ready.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LearnStep {
+    /// Another reservation prevents this step from starting.
     Leased {
+        /// Stage currently holding the lease.
         kind: ModelCallKind,
+        /// Expiry in Unix milliseconds.
         expires_at: i64,
     },
+    /// No runnable work was found.
     Idle,
+    /// Review disposition and associated call usage.
     Reflection(ReflectionRun),
+    /// Consolidation decision and call usage.
     Consolidation(ConsolidationRun),
+    /// Embedding progress and any provider failure.
     Vector(VectorReport),
+    /// Knowledge extraction progress and usage.
     Knowledge(KnowledgeReport),
 }
 
@@ -201,6 +153,10 @@ enum Job {
 
 impl Persona {
     /// Builds only the requested callers, without opening either database.
+    ///
+    /// # Errors
+    /// Fails if configuration cannot be read or required settings or credentials are invalid.
+    /// Missing or disabled jobs yield `None`.
     pub fn learner(
         &self,
         job: Learning<'_>,
@@ -260,18 +216,26 @@ impl Persona {
 }
 
 impl Learner {
-    /// Why knowledge runs without a background embedding, which skips Entity identity checks.
+    /// Why knowledge runs without a background embedding, which skips `Entity` identity checks.
     pub fn warning(&self) -> Option<&Error> {
         self.warning.as_ref()
     }
 
     /// Runs one learning step, closing both databases during model calls.
+    ///
+    /// # Errors
+    /// Fails on cancellation, invalid settings, oversized consolidation input or failure to
+    /// prepare or commit work. A commit error can follow a completed model call.
     pub fn step(&self, cancel: &Cancel) -> Result<LearnStep> {
         self.step_with_call_budget(cancel, NonZeroU32::MAX)
     }
 
     /// Limit persona model calls in this step. A budget of one suppresses
     /// the optional reflection check. Vector and knowledge use separate accounting.
+    ///
+    /// # Errors
+    /// Fails on cancellation, invalid settings, oversized consolidation input or failure to
+    /// prepare or commit work. A commit error can follow a completed model call.
     pub fn step_with_call_budget(&self, cancel: &Cancel, budget: NonZeroU32) -> Result<LearnStep> {
         self.step_excluding_partners(cancel, budget, &[])
     }
@@ -320,7 +284,11 @@ impl Learner {
                     }
                     AcquireReflection::Acquired(lease) => lease,
                 };
+                let token = lease.token();
                 let attempt = lease.generate(self.generator(g), budget, cancel);
+                if self.release_unsent(&token, &attempt.primary)? {
+                    return Ok(LearnStep::Reflection(attempt.into_not_permitted()));
+                }
                 retry_commit(commit_timeout(&attempt.primary), || {
                     self.persona
                         .operate(|sdk| sdk.commit_reflection_attempt(&attempt))
@@ -338,15 +306,19 @@ impl Learner {
                     AcquireConsolidation::Idle => return Ok(LearnStep::Idle),
                     AcquireConsolidation::Acquired(lease) => lease,
                 };
-                let call = CallRequest {
-                    kind: ModelCallKind::Consolidation,
-                    partner_id: None,
-                    request: lease.material().request(),
-                };
-                self.generate_and_commit(g, call, cancel, |sdk, outcome| {
-                    sdk.commit_consolidation_ref(&lease, outcome, g.model_id())
-                        .map(LearnStep::Consolidation)
+                let token = lease.token();
+                let attempt = lease.generate(self.generator(g), cancel);
+                if self.release_unsent(&token, attempt.outcome())? {
+                    return Ok(LearnStep::Consolidation(ConsolidationRun {
+                        usage: Default::default(),
+                        result: crate::ConsolidationResult::NotPermitted,
+                    }));
+                }
+                retry_commit(commit_timeout(attempt.outcome()), || {
+                    self.persona
+                        .operate(|sdk| sdk.commit_consolidation_attempt(&attempt))
                 })
+                .map(LearnStep::Consolidation)
             }
             Job::Vector(partner, v) => {
                 let embedding = v.as_embedding();
@@ -379,7 +351,8 @@ impl Learner {
                             self.persona.operate(|sdk| lease.commit(sdk, &completed))
                         })
                     });
-                let _ = lease.release(&self.persona);
+                // A failed release expires naturally. Preserve the result of the paid call.
+                let _ = retry_commit(Duration::from_secs(5), || lease.release(&self.persona));
                 let report = result?;
                 Ok(LearnStep::Vector(VectorReport::from_report(report)))
             }
@@ -388,6 +361,26 @@ impl Learner {
                 self.knowledge_step(partner, g.as_ref(), embedding.as_ref(), cancel)
             }
         }
+    }
+
+    // Only the primary outcome can prove that no billable call needs committing.
+    fn release_unsent(
+        &self,
+        token: &crate::LearningLeaseToken,
+        outcome: &LeaseOutcome,
+    ) -> Result<bool> {
+        let result = match outcome {
+            LeaseOutcome::Generated(_) | LeaseOutcome::Reply(_) | LeaseOutcome::Failed(_) => {
+                return Ok(false);
+            }
+            LeaseOutcome::Aborted => Err(memnive_core::Error::Cancelled.into()),
+            LeaseOutcome::InvalidId(field) => Err(Error::Invalid(field)),
+            LeaseOutcome::NotPermitted => Ok(true),
+        };
+        retry_commit(commit_timeout(outcome), || {
+            self.persona.try_with_lease_db(|db| token.abort(db))
+        })?;
+        result
     }
 
     fn knowledge_step(
@@ -412,7 +405,7 @@ impl Learner {
             }
             let outcome = retry_commit(knowledge_commit_timeout(attempt.as_ref()), || {
                 self.persona
-                    .operate(|sdk| sdk.commit_knowledge(&work, attempt.as_ref()))
+                    .operate(|sdk| sdk.commit_knowledge(&work, attempt.as_ref(), cancel))
             })?;
             if let Some(outcome) = outcome {
                 if outcome == LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse) {
@@ -454,23 +447,6 @@ impl Learner {
             return generator;
         }
         configured
-    }
-
-    fn generate_and_commit(
-        &self,
-        generator: &dyn ReflectionGenerator,
-        call: CallRequest<'_>,
-        cancel: &Cancel,
-        commit: impl Fn(&Psynive, &LeaseOutcome) -> Result<LearnStep>,
-    ) -> Result<LearnStep> {
-        let outcome = LeaseOutcome::generate(self.generator(generator), call, cancel);
-        let step = retry_commit(commit_timeout(&outcome), || {
-            self.persona.operate(|sdk| commit(sdk, &outcome))
-        })?;
-        if matches!(outcome, LeaseOutcome::Aborted) {
-            cancel.check()?;
-        }
-        Ok(step)
     }
 }
 

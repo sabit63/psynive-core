@@ -96,19 +96,19 @@ For messages that are just small talk or routine business, proposing nothing is 
 
 # Output
 
-Return only JSON in the following form. Do not include an explanation or preamble.
+Return only JSON in the following form. Do not include an explanation or preamble. The fictional handles below illustrate the format, so use only handles found in `# Input data`.
 
 ```json
 {
   "beliefs": [
-    {"statement": "…", "evidence": [{"message": "m…", "stance": "support"}], "replaces": null}
+    {"statement": "…", "evidence": [{"message": "m1", "stance": "support"}], "replaces": null}
   ],
   "links": [
-    {"belief": "b…", "message": "m…", "stance": "counter"}
+    {"belief": "b1", "message": "m1", "stance": "counter"}
   ],
   "archive": [],
   "values": [
-    {"value": "v…", "message": "m…", "stance": "support"}
+    {"value": "v1", "message": "m1", "stance": "support"}
   ]
 }
 ```

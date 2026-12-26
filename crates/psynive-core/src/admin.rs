@@ -2,81 +2,133 @@ use crate::{BeliefId, Psynive, Result, TraceId, forget::delete_beliefs, history:
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+/// Host-requested correction to learned state, leaving conversation originals intact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdminChange {
+    /// Delete a learned belief and any dependent beliefs.
     DeleteBelief {
+        /// Root of the deletion cascade.
         belief_id: BeliefId,
     },
+    /// Detach one supporting link added after creation.
     RemoveSupport {
+        /// Belief whose evidence should change.
         belief_id: BeliefId,
+        /// Utterance trace to detach.
         trace_id: TraceId,
     },
+    /// Detach one opposing link added after creation.
     RemoveCounter {
+        /// Belief whose evidence should change.
         belief_id: BeliefId,
+        /// Utterance trace to detach.
         trace_id: TraceId,
     },
     /// Identifies the newer belief.
     RemoveReplacement {
+        /// Belief that should stop replacing its predecessor.
         belief_id: BeliefId,
     },
     /// Identifies the exception belief, leaving both beliefs intact.
     RemoveException {
+        /// Belief that should stop qualifying a rule.
         belief_id: BeliefId,
     },
+    /// Detach a single trace from a seed value.
     RemoveValueEvidence {
+        /// Identifier from the original seed.
         value_id: String,
+        /// Evidence to remove regardless of stance.
         trace_id: TraceId,
     },
+    /// Remove all accumulated evidence for a value.
     ResetValue {
+        /// Identifier from the original seed.
         value_id: String,
     },
 }
 
+/// Reason a requested correction cannot be applied to the current state.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AdminRejection {
-    StaleVersion { expected: u64, actual: u64 },
+    /// State changed after preview.
+    StaleVersion {
+        /// Version confirmed by the caller.
+        expected: u64,
+        /// Version observed during application.
+        actual: u64,
+    },
+    /// Target belief no longer exists or was never created.
     UnknownBelief,
+    /// The operation would modify a protected seed belief.
     SeedBelief,
+    /// The trace does not support this belief.
     NoSupport,
+    /// Support supplied at creation cannot be detached independently.
     OriginSupport,
+    /// The trace is not counterevidence for this belief.
     NoCounter,
+    /// Counterevidence supplied at creation cannot be detached independently.
     OriginCounter,
+    /// The target does not replace another belief.
     NoReplacement,
+    /// The target is not a recorded exception.
     NoException,
+    /// No value in the seed has this identifier.
     UnknownValue,
+    /// No link joins the selected value and trace.
     NoValueLink,
+    /// The value already has no evidence to reset.
     NoEvidence,
 }
 
+/// Records that a correction would remove or has removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminImpact {
+    /// Belief IDs selected for deletion, including dependents.
     pub beliefs: Vec<BeliefId>,
+    /// Evidence links removed by the change.
     pub links: usize,
+    /// Replacement relations removed.
     pub replacements: usize,
+    /// Exception relations removed.
     #[serde(default)]
     pub exceptions: usize,
 }
 
+/// Decision for a preview or a version-checked application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminOutcome {
+    /// The change is valid at the reported version.
     Accepted {
         /// Current version for previews, committed version for applications.
         state_version: u64,
+        /// Deletions computed for this version.
         impact: AdminImpact,
     },
+    /// State was left unchanged for the given reason.
     Rejected(AdminRejection),
 }
 
+/// Audit entry for a committed host correction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminEvent {
+    /// Version immediately after the change.
     pub state_version: u64,
+    /// Commit time in Unix milliseconds.
     pub created_at: i64,
+    /// Operation requested by the host.
     pub change: AdminChange,
+    /// Records removed when the operation was applied.
     pub impact: AdminImpact,
 }
 
 impl Psynive {
     /// Computes the effect at one snapshot without reserving the records.
+    ///
+    /// # Errors
+    /// Fails if the current version, targets or dependencies cannot be read.
     pub fn preview_admin_change(&self, change: &AdminChange) -> Result<AdminOutcome> {
         let tx = self.db.unchecked_transaction()?;
         let outcome = self.admin_plan(change, self.state_version()?)?;
@@ -85,6 +137,10 @@ impl Psynive {
     }
 
     /// Applies a host-selected change only at the version returned by the preview.
+    ///
+    /// # Errors
+    /// Fails if the correction or audit entry cannot be persisted or the state cannot be read.
+    /// Version conflicts are returned as rejections.
     pub fn apply_admin_change(
         &self,
         change: &AdminChange,
@@ -258,7 +314,7 @@ impl Psynive {
                 impact.replacements = self.db.query_row(
                     "SELECT count(*) FROM belief_replacement WHERE belief_id = ?",
                     [belief_id.0],
-                    |r| Ok(r.get::<_, i64>(0)? as usize),
+                    |r| crate::read_usize(r, 0),
                 )?;
                 if impact.replacements == 0 {
                     return Ok(Rejected(NoReplacement));
@@ -294,7 +350,7 @@ impl Psynive {
                 impact.links = self.db.query_row(
                     "SELECT count(*) FROM value_trace WHERE value_id = ?",
                     [value_id],
-                    |r| Ok(r.get::<_, i64>(0)? as usize),
+                    |r| crate::read_usize(r, 0),
                 )?;
                 if impact.links == 0 {
                     return Ok(Rejected(NoEvidence));
@@ -308,6 +364,9 @@ impl Psynive {
     }
 
     /// Lists committed changes in version order, without belief or utterance text.
+    ///
+    /// # Errors
+    /// Fails if stored corrections cannot be read or decoded.
     pub fn list_admin_events(&self) -> Result<Vec<AdminEvent>> {
         let mut stmt = self.db.prepare(
             "SELECT state_version, created_at, change_json FROM admin_event ORDER BY state_version",

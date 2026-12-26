@@ -39,16 +39,26 @@ struct Base {
     traces: HashMap<TraceId, Utterance>,
 }
 
+pub const BASE_FILES: [&str; 7] = [
+    "base.json",
+    "persona.db",
+    "memory.db",
+    "persona.db-wal",
+    "memory.db-wal",
+    "persona.db-journal",
+    "memory.db-journal",
+];
+
 // Copy only closed databases. Include any outstanding SQLite journals.
 fn copy_databases(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir(to)?;
-    for db in ["persona.db", "memory.db"] {
-        for suffix in ["", "-wal", "-journal"] {
-            let file = format!("{db}{suffix}");
-            let source = from.join(&file);
-            if suffix.is_empty() || source.try_exists()? {
-                fs::copy(source, to.join(file))?;
-            }
+    for file in BASE_FILES {
+        if file == "base.json" {
+            continue;
+        }
+        let source = from.join(file);
+        if file.ends_with(".db") || source.try_exists()? {
+            fs::copy(source, to.join(file))?;
         }
     }
     Ok(())
@@ -98,6 +108,10 @@ pub struct Extra {
 }
 
 impl Extra {
+    pub fn base_run_id(&self) -> Option<&str> {
+        self.parent.as_ref().map(|parent| parent.run_id.as_str())
+    }
+
     pub fn start(
         dir: &Path,
         options: &Options,
@@ -274,12 +288,9 @@ impl Extra {
         redact(&mut record, credentials);
         let folder = options.out.join("extra");
         let file = folder.join(format!("{}.json", script.name));
-        if folder.is_symlink() || file.is_symlink() {
-            return Err("Cannot use a symbolic link for the extra record.".into());
-        }
+        crate::reject_output_link(&options.out)?;
         fs::create_dir_all(folder)?;
-        fs::write(file, serde_json::to_vec_pretty(&record)?)?;
-        Ok(())
+        crate::write_report(&file, serde_json::to_vec_pretty(&record)?)
     }
 }
 

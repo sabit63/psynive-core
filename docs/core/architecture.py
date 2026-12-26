@@ -246,7 +246,7 @@ db_top = change_bottom + 34
 arrow(reflect_x, merge_bottom + 2, reflect_x, db_top - 3)
 rect(IL, db_top, IR - IL, 114, "cell")
 text(IL + 16, db_top + 24, "persona.db（人格の状態）", 13, weight="bold")
-muted(IL + 16 + tw("persona.db（人格の状態）", 13) + 12, db_top + 24, "発言と応答の出所、忘却の控え、内省とまとめのリースを記す", 11.5)
+muted(IL + 16 + tw("persona.db（人格の状態）", 13) + 12, db_top + 24, "出所と忘却の控え。内省・まとめの learning_lease と埋め込みの vector_lease は独立", 11.5)
 end = chips(IL + 16, db_top + 38, [("Seed（気質・価値観・声・初めの考え）", "box"), ("考えと証拠の台帳", "box"),
                                    ("痕跡", "box"), ("取って代わる関係", "box"), ("例外の関係", "box")], fs=12)
 assert end <= IR - 16, end

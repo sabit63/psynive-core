@@ -5,7 +5,7 @@ use crate::{
 };
 use psynive_core::{ApiError, ApiErrorKind, ReflectionReply};
 use serde_json::Value;
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{env, ffi::OsString, fs, path::PathBuf, process::Command};
 
 pub struct ClaudeCode<'a> {
     pub executable: PathBuf,
@@ -15,12 +15,12 @@ pub struct ClaudeCode<'a> {
 const PROGRAM: &str = "Claude Code";
 
 // Inherited API keys override subscription login, and outer sessions can alter CLI behavior.
-fn child_env(parent: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+fn child_env(parent: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
     parent
         .into_iter()
         .filter(|(key, _)| {
             matches!(
-                key.as_str(),
+                key.to_str().unwrap_or_default(),
                 "HOME"
                     | "USER"
                     | "LOGNAME"
@@ -117,7 +117,7 @@ impl ClaudeCode<'_> {
         let mut command = Command::new(&self.executable);
         command
             .env_clear()
-            .envs(child_env(env::vars()))
+            .envs(child_env(env::vars_os()))
             .current_dir(cwd);
         Ok(command)
     }
@@ -142,7 +142,7 @@ impl ClaudeCode<'_> {
         // A failed login exits non-zero and explains itself only in the result on stdout.
         if let Err(error) = &result
             && error.kind == ApiErrorKind::Connection
-            && let Ok(bytes) = fs::read(temp.0.join("stdout"))
+            && let Ok(bytes) = cli::read_output(temp.0.join("stdout"))
             && let Some(text) = serde_json::from_slice::<Value>(&bytes)
                 .ok()
                 .and_then(|value| value["result"].as_str().map(str::to_owned))

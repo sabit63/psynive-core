@@ -65,7 +65,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 ## 3. 状態
 
-次の表では、原文の行を除き、`persona.db` の表を示す（[schema.sql](../../crates/psynive-core/src/schema.sql)）。
+次の表では、原文の行を除き、`persona.db` の表を示す（[schema.sql](../../crates/psynive-core/src/schema.sql)）。借りた DB の形では [shared.sql](../../crates/psynive-core/src/shared.sql) も使う。
 
 | もの | 表 | 持つもの |
 |---|---|---|
@@ -83,6 +83,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 提案が読んだ発言 | `belief_read_input`、`belief_trace_read_input`、`value_read_input` | 提案の `read_inputs` を、新しい考えごと、既存の考えや価値観への結びつきごとに持つ。内省では、モデルに渡した会話の発言である |
 | 操作の記録 | `evolution_event`、`consolidation_event`、`admin_event` | 提案と忘却、まとめ、人の操作を、版と時刻とともに記す。発言や考えの文は、持たない |
 | 手順の進み具合 | `reflection_failure`、`reflection_too_large`、`reflection_input_rejected`、`consolidation_state`、`consolidation_exception`、`consolidation_recognition`、`consolidation_truncation` | 相手ごとの内省の失敗回数と、入力が大きすぎた相手の必要なバイト数、入力拒否の印と、まとめで検討済みの入力、答えた例外の束、例外かを答えた組の控えと、材料ごとの打ち切り回数。これらの更新だけでは、版は進まない |
+| 共有時の Scope | `shared_material` | 覚え書きと背景の用途名をホスト側の Scope ID に対応づける。会話の Scope は `partner` に記す |
+| 共有時のターン | `shared_turn`、`shared_text_trace` | 発言・応答の組、再送の鍵、本文の状態と読み位置を記す。ビュー `shared_text_trace` は本文が `present` の発言に対応する痕跡だけを返す |
 | 埋め込みの実行権 | `vector_lease` | 人格ごとに 1 行。トークン、相手、取得時刻と期限を持つ（5.8.1） |
 | 学びの実行権 | `learning_lease` | 内省とまとめで共用する 1 行。種別、トークン、内省なら相手と会話、取得時刻と期限を持つ（5.9） |
 | モデル呼出し | `llm_usage`、`reflection_probe` | 内省とまとめる手順で、実際にモデルを呼んだ回ごとに、種類、相手、提供元とモデルの ID、開始時刻、所要時間、API の成否と失敗理由、人格への適用結果、使用量を記す。許可されなかった回は、記さない |
@@ -113,6 +115,13 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 相手の識別はホストが担い、記憶を引く AI に相手の ID を自由に選ばせない。応答のために読むのは、その相手に渡せる材料に限る。学びや点検では相手をまたぐ材料も扱う。そこで得た材料を応答に使わない。
 
 公開する型は [lib.rs](../../crates/psynive-core/src/lib.rs) にまとめている。`Result<T>` の失敗は `Error` である。`Invalid` は不正な欄、`Memory`、`Sqlite`、`Json`、`Io` は元のエラーを持つ。`is_in_use()` が真なのは `Memory(memnive_core::Error::InUse)` だけで、学びの実行権を取れない `Leased` や確定待ちを打ち切った `CommitInUse` とは区別する。提案や人の操作の却下は、各操作の戻り値で理由を返す。
+
+`ScopeId` は `memnive-core` から再エクスポートしており、`psynive_core::ScopeId` として使える。[Error::is_cancelled()](../../crates/psynive-core/src/error.rs) は `Error::Memory(memnive_core::Error::Cancelled)` のときだけ真を返す。提案の却下理由 [Rejection](../../crates/psynive-core/src/proposal.rs) も `std::error::Error` を実装する。
+
+次の公開 enum 18 件は `#[non_exhaustive]` である。SDK の外から `match` するときは、将来の追加に備え `_` の分岐を用意する。
+
+- 操作・履歴・出所は `Error`、`Rejection`、`AdminRejection`、`EventKind`、`Change`、`HistoryEvent`、`MemorySource`、`ScopePurpose`。
+- 学びとモデルは `AcquireReflection`、`AcquireConsolidation`、`ConsolidationStatus`、`LeaseOutcome`、`LearnStep`、`ReflectionResult`、`ConsolidationResult`、`ModelCallKind`、`GeneratorProvider`、`LlmUsageStage`。
 
 ### 人格のフォルダ
 
@@ -179,7 +188,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 経験則 | `run_consolidation_step` | 相手ごとの考えを、人格自身の経験則にまとめる |
 | まとめの待機確認 | `consolidation_status(input_limit_bytes, cancel)` | DB に書き込まず、実行権の有無と入力の状態を `ConsolidationStatus` で返す（5.9） |
 | 実行権の取得 | `acquire_reflection_lease`、`acquire_consolidation_lease` | 入力上限、貸出し期間、`Cancel` を渡し、`AcquireReflection` または `AcquireConsolidation` を返す（5.9） |
-| 生成後の確定 | `commit_reflection_attempt`、`commit_reflection_lease`、`commit_consolidation_lease` | 確認を含む `ReflectionAttempt`、または単独の `LeaseOutcome` を確定する（5.9） |
+| 生成後の確定 | `commit_reflection_attempt`、`commit_consolidation_attempt` | 内省・確認の `ReflectionAttempt` またはまとめの `ConsolidationAttempt` を借りて確定する（5.9） |
+| 手動の確定 | `commit_reflection_lease`、`commit_consolidation_lease` | リースと手動の `LeaseOutcome` を借り、モデル ID を指定して確定する（5.9） |
 
 #### 人格の作成と運用
 
@@ -211,25 +221,24 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 ### 借りた DB で動く人格
 
-`SharedPersona` は、ホストが開いている `memnive-core` の DB を借りて、1 つの人格を動かす入口である。`memnive` のように、記憶の DB を 1 つのプロセスが開き続けるホストのためにある（[Core の設計判断](decisions.md)の 1）。
-
-![memnive と SharedPersona の構成例](shared.svg)
+`SharedPersona` は、ホストが開いている `memnive-core` の DB を借りて、1 つの人格を動かす入口である（[Core の設計判断](decisions.md)の 1）。
 
 - **開く。** `SharedPersona::open(dir, memory)` は、`dir` の `persona.db` だけを開き、なければ作る。`memory` は、ホストが開いた DB（`Arc<Core>`）である。`memory.db` は開かず、作らない。DB のプロセス間の排他は、ホストが持つ。新しい人格は、開いたあとに `import_seed` で Seed を取り込む。違う Seed をもう一度取り込むと、拒む。`persona.db` に記した Scope が、渡された DB に 1 つでもないときは、開かずに `UnknownScope` を返す。新しい Scope を作る前にも、同じことを確かめる。別の DB を渡されて、1 つの `persona.db` が 2 つの DB を指すのを防ぐ。まだ Scope を記していない人格では、DB の違いは分からない。1 つの人格のフォルダを 1 つの DB とだけ組にするのは、ホストの受け持ちである。開くと、SDK の環境（名前は `psynive-core`）を、その DB に登録する。環境 ID は単体と共通で、公開定数 `psynive_core::ENVIRONMENT`（`memnive_core::EnvironmentId`）から取得できる。
 - **Scope。** 会話、覚え書き、背景の分け方は、単体と同じである。Scope は、要るときに SDK が作る。名前は、`psynive-` に乱数の ID（32 桁の小文字の 16 進）を付けた 40 字で、人格や相手の ID を含まない。どの Scope がこの人格のものかは、`persona.db` に記した Scope の ID だけで決める。名前が合っていても、記していない Scope は、この人格のものとして扱わない。
 - **ほかの Scope に触れない。** 同じ DB にある、ホストの Scope とほかの人格の Scope は、読まず、相手として数えず、検索せず、忘却の後片付けでも消さない。
 - **ホストに知らせること。** `scope_bindings` は、この人格の Scope の ID と用途（`ScopePurpose`: 会話とその相手、覚え書きとその相手、背景と共通か相手か）を返す。ホストは、Scope の作成や書込みのあとにこれを読み、自分の設定に対応を持つ。SDK が作る Scope の名前の形は、`is_shared_scope_name` で見分ける。この形の名前は、対応のないものも含めて、ほかの用途に使わない。
 - **使用量。** `SharedPersona` でも `llm_usage` と `llm_usage_by_interval` を使える。`SharedPersona::inspect_llm_usage` と `SharedPersona::inspect_llm_usage_by_interval` は、ホストの DB を開かずに、既存の `persona.db` を読み取り専用で集計する。版が 0 でユーザーの表がなければ空の一覧を返す。いずれも原文の片づけを再開しない。
-- **復旧時の操作。** ホストの DB を閉じたまま、既存の `persona.db` を移行せずに使える。`SharedPersona::inspect_scope_bindings(dir)` は登録済みの Scope と用途を読み取り専用で返す。版が 0 でユーザーテーブルがなければ空の一覧を返し、Scope ID の重複は拒む。`SharedPersona::abort_learning_lease(dir, &token)` は、内省・まとめのリースから `token()` で取得したトークンに一致するリースだけを解放し、解放できたときに `true` を返す。
+- **復旧時の操作。** ホストの DB を閉じたまま、既存の `persona.db` を移行せずに使える。[SharedPersona::inspect_seed(dir)](../../crates/psynive-core/src/shared/inspect.rs) は `persona.db` を読み取り専用で開き、取り込んだ Seed を返す。未取り込みなら `Error::SeedMissing` を返す。`SharedPersona::inspect_scope_bindings(dir)` は登録済みの Scope と用途を読み取り専用で返す。版が 0 でユーザーテーブルがなければ空の一覧を返し、Scope ID の重複は拒む。`SharedPersona::abort_learning_lease(dir, &token)` は、内省・まとめのリースから `token()` で取得したトークンに一致するリースだけを解放し、解放できたときに `true` を返す。
 - **版。** 借りた DB の形の `persona.db` の `user_version` は `0x50530005` である。新規作成を除き、この版だけを開く。版が違えば移行せずに `Error::UnsupportedSchema` を返す。単体の入口は、借りた DB の人格の `persona.db` を開かない。逆も同じである。原文の ID が、別の DB を指しているためである。単体の `Persona::delete` と `Persona::reset` も、下見と実行のどちらでも、借りた DB の人格を拒む（`Error::UnsupportedSchema`）。`force` でも拒む。ホストの DB に原文を残したまま、Scope の対応と忘却の控えを失うためである。
 
 | 用途 | 入口 | 動作 |
 |---|---|---|
+| 新しい人格のひな形 | `SharedPersona::seed_template(cancel)` | 中断した本文削除を復旧し、元の Seed と現在の共通の背景を `SeedTemplate` で返す。背景のページ間で同じスナップショットを保証しないため、取得中の書込みはホストが止める |
 | 応答の材料 | `prepare_turn_context`、`prepare_turn_context_with_selection` | 単体と同じ規則で材料を返す。ただし、指定の会話の原文は入れない（下の「応答の材料」）。埋め込みは使わず、背景も会話も語の一致だけで探す |
 | ターンの保存 | `commit_turn(partner, session, utterance, reply, delivery, cancel)` | 発言と応答を 1 組で保存し、痕跡を記す。発言、応答の順に 2 つの `InputId` を返す。人格の文脈を渡せたとホストが確かめたときは `ContextDelivery::Supplied`、渡せなかったときや分からないときは `ContextDelivery::NotSupplied` を渡す |
 | 内省 | `acquire_reflection_lease`、`commit_reflection_attempt` | 実行権を取って材料を作り、生成と確認の結果をまとめて確定する（5.9） |
 | まとめの待機確認 | `consolidation_status(input_limit_bytes, cancel)` | DB に書き込まず、実行権の有無と入力の状態を `ConsolidationStatus` で返す（5.9） |
-| まとめる手順 | `acquire_consolidation_lease`、`commit_consolidation_lease` | 実行権を取って材料を作り、生成の結果を確定する（5.4、5.9） |
+| まとめる手順 | `acquire_consolidation_lease`、`commit_consolidation_attempt`、`commit_consolidation_lease` | 実行権を取得し、生成した試行または手動の結果を確定する（5.4、5.9） |
 | 内省の様子と再開 | `reflection_status`、`clear_reflection_failures` | 実行権、未処理数、止まった理由を読む。指定の相手の失敗回数、必要なバイト数、入力拒否の印を消す |
 | 片づけ | `release_turn_text(partner, learning_enabled, cancel)` | その相手の仮説のうち、期限に達したものを手放す。残す組を SDK が決め、ほかの組の発言と応答の原文を消す。今回新たに片づけた組の数（`usize`）を返す |
 | ターンの照会 | `turn_inputs(partner, utterance_key)`、`turn_of_input(partner, input)` | 相手と、発言の鍵か、発言と応答のどちらかの `InputId` から、保存の済んだ組の 2 つの `InputId` を返す。本文を消したあとも、忘却のあとも返す。該当する組がなければ `None` を返す |
@@ -237,7 +246,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 覚え書きの保存 | `record_note(partner, text, occurred_at, cancel)` | 保存順で、その相手の忘却していない直前の覚え書きと本文が同じなら、書き込まずにその ID を返す。時刻は変えない。同じ文を 2 回、取り下げ、もう一度同じ文の順に渡すと、3 件が残る |
 | 背景の保存 | `record_background`、`record_backgrounds` | 単体と同じ。まとめて保存するときも、時刻と文から同じ重複防止のキーを作るので、途中で止まった保存を同じ入力でやり直すと、保存済みの背景は元の `InputId` を返す |
 | 背景を探す | `search_backgrounds(input, embedding, cancel)` | 共通の背景とその相手の背景から、問いに合う背景を最大 5 件と、問いの埋め込みの結果（`SemanticSearch`）を返す（下の「背景を意味でも探す」） |
-| 記憶を引く | `search_memories`、`find_memories`、`memory_context` | 単体と同じ規則（5.6.1）で、この人格の Scope から読む |
+| 記憶を引く | `search_memories(input, cancel)`、`find_memories`、`memory_context` | この人格の Scope から読む（5.6.1）。`SharedPersona::search_memories` は埋め込み引数を持たず、語の一致だけで探す |
 | 原文を 1 件読む | `get_memory(partner, input_id, cancel)` | `find_memories` と同じ範囲から、指定の相手の発言・応答・覚え書き・背景または共通の背景を `MemoryItem` で返す。該当なし、忘却済み、本文の片づけ済み、ほかの相手や人格だけに見える原文は `None` を返す |
 | 考えと価値観 | `list_beliefs(partner)`、`list_values()` | 単体と同じ。共通と指定の相手の考えを、Seed と棄却済みも含め、状態、支持・反証の集計、置き換えた元の ID とともに返す。価値観は Seed の段階と現在の段階を返す |
 | 変化の履歴 | `list_history(partner, before_version)` | 指定の相手の提案と忘却（`EvolutionEvent`）、人格共通のまとめ（`ConsolidationEvent`）と人の操作（`AdminEvent`）を版の降順に最大 20 件、`HistoryPage` で返す。最初は `None`、続きは `next_before_version` を渡し、その版を含めずに読む |
@@ -247,6 +256,10 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 忘却の後片付け | `finish_forgetting`、`finish_all_forgetting` | 忘却済みの原文を、その相手の Scope から、またはこの人格のすべての Scope から消す |
 | 読む | `seed`、`list_partners`、`list_traces` | 単体と同じ。相手の一覧は、この人格の Scope と登録だけから集める |
 
+- **中断した本文削除の復旧。** [SharedPersona::ready](../../crates/psynive-core/src/shared.rs) は [finish_releases](../../crates/psynive-core/src/shared/release.rs) で削除を完了させる。`open`、`seed`、`seed_template`、`search_backgrounds`、`search_memories`、`reflection_status` などでは、読取りに先立ってこの復旧が走り、DB に書き込むことがある。
+  - `consolidation_status`、`llm_usage`、`llm_usage_by_interval` は本文削除を再開しない。
+  - ホストの DB が不要な `inspect_seed`、`inspect_scope_bindings`、`inspect_llm_usage`、`inspect_llm_usage_by_interval`、`abort_learning_lease` も再開しない。このうち `abort_learning_lease` だけは一致するリースを削除する。
+- **続きの読み方。** `list_belief_evidence` と `list_conversations` のカーソルは各 1,024 バイトまで。[decode_cursor](../../crates/psynive-core/src/shared/read.rs) は所定の JSON オブジェクトだけを読み、配列、未知・重複・欠落した欄、型の不一致、上限超過を `Error::Invalid("cursor")` で拒む。どちらも相手の Scope を照合する。根拠では指定した考えとの一致と考え・痕跡の ID が正であること、会話では `0 < turn_id <= max_turn_id` も確かめる。
 - **応答の材料。** ホストが今の会話を持っているので、指定の会話の発言と応答は、`recent`、`memories`、`said` のどれにも入れない。`recent` はいつも空である。検索の 5 件と、考えに添える 3 件は、外したあとから選ぶ。その会話から生まれた考えの文は返す。指定の会話が未登録でも、登録しない。
   - `prepare_turn_context_with_selection` では、ホストの関数が、人物像、固定の考え、覚え書き、背景、前の会話の候補を見て、`SharedTurnSelection` を 1 回返す。中身は、残す前の会話（`earlier`）、変わりうる考えに使える量（`belief_budget`）、考え 1 件の長さを添える発言も含めて数える関数（`belief_len`）である。どの考えから残すか、例外と経験則を一緒に残すかは、5.6 の文字予算と同じである。固定の Seed の考えは、いつも残し、この量から引かない。長さを聞くときの考えには、効いている例外の関係を付けて渡す。選んだあとで経験則が落ちれば、返す材料ではその関係を外す。この入口では `TurnContextInput.belief_budget` を使わず、指定があれば `Error::Invalid("belief_budget")` を返す。
 - **文脈の受け渡し。** `ConversationTurn` と `BeliefEvidenceItem` の `context_delivery` は、応答のためにホストが人格の文脈を渡せたときは `ContextDelivery::Supplied`、渡せなかったときや確認できなかったときは `ContextDelivery::NotSupplied`。応答の本文が残っていない根拠にも保存時の印を返す。
@@ -260,7 +273,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
   - `learning_enabled` は、呼ぶたびにホストが渡す。真なら、途中まで読んだ組も含めて内省を待つ組をすべて残し、待つ組がある間は内省済みの新しい 20 組も残す。失敗などで内省が止まっていても同じである。偽なら、内省を待たずに片づける。
   - 発言か応答の片方だけを忘却したターンは、どちらの 20 組にも数えない。残った原文は、新しい組が 20 組そろって範囲を外れたら片づける。残った発言が証拠に結ばれているか、内省を待っているときは、上と同じ規則で残す。
   - 本文の片づけだけでは版は進まない。出所、痕跡、残った考えや価値観についての読取りの記録と証拠の結びつき、ターンの行、内省の失敗の記録は残す。内省の処理済みの印を付けず、学びの履歴も増やさない。
-- **片づけの中断。** 先にこの人格の途中の忘却を終える。学びのリースが有効なら `Error::Leased` を返す。期限の切れたリースは回収する。`persona.db` で仮説の削除と版の更新、対象の組に `releasing` を記す処理を 1 トランザクションで確定し、借りた DB から両方の原文を消してから `released` にする。途中で止まったら、次に開くとき、または同じハンドルで次の操作をするときに、読取りや学びに先立って削除と状態の更新を終える。`consolidation_status` は片づけを再開せず、考えと証拠だけで待機状態を調べる。再開した分は新たに片づけた数に含めない。
+- **片づけの中断。** 先にこの人格の途中の忘却を終える。学びのリースが有効なら `Error::Leased` を返す。期限の切れたリースは回収する。`persona.db` で仮説の削除と版の更新、対象の組に `releasing` を記す処理を 1 トランザクションで確定し、借りた DB から両方の原文を消してから `released` にする。途中で止まったら、次に開くとき、または同じハンドルで復旧を伴う操作をするときに、読取りや学びに先立って削除と状態の更新を終える。`consolidation_status` は片づけを再開せず、考えと証拠だけで待機状態を調べる。再開した分は新たに片づけた数に含めない。
 - **ターンの鍵。** 発言と応答には、空でない別々の `dedupe_key` が要る。欠けているか空なら `Error::Invalid("dedupe_key")` を返す。鍵は相手ごとに発言と応答で共用し、原文が消えてもほかのターンには使えない。鍵は忘却のあとも `persona.db` に残るため、発言や応答の内容を含まない不透明な識別子を使う。
   - 同じ組を呼び直すと、本文があるときは元の内容や時刻との一致を確かめる。本文を消した組は、発言と応答の鍵がそれぞれ一致すれば、書き込まずに元の ID を返す。片方でも忘却した組は `Error::Forgotten` を返す。
   - 鍵が片方だけ合う、発言と応答が逆である、別々の組の鍵を合わせる、本文があるのに内容が違うなどの衝突には `Error::Memory(memnive_core::Error::Conflict)` を返す。
@@ -271,7 +284,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
   - DB を前の時点に戻すときは、`persona.db` も 1 組で戻す。
   - 環境を登録するたびに自分の控えを作り直すホストは、人格を開いたあとにも作り直す。
   - ハンドルを捨てれば、SDK は DB への参照を持たない。
-- **背景を意味でも探す。** 借りた DB の形では、SDK は Vector を作らない。ホストが、`scope_bindings` の返す背景の Scope（`ScopePurpose::Background`）に対して、自分の巡回で Vector を作る。会話と覚え書きの Scope は対象にしない。`search_backgrounds` は、背景を許した `Embedding`（`materials.background`）を受け取ったときだけ、語の一致に意味の一致を足す。渡さなければ語の一致だけで探す。近さの下限は、入力、`Embedding`、`memnive-core` の既定の順に決める。問いの Vector をホストのメモリ上のキャッシュに置くかどうかは、入力の `query_vector_cache` で選び、既定では置かない。問いの埋め込みが失敗したとき（時間切れを含む）は、語の一致の結果を返し、`semantic` に失敗を返す。`Cancel` が立つと、検索の全体を `Cancelled` で止める。問いが空白だけのときと、背景の Scope がないときは、何も返さず、埋め込みも呼ばない。この入口は、相手も会話も登録せず、何も書き込まない。応答の材料（`prepare_turn_context`）とは別の呼出しなので、ホストは、語の一致で材料を得たあとに、残りの時間で意味の一致を足せる。
+- **背景を意味でも探す。** 借りた DB の形では、SDK は Vector を作らない。ホストが、`scope_bindings` の返す背景の Scope（`ScopePurpose::Background`）に対して、自分の巡回で Vector を作る。会話と覚え書きの Scope は対象にしない。`search_backgrounds` は、背景を許した `Embedding`（`materials.background`）を受け取ったときだけ、語の一致に意味の一致を足す。渡さなければ語の一致だけで探す。近さの下限は、入力、`Embedding`、`memnive-core` の既定の順に決める。問いの Vector をホストのメモリ上のキャッシュに置くかどうかは、入力の `query_vector_cache` で選び、既定では置かない。問いの埋め込みが失敗したとき（時間切れを含む）は、語の一致の結果を返し、`semantic` に失敗を返す。`Cancel` が立つと、検索の全体を `Cancelled` で止める。問いが空白だけのときと、背景の Scope がないときは、何も返さず、埋め込みも呼ばない。検索自体は相手・会話を登録せず、検索結果も保存しない。ただし、中断した本文削除があれば、検索に先立って `finish_releases` で復旧する。応答の材料（`prepare_turn_context`）とは別の呼出しなので、ホストは、語の一致で材料を得たあとに、残りの時間で意味の一致を足せる。
 - **ないもの。** 背景の知識グラフ、会話と覚え書きの埋め込み、SDK による Vector の作成、人格のフォルダの作成・削除・リセットは、借りた DB の形にはない。単体で育てた人格を移す入口もない。
 - **内省の入力が大きすぎるとき。** 発言を分けても 1 片に必要な大きさを取れなければ（5.9）、その相手の内省を止める。その入力に使った本文を片づけても、必要なバイト数の控えは残る。同じ上限でその相手の内省を再開するには、ホストが内省の失敗の記録を消す必要がある。
 - **残りうるもの。** Scope を作った直後、`persona.db` に記す前に止まると、空の予約名の Scope が DB に残る。SDK は、それを引き取らない。
@@ -511,8 +524,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 1 件の `MemoryItem` は、`input_id`、`source`、`occurred_at`、全文の `text` を持つ。`MemorySource` は保存時に確定した出所だけを表す。相手の発言（`Utterance`）と人格の応答（`Reply`）は、表示名が同じでも `recorded_input.owner` で区別する。覚え書きは `Note`、背景は `Background` に `BeliefScope` で共通か相手かを付ける。時刻は原文に付いたものだけを返し、時刻のない背景は `None` のままにする。
 
-- **`search_memories`** は `SearchMemoriesInput` と任意の `Embedding`、`Cancel` を受け、`SearchMemoriesOutput` を返す。入力には相手、問い、対象、件数（既定 20、1〜100）、任意の類似度の下限を指定する。下限は 5.8.1 による。`memnive-core` の一致の順を保ち、件数までの候補から読めるものと、意味検索の状態 `SemanticSearch` を返す。対象のうち、存在する会話か背景のどちらかで埋め込みを許していれば、検索全体に意味検索を使う。両方の原文に保存済みの Vector があれば、両方が意味で当たりうる。問いの Vector は使い回す。覚え書きは語の一致だけで探す。
-- **`find_memories`** は `FindMemoriesInput` と `Cancel` を受け、`MemoryPage` を返す。相手と対象に加え、任意の語、期間、続きの札を受ける。指定した語をすべて含むものを、新しい順に最大 20 件返す。期間は UTC の Unix ミリ秒で `from` を含み `to` を含まない。時刻のない背景は並びと期間の判定に保存時刻を使う。読めないものを除いて空になったページは、結果があるか続きが尽きるまで進める。`next_cursor` は中身に頼らずそのまま渡す。相手、対象、語、期間が変わると使えない。続きでも Scope を解決し直し、いま読めるかを照合する。
+- **`Psynive::search_memories`** は `SearchMemoriesInput` と任意の `Embedding`、`Cancel` を受け、`SearchMemoriesOutput` を返す。入力には相手、問い、対象、件数（既定 20、1〜100）、任意の類似度の下限を指定する。下限は 5.8.1 による。`memnive-core` の一致の順を保ち、件数までの候補から読めるものと、意味検索の状態 `SemanticSearch` を返す。対象のうち、存在する会話か背景のどちらかで埋め込みを許していれば、検索全体に意味検索を使う。両方の原文に保存済みの Vector があれば、両方が意味で当たりうる。問いの Vector は使い回す。覚え書きは語の一致だけで探す。
+- **`find_memories`** は `FindMemoriesInput` と `Cancel` を受け、`MemoryPage` を返す。相手と対象に加え、任意の語、期間、続きの札を受ける。指定した語をすべて含むものを、新しい順に最大 20 件返す。期間は UTC の Unix ミリ秒で `from` を含み `to` を含まない。時刻のない背景は並びと期間の判定に保存時刻を使う。読めないものを除いて空になったページは、結果があるか続きが尽きるまで進める。`next_cursor` は中身に頼らずそのまま渡す。相手、対象、語、期間が変わると使えない。単体・共有とも、カーソル全体の上限は相手 ID と対象の指定から作るプレフィックスのバイト数に 1,024 バイトを加えた値である。上限超過やプレフィックスの不一致は `Error::Invalid("cursor")` になる。続きでも Scope を解決し直し、いま読めるかを照合する。
 - **`memory_context`** は、相手、起点の `InputId`、前後の件数（それぞれ 0〜50）を受ける。起点を含む同じ会話の原文を会話の順に返す。人格の応答も起点にできる。起点がその相手に渡せる会話の原文でなければ失敗する。前後の窓からも、読めない原文を除く。前後とも 0 なら起点の全文だけを読める。
 
 ### 5.7 覚え書き
@@ -539,7 +552,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 #### 5.8.1 モデルの設定と送信の範囲
 
-`ModelsJson::parse` で `models.json` を読み、`section::<T>` に `Learning` を渡して節を選ぶ。`Persona::learner` もこの読み方を使う。節を選ぶ前に、ファイル全体を JSON として読む。無効な節や選ばない節も含め、どの階層でも同じオブジェクト内に重複するキーがあれば、ファイル全体を読めない。節がないか、`null` か、`enabled: false` なら `None` を返す。選んだ節だけを型に読むので、ほかの節の型の誤りは妨げにならない。4 つの節の型は、型にない欄を受け付けない。有効な節で欄名を書き誤ると、その節のエラーになり、キーを引かず、モデルも呼ばない。読み捨てて既定の接続先に送ることはない。`ModelsJson` と `Persona::learner` は無効な節を型に読まないので、無効な節には古い欄を残せる。`ModelSettings` は serde で読み書きし、無効な節も型に読むので、型にない欄があれば全体を読めない。次の 4 節はどれも省ける。ない節は未設定で、`enabled: false` の節はモデルの値を残したまま無効になる。設定の保存と、どの処理を動かすかはホストが担う。人格の状態に有効・無効を記録しない。
+[ModelsJson::read(dir)](../../crates/psynive-core/src/learning.rs) は人格のフォルダから `models.json` を読み、ファイルがなければ `Ok(None)` を返す。バイト列からは `ModelsJson::parse` で読める。`ModelsJson::is_enabled(job)` は節がないか `null` か `enabled: false` なら偽を返し、設定値の妥当性は検査しない。型を指定して読むには `section::<T>` に `Learning` を渡す。`Persona::learner` もこの読み方を使う。節を選ぶ前に、ファイル全体を JSON として読む。無効な節や選ばない節も含め、どの階層でも同じオブジェクト内に重複するキーがあれば、ファイル全体を読めない。節がないか、`null` か、`enabled: false` なら `None` を返す。選んだ節だけを型に読むので、ほかの節の型の誤りは妨げにならない。4 つの節の型は、型にない欄を受け付けない。有効な節で欄名を書き誤ると、その節のエラーになり、キーを引かず、モデルも呼ばない。読み捨てて既定の接続先に送ることはない。`ModelsJson` と `Persona::learner` は無効な節を型に読まないので、無効な節には古い欄を残せる。`ModelSettings` は serde で読み書きし、無効な節も型に読むので、型にない欄があれば全体を読めない。次の 4 節はどれも省ける。ない節は未設定で、`enabled: false` の節はモデルの値を残したまま無効になる。設定の保存と、どの処理を動かすかはホストが担う。人格の状態に有効・無効を記録しない。
 
 | 節 | 型 | `enabled` 以外の項目 |
 |---|---|---|
@@ -549,13 +562,13 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 各節の `build` に、変数名からキーを引く関数を渡す。キー名は空白だけのものと `=`、NUL を含むものを拒む。キーは空でなく、空白を除く ASCII の表示文字だけを許す。無効ならキーを引かず、呼び手も作らずに `Ok(None)` を返す。有効な節で必要なキーがない、知識のモデル ID が未知、値が範囲外のときはその節のエラーになる。埋め込みのキー名を省くと認証なし、知識で省くと `GenerationModel::default_api_key_env` の名前を使う。
 
-内省とまとめる手順は `HttpReflectionGenerator` を使える。`GeneratorProvider` は `Anthropic`（JSON は `anthropic`、Messages API）と `OpenAi`（`openai`、Chat Completions）である。既定の接続先は各提供元の API で、`base_url` の末尾の `/v1` は省ける。指示文、入力、返答の Schema は手順が作ったものを使い、指定があれば `effort` をそのまま渡す。`Anthropic` には出力の上限（`max_tokens`）として 128,000 を送る。effort が高いと、考える部分だけで小さい上限を使い切るからである。出力の上限がこれより小さい古いモデル（Claude Haiku 4.5 など）では、要求が拒まれる。モデル名で指示や判定を変えない。Core の HTTP クライアントはリダイレクトと自動再試行を無効にし、応答本文が 16 MiB を超えると `InvalidResponse` を返す。HTTP 応答の受信完了と取消しが重なった場合は、受け取った応答を解析し、返答と使用量を保持する。
+内省とまとめる手順は `HttpReflectionGenerator` を使える。`GeneratorProvider` は `Anthropic`（JSON は `anthropic`、Messages API）と `OpenAi`（`openai`、Chat Completions）である。既定の接続先は各提供元の API で、`base_url` の末尾の `/v1` は省ける。指示文、入力、返答の Schema は手順が作ったものを使い、指定があれば `effort` をそのまま渡す。`Anthropic` には出力の上限（`max_tokens`）として 128,000 を送る。effort が高いと、考える部分だけで小さい上限を使い切るからである。出力の上限がこれより小さい古いモデル（Claude Haiku 4.5 など）では、要求が拒まれる。モデル名で指示や判定を変えない。Core の HTTP クライアントはリダイレクトと自動再試行を無効にし、応答本文が 16 MiB を超えると `InvalidResponse` を返す。[HttpReflectionGenerator](../../crates/psynive-core/src/http.rs) は両提供元の 2xx 応答でも、`error` が `null` 以外の値を持つか返答本文が空なら `InvalidResponse` とする。Anthropic の `stop_reason: "refusal"` や、`text` ブロックに空文字列・欠落・文字列以外の値がある場合も同様である。HTTP 応答の受信完了と取消しが重なった場合は、受け取った応答を解析し、返答と使用量を保持する。
 
 **埋め込み。** `HttpEmbedding::as_embedding` で、`HttpEmbedder`、材料の許可（`VectorMaterials`）、1 回の件数、任意の `min_similarity` を合わせた `Embedding` を得る。独自の `Embedder` でも組める。`run_vector_step` は `materials.conversation` が真ならその相手の会話、`materials.background` が真なら共通とその相手の背景を対象にする。**背景の許可には、背景から作った Claim と Entity の送信も含む。** 覚え書きは埋め込まない。対象を替えても古い Vector を自動では消さない。Entity の類似度は `memnive-core` の既定である。検索の類似度の下限は、入力の `min_similarity`、その検索に使う `Embedding` の設定、`memnive-core` の既定（0.78）の順で選ぶ。
 
 `Learner` の `vector` は、有効な `vector_lease` があれば `LearnStep::Leased { kind: ModelCallKind::Vector, expires_at }` を返す。共通の背景を複数の相手から選べるため、相手が違っても同じ人格で埋め込みを同時に始めない。内省・まとめのリースとは独立している。忘却の後片付けをして対象を 1 回分選び、仕事があればリースを取って両 DB を閉じ、埋め込む。期限は取得から `timeout_secs + 660 + 60` 秒後とする。入力を分割して再送するときや提供元に確認するときは、呼出しの直前に同じ長さで期限を更新する。期限と時計のずれの判定は 5.9 と同じである。
 
-確定時にはリースのトークンを照合し、別の実行に引き継がれていたら保存せず `Error::Leased` を返す。完了・失敗・取消しのいずれでも自分のトークンだけを消す。送信の不許可や API 障害では、解放のために `persona.db` だけを開き直し、`VectorReport` を返す。保存が必要な場合は両 DB を開き直し、`in_use` なら同じ結果の確定だけを最大 660 秒間再試行する。待ち切れば `Error::CommitInUse` を返す。選択後に忘却が完了しても、選択済みの原文は外部 API に送られうる。確定時に原文が消えていれば、その Vector は保存しない。Vector の削除や DB の復元で選択が無効になれば、`Stale` として全件の保存を見送り、呼出し回数は報告する。`Psynive::run_vector_step` を直接呼ぶ場合は、有効な埋め込みのリースがあれば `Error::Leased` を返し、なければ両 DB を開いたまま処理する。
+確定時にはリースのトークンを照合し、別の実行に引き継がれていたら保存せず `Error::Leased` を返す。`Learner` は完了・失敗・取消しのいずれでも自分のトークンに限って解放を試み、`in_use` なら最大 5 秒間再試行する。解放できなくても元の結果を返し、残ったリースは期限切れ後の回収に委ねる。送信の不許可や API 障害では、解放のために `persona.db` だけを開き直し、`VectorReport` を返す。保存が必要な場合は両 DB を開き直し、`in_use` なら同じ結果の確定だけを最大 660 秒間再試行する。待ち切れば `Error::CommitInUse` を返す。選択後に忘却が完了しても、選択済みの原文は外部 API に送られうる。確定時に原文が消えていれば、その Vector は保存しない。Vector の削除や DB の復元で選択が無効になれば、`Stale` として全件の保存を見送り、呼出し回数は報告する。`Psynive::run_vector_step` を直接呼ぶ場合も、`Learner` の取得時と同じく、対象を選ぶ前に期限切れの `vector_lease` を回収する。仕事がない場合も回収する。有効なリースがあれば `Error::Leased` を返し、なければ両 DB を開いたまま処理する。
 
 `prepare_turn_context` は会話と背景を別に検索し、許した側だけで意味検索を使う。`search_memories` は 5.6.1 のとおり、まとめて検索する。許した対象がなければ語の一致だけを使う。問いの送信に別の許可はない。**背景だけを許しても、背景を探すとき、問いにした相手の発言が埋め込みの提供元に送られる。**
 
@@ -565,7 +578,9 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `Psynive::run_knowledge_step` は DB を開いたまま、保存した下書きを先に公開するため Contents、Plan、Entity の順に仕事を探し、`memnive-core` の既定の `LlmPolicy` で `run_llm_step` を最大 1 回進める。Entity の同一性の判断には、背景を許した `Embedding` と、その対象の Vector の準備が要る。`KnowledgeReport` は `outcome`（作業なしなら `None`、保存、公開、失敗の印、API エラーなど）、実呼出し数 `calls`、無効な返答の件数 `invalid`、呼出し順のトークン使用量 `usage` を返す。内部の ID は含めない。
 
-`Learner` は同じ順で 1 件を予約し、両 DB を閉じて生成する。HTTP 400・413・422 のときは、入力だけを `memnive` に替えて 1 回確認し、両方の使用量を記録する。確認が成功したらその仕事に失敗の印を付け、`Marked(InputRejected(元の HTTP 状態コード))` を返す。現行の `memnive-core` の公開 API で保存できる印は `INVALID_RESPONSE` である。確認も失敗したら印を付けずに予約を解放し、初回の API エラーを返す。
+`Learner` は同じ順で 1 件を予約し、両 DB を閉じて生成する。[Learner::knowledge_step](../../crates/psynive-core/src/learning.rs) で、送信前に上限を超えた仕事を `Marked(InputTooLarge)` として確定する前に取消しを検知した場合、失敗の印を付けずに予約を解放し、`Cancelled` を返す。
+
+[KnowledgeAttempt::generate](../../crates/psynive-core/src/knowledge.rs) は、HTTP 400・413・422 を受け、取消しがなければ、入力だけを固定文字列 `"memnive"` に替えて 1 回確認し、両方の使用量を記録する。確認が成功したらその仕事に失敗の印を付け、`Marked(InputRejected(元の HTTP 状態コード))` を返す。現行の `memnive-core` の公開 API で保存できる印は `INVALID_RESPONSE` である。確認も失敗したら印を付けずに予約を解放し、初回の API エラーを返す。
 
 `search_knowledge` は `SearchKnowledgeInput`（相手、問い、件数（既定 20、1〜100）、`min_similarity`）、任意の `Embedding`、取消しを受ける。背景を許していれば意味でも検索する。共通とその相手の背景の公開済み Claim だけを検索し、候補ごとに証拠の原文を同じ範囲で読み直す。証拠が空か、1 件でも読めなければ除く。同じ原文の ID は 1 件にまとめる。`KnowledgeItem` は文、Claim の範囲から決める `MemorySource::Background`、証拠の `InputId` の並びを返す。Topic と Entity は返さない。`search_memories` は原文だけを返し、`prepare_turn_context` も知識を自動では加えない。
 
@@ -582,7 +597,9 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 借りた DB の形では、本文を片づけた組を未処理数に含めず、以後の内省の対象にも材料にも証拠の候補にも入れない。`earlier` では、会話と発言の数を限る前に外す。
 
-**指示文と返答のスキーマ。** `crates/psynive-core/prompts/` の `*_instructions.md` と `*_schema.json` を組にして組み込む。内省は `reflection`、通常のまとめは `consolidation`、反証からの例外は `exception`、既存の経験則の例外認定は `recognition` である。後ろの 3 つは同じ `consolidation` のモデル設定を使う（5.4）。
+**指示文と返答のスキーマ。** [prompts](../../crates/psynive-core/prompts/) の `*_instructions.md` と `*_schema.json` を組にして組み込む。内省は `reflection`、通常のまとめは `consolidation`、反証からの例外は `exception`、既存の経験則の例外認定は `recognition` である。後ろの 3 つは同じ `consolidation` のモデル設定を使う（5.4）。
+
+共有 DB の内省では、[SHARED_REFLECTION_INSTRUCTIONS](../../crates/psynive-core/src/reflection.rs) が [reflection_instructions.md](../../crates/psynive-core/prompts/reflection_instructions.md) の `earlier` と `conversation` の説明・話し手の規則を [shared_reflection_speakers.md](../../crates/psynive-core/prompts/shared_reflection_speakers.md) に差し替える。返答のスキーマは単体と共通である。[ReflectionView::render_with_piece](../../crates/psynive-core/src/reflection/render.rs) は `earlier` か `conversation` に `host` の応答があるときだけ、[shared_reflection.md](../../crates/psynive-core/prompts/shared_reflection.md) を入力の `values` の前に挿入する。
 
 **入力の形。** 内省とまとめる手順の入力は、手順ごとの専用の Markdown である。形は `memnive-core` の知識グラフの入力に合わせる。
 
@@ -622,6 +639,8 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 **上限に収まらないとき。** 最後まで減らしても収まらなければ、発言を未処理のまま残し、再開に必要なバイト数を `InputTooLarge { required_bytes }` で返す。許可を問わず、モデルを呼ばず、呼出しの記録も作らない。同じ材料なら、上限をその大きさまで上げれば、読み残しの先頭から再開できる。
 
+内省と統合の材料に含まれる考えの件数が `u32` に収まらない場合、`open_beliefs` は `u32::MAX` とする。
+
 **返答を適用する。** 内省には、次のように指示する。
 
 - 続く考えを文で書く。同じ意味の考えがあれば、そこに証拠を結ぶ。一度きりの出来事やその場だけの頼みは考えにしない。
@@ -641,7 +660,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `llm_usage.result` は生成器が返答を返せば `completed`、エラーを返せば `failed` で、後者だけに `failure_reason` がある。人格への適用結果は `outcome` に別に記す。たとえば出力上限で打ち切られた返答は、API が成功しても適用は失敗する。`ModelCall.call_id` は `row_id`、`called_at` は `started_at` に対応する。
 
-**許可と使用量。** 入力が収まれば、送信ごとに生成器の `provider_id` と `model_id` を検証する。どちらも Unicode スカラー値で 1〜256 文字とし、NUL を含めない。不正な場合は送信せず、`Error::Invalid("provider_id")` または `Error::Invalid("model_id")` を返す。呼出しの直前に `ReflectionGenerator::permit` でホストに許可を問う。`CallRequest` に手順の種類（`ModelCallKind::as_str()` で `reflection` か `consolidation`）、相手、要求を入れる。既定では許す。初回が許されなければ `NotPermitted` を返し、痕跡と失敗回数を変えず、呼出しも記録しない。実際に呼んだ回は、結果と使用量を `ModelCall` に記す。`generate` は `ReflectionReply`（本文、`TokenUsage`、任意の終了理由）か `ApiError` を返す。失敗の種類は `ApiErrorKind` である。使用量の `input_tokens`、`output_tokens`、`cached_input_tokens`、`reasoning_output_tokens` は、不明なものを 0 とせず、なしとする。
+**許可と使用量。** 入力が収まれば、送信ごとに生成器の `provider_id` と `model_id` を検証する。どちらも Unicode スカラー値で 1〜256 文字とし、NUL を含めない。不正な場合は送信せず、`Error::Invalid("provider_id")` または `Error::Invalid("model_id")` を返す。呼出しの直前に `ReflectionGenerator::permit` でホストに許可を問う。`CallRequest` に手順の種類（`ModelCallKind::as_str()` で `reflection` か `consolidation`）、相手、要求を入れる。既定では許す。内省・まとめとも、内部の [LeaseOutcome::generate](../../crates/psynive-core/src/lease.rs) は `permit` の直後にも取消しを確かめる。取消しがあれば許可の結果にかかわらず `Aborted` とし、その回は送信も記録もしない。初回が許されなければ `NotPermitted` を返し、痕跡と失敗回数を変えず、呼出しも記録しない。実際に呼んだ回は、結果と使用量を `ModelCall` に記す。`generate` は `ReflectionReply`（本文、`TokenUsage`、任意の終了理由）か `ApiError` を返す。失敗の種類は `ApiErrorKind` である。使用量の `input_tokens`、`output_tokens`、`cached_input_tokens`、`reasoning_output_tokens` は、不明なものを 0 とせず、なしとする。
 
 **提供元が入力を拒んだかの確認。** 内省の生成が HTTP 400・413・422 で失敗したときだけ、同じ生成器、設定、指示文、応答 Schema のまま、`input` だけを固定文 `psynive` に替える。同じ相手と確認用の要求で改めて `permit` を問い、1 回だけ呼ぶ。まとめる手順では確認しない。
 
@@ -666,9 +685,11 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 - `consolidation_status` は有効なリースがあれば `Leased { kind, expires_at }`、なければ取得時と同じ条件で未回答の入力を調べ、入力なしなら `Idle`、上限以内なら `Pending`、超過なら `InputTooLarge { required_bytes, limit_bytes }` を返す。期限切れのリースは回収しない。確認だけでは予約されず、実行時に改めて取得する。
 - `acquire_reflection_lease` / `acquire_consolidation_lease` は、期限に達したリース（または取得時刻が現在より 5 秒を超えて先のリース）を回収したうえで、有効なリースがあれば `Leased` を返す。なければ材料を作り、`learning_lease` にトークンと有効期限を記して返す。`Idle`、入力上限超過、エラー時はリースを取らない。リースの取得と解放では `state_version` は進まない。
-- `Acquired` で受け取る `ReflectionLease` と `ConsolidationLease` は、DB を閉じても `material()` で材料を、`expires_at()` で期限を読める。
+- `Acquired` で受け取る `ReflectionLease` と `ConsolidationLease` は、DB を閉じても `material()` で材料を、`expires_at()` で期限を読める。リースの `Debug` 表示は期限だけを示し、材料の本文とトークンの値を出さない。`token()` で得た `LearningLeaseToken` の `Debug` 表示も値を伏せる。
 - `ReflectionLease::generate` はリースを受け取り、生成器と残りの呼出し回数に応じて確認まで行う。結果の `ReflectionAttempt` は、材料と実行権の印を自分で持つ。`commit_reflection_attempt` は結果を借りて確定する。DB の一時的な失敗で確定できなければ、モデルを呼び直さずに同じ結果で確定をやり直せる。
-- `ConsolidationLease::generate` はリースを借り、`LeaseOutcome` を返す。`commit_consolidation_lease` にリースへの参照、結果、モデル ID を渡す。送信した回の `LeaseOutcome::Generated` は生成時のモデル ID と計測値を持ち、`response()` で返答やエラーを読める。同じ送信を再確定しても UUID が同じなので使用量は重複しない。手動で作った `Reply` と `Failed` には、確定時に渡されたモデル ID、提供元 `unknown`、確定時刻、所要時間 0 ミリ秒を記す。内省とまとめのリースと結果は、どれも DB のハンドルを持たず、別のスレッドに渡せる（`Send + 'static`）。
+- [`ConsolidationLease::generate(self, generator, cancel) -> ConsolidationAttempt`](../../crates/psynive-core/src/lease.rs) はリースを消費し、材料・実行権と結果を一緒に返す。`ConsolidationAttempt` の `material()` と `outcome()` は材料と結果への参照を返す。`usage()` は未送信なら `None`、送信した回は失敗や使用量不明でも `Some(TokenUsage)` を返す。`Psynive::commit_consolidation_attempt(&attempt)` または `SharedPersona::commit_consolidation_attempt(&attempt)` で借りて確定する。保存時の一時的な失敗には、再送せず同じ試行で確定をやり直せる。送信前の取消しでは、確定時にリースを解放して `Cancelled` を返す。
+- 送信した回の `LeaseOutcome::Generated` は生成時のモデル ID と計測値を持ち、`response()` で返答やエラーを読める。同じ送信を再確定しても UUID が同じなので使用量は重複しない。内省とまとめのリースと結果は、どれも DB のハンドルを持たず、別のスレッドに渡せる（`Send + 'static`）。
+- 手動の `commit_reflection_lease`（単体のみ）と `commit_consolidation_lease`（単体・共有）は、リースへの参照、`&LeaseOutcome`、モデル ID を受け取る。`LeaseOutcome::Generated` を直接渡すと `Error::Invalid("outcome")` を返す。手動の `Reply` と `Failed` には、確定時に渡されたモデル ID、提供元 `unknown`、確定時刻、所要時間 0 ミリ秒を記す。
 - リース経由で生成器の ID が不正だった場合は、送信を省いた結果を確定すると、該当するリースを解放して `Error::Invalid` を返す。内省の確認だけを省いた場合は、送信済みの初回の使用量を残す。手動の `Reply` と `Failed` でもモデル ID に同じ制約がある。不正ならリースを保持したまま `Error::Invalid("model_id")` を返し、ID を修正して再確定できる。
 - 単体の形で、単独の `LeaseOutcome::Failed` を `commit_reflection_lease` に渡しても確認や印の追加は行わない。
 - どの確定の入口でも、実行権のトークンが一致すれば（期限直後でも他者が奪っていなければ）提案の適用、`llm_usage` の記録、必要に応じた失敗回数の更新、リース削除を 1 トランザクションで確定する。返答がある場合（`Generated` の成功または手動の `Reply`）にトークンが一致しなければ、提案を適用せず、`llm_usage` に `'rejected'` と使用量を記して `Rejection::LeaseLost` を返す。`Generated` のエラーと手動の `Failed` は API の失敗として扱い、`NotPermitted`・`Aborted` は呼出しを記さない。どの場合も別のワーカーのリースは消さない。
@@ -683,7 +704,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 借りた DB の形では、本文の片づけのあとも、`turn_inputs` で得た ID で忘却の下見と実行ができる。出所と、残っている考えや価値観の読んだ記録をたどる。期限で仮説を手放すときも、まとめるときに読んだ仮説は残すため、その先の経験則まで忘却が届く。内省で発言を分けて読んでも、原文の ID は 1 つである。読み終える前に忘れた場合も、それまでの片から生まれた考えと証拠の結びつきに届く。すでにない原文は、忘却の後片付けでも削除件数に数えない。
 
-**候補。** `find_forget_candidates` は `ForgetCandidateInput` と `Cancel` を受け、`ForgetCandidates` を返す。指定の相手の会話と覚え書きの Scope を、memnive の `find` でまとめて読む。どちらもなければ最初のページは空で、続きの札があれば `Error::Invalid("cursor")` になる。`words` の語がすべて一致する原文を探す。省けば語で絞らない。期間は UTC の Unix ミリ秒で、`from` を含み、`to` を含まない。どちらの端も省ける。
+**候補。** `find_forget_candidates` は `ForgetCandidateInput` と `Cancel` を受け、`ForgetCandidates` を返す。指定の相手の会話と覚え書きの Scope を、`memnive-core` の `find` でまとめて読む。どちらもなければ最初のページは空で、続きの札があれば `Error::Invalid("cursor")` になる。`words` の語がすべて一致する原文を探す。省けば語で絞らない。期間は UTC の Unix ミリ秒で、`from` を含み、`to` を含まない。どちらの端も省ける。
 
 `items` は `find` が並べる時刻（`at`）の新しい順に `ForgetCandidate` を返す。各候補に原文の ID、種類（`CandidateKind`）、時刻、抜粋、`recorded` がある。会話は `source_tag` が `utterance` なら相手の発言（`Utterance`）、`turn` なら人格の応答（`Reply`）である。出所の記録がない会話の原文も `recorded: false` で返す。覚え書き（`Note`）は常に `recorded: true` である。
 
@@ -868,4 +889,4 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - **版の写しと復元** — 過去の版を指定して、状態を読んだり戻したりする操作。
 - **共通の会話の記憶** — 相手をまたいで、会話の原文を共有する Scope。
 - **場ごとの記憶** — 同じ相手との会話を、作業や場で分けて思い出す仕組み。
-- **外の記憶の取り込み** — `memnive` など外の記憶を、人格の経験や背景として読み込む仕組み。
+- **外の記憶の取り込み** — ホストが別に管理する記憶を、人格の経験や背景として読み込む仕組み。

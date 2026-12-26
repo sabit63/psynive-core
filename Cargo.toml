@@ -14,14 +14,18 @@ repository = "https://github.com/sabit63/psynive-core"
 publish = false
 
 [workspace.dependencies]
-memnive-core = { git = "https://github.com/sabit63/memnive-core", rev = "b714f59b93549e137f6e4af4bb5c05c779b4a4fa" }
+memnive-core = { git = "https://github.com/sabit63/memnive-core", rev = "ead8552c06c0ff76accf6ae2e0dd70fae86c544f" }
 psynive-core = { path = "crates/psynive-core" }
 psynive-ops = { path = "crates/psynive-ops" }
 
 [workspace.lints.rust]
+missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "warn"
 
 [workspace.lints.clippy]
+doc_markdown = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
 all = { level = "warn", priority = -1 }
 dbg_macro = "warn"
 exit = "warn"
@@ -39,6 +43,9 @@ undocumented_unsafe_blocks = "warn"
 unimplemented = "warn"
 uninlined_format_args = "warn"
 unreadable_literal = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
 
 # The bundled SQLite is C code and runs in almost every test.
 [profile.dev.package.libsqlite3-sys]

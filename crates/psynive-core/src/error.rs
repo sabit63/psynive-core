@@ -5,32 +5,53 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Failures opening or using a persona.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
+    /// The underlying memory store rejected or could not complete the operation.
     Memory(memnive_core::Error),
+    /// The persona database could not execute a statement or decode a row.
     Sqlite(rusqlite::Error),
+    /// Structured input or persisted data could not be encoded or decoded.
     Json(serde_json::Error),
+    /// Filesystem access to the persona failed.
     Io(io::Error),
+    /// The named input or setting violates a constraint.
     Invalid(&'static str),
+    /// The database version does not match the requested storage mode.
     UnsupportedSchema {
+        /// Version read from the database.
         found: i32,
+        /// Version required by the caller's storage mode.
         expected: i32,
     },
+    /// No registered partner scope exists for the operation.
     UnknownPartner,
+    /// The input is unknown or does not belong to the requested partner.
     UnknownInput,
+    /// The requested original was marked for forgetting.
     Forgotten,
     /// The current deletion plan differs from the preview.
     ForgetChanged,
+    /// A different immutable seed has already been imported.
     SeedMismatch,
+    /// The requested persona ID has no directory entry.
     PersonaMissing,
+    /// Reset was requested through a symbolic link.
     PersonaSymlink,
+    /// The persona has no imported seed.
     SeedMissing,
+    /// The required `memory.db` is absent or empty.
     MemoryMissing,
+    /// A referenced utterance could not be recovered from its scope.
     UtteranceMissing,
+    /// The prepared request exceeds the generator budget before any call.
     ConsolidationInputTooLarge {
+        /// Size of the prepared request in bytes.
         required_bytes: usize,
+        /// Maximum input size accepted by the generator.
         limit_bytes: u32,
     },
-    ReflectionInputTooLarge,
+    /// Another worker holds the learning reservation.
     Leased,
     /// A model may already have run. Retrying the entire step is unsafe.
     CommitInUse,
@@ -65,9 +86,6 @@ impl fmt::Display for Error {
             Self::CommitInUse => {
                 f.write_str("memory store still in use while committing learning result")
             }
-            Self::ReflectionInputTooLarge => {
-                f.write_str("reflection input exceeds the generator byte limit")
-            }
             Self::ConsolidationInputTooLarge {
                 required_bytes,
                 limit_bytes,
@@ -81,6 +99,11 @@ impl fmt::Display for Error {
 }
 
 impl Error {
+    /// Returns whether the memory operation stopped due to cancellation.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Memory(memnive_core::Error::Cancelled))
+    }
+
     /// Another process has the memory store of this persona open.
     pub fn is_in_use(&self) -> bool {
         matches!(self, Self::Memory(memnive_core::Error::InUse))

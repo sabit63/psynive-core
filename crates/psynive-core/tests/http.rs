@@ -208,3 +208,31 @@ fn usage_provider_matches_the_configured_protocol() {
         );
     }
 }
+
+#[test]
+fn anthropic_requires_nonempty_combined_text_and_rejects_refusal() {
+    let mut refused = response(Provider::Anthropic);
+    refused["stop_reason"] = json!("refusal");
+    let mut empty = response(Provider::Anthropic);
+    empty["content"][0] = json!({"type":"text","text":""});
+    assert_eq!(parse(Provider::Anthropic, 200, &empty).unwrap().text, "ok");
+    empty["content"].as_array_mut().unwrap().truncate(1);
+    for value in [refused, empty] {
+        let error = parse(Provider::Anthropic, 200, &value).unwrap_err();
+        assert_eq!(error.kind, Kind::InvalidResponse);
+        assert_eq!(error.usage.output_tokens, Some(4));
+    }
+}
+
+#[test]
+fn response_size_is_checked_before_appending_the_chunk() {
+    let limit = 16 * 1024 * 1024;
+    let mut bytes = vec![0; limit - 1];
+    append_response(&mut bytes, b"x").unwrap();
+    assert_eq!(bytes.len(), limit);
+    assert_eq!(
+        append_response(&mut bytes, b"y").unwrap_err().kind,
+        Kind::InvalidResponse
+    );
+    assert_eq!(bytes.len(), limit);
+}

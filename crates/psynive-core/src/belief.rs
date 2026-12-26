@@ -15,15 +15,21 @@ pub(crate) fn is_valid_statement(text: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct BeliefId(pub i64);
 
+/// Determines which partners can receive a belief or background.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BeliefScope {
+    /// Eligible for every partner.
     Global,
+    /// Restricted to the named partner.
     Partner(String),
 }
 
+/// Direction of an evidence link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stance {
+    /// The trace reinforces the belief or value.
     Support,
+    /// The trace weighs against the belief or value.
     Counter,
 }
 
@@ -36,48 +42,72 @@ impl Stance {
     }
 }
 
+/// Current standing of a belief based on closure and surviving evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeliefStatus {
+    /// Support has yet to meet the activation criteria.
     Hypothesis,
+    /// Established without sufficient qualifying opposition.
     Active,
+    /// Established but challenged by substantial counterevidence.
     Contested,
+    /// Closed to further evidence.
     Archived,
 }
 
+/// One direct contribution to a belief's evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BeliefTrace {
+    /// Trace supplying the evidence.
     pub trace_id: TraceId,
+    /// Whether the contribution reinforces the statement.
     pub stance: Stance,
+    /// True when this link was part of the creation proposal.
     pub origin: bool,
 }
 
 /// A belief with evidence and status computed at read time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Belief {
+    /// Stable identifier for evidence and relation lookups.
     pub id: BeliefId,
     /// The original target, even while this belief is not active, unless forgotten.
     pub replaces: Option<BeliefId>,
+    /// Wording recorded when the belief was created.
     pub statement: String,
+    /// True for both fixed and revisable seed beliefs.
     pub is_seed: bool,
     /// True only for beliefs imported from [`crate::Seed::revisable_beliefs`].
     pub revisable: bool,
+    /// Audience eligible to receive the statement.
     pub scope: BeliefScope,
+    /// Creation time in Unix milliseconds.
     pub created_at: i64,
+    /// Standing computed for this read.
     pub status: BeliefStatus,
+    /// Contributions grouped by direction.
     pub evidence: BeliefEvidence,
 }
 
+/// Evidence totals used to assess a belief.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BeliefEvidence {
+    /// Contributions in favor of the statement.
     pub support: EvidenceTotals,
+    /// Contributions against the statement.
     pub counter: EvidenceTotals,
 }
 
+/// Strength and diversity of evidence for one stance.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EvidenceTotals {
+    /// Number of contributing traces.
     pub traces: u32,
+    /// Number of distinct contributing sessions.
     pub sessions: u32,
+    /// Hours between the earliest and latest contributions.
     pub span_hours: f64,
+    /// Sum of contributing trace weights.
     pub weight: f64,
 }
 
@@ -425,6 +455,9 @@ impl Psynive {
     }
 
     /// Returns the original sources in ID order, empty for other or unknown beliefs.
+    ///
+    /// # Errors
+    /// Fails if source relations cannot be read.
     pub fn belief_sources(&self, belief_id: BeliefId) -> Result<Vec<BeliefId>> {
         Ok(self
             .db
@@ -434,6 +467,9 @@ impl Psynive {
     }
 
     /// Returns the rule this belief is an exception to, regardless of either belief's status.
+    ///
+    /// # Errors
+    /// Fails if the exception relation cannot be read.
     pub fn belief_exception_of(&self, belief_id: BeliefId) -> Result<Option<BeliefId>> {
         Ok(self
             .db
@@ -446,6 +482,9 @@ impl Psynive {
     }
 
     /// Lists global and partner beliefs in creation order, with seed beliefs first.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner ID or a database error reading beliefs or evidence.
     pub fn list_beliefs(&self, partner_id: &str) -> Result<Vec<Belief>> {
         Ok(self.read_beliefs(Some(partner_id), false)?.beliefs)
     }
@@ -637,7 +676,10 @@ impl Psynive {
         Ok(summaries)
     }
 
-    /// Lists links across partners in trace time order, or None for an unknown belief.
+    /// Lists links across partners in trace time order, or `None` for an unknown belief.
+    ///
+    /// # Errors
+    /// Fails if the belief or its trace links cannot be read.
     pub fn list_belief_traces(&self, belief_id: BeliefId) -> Result<Option<Vec<BeliefTrace>>> {
         if !self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM belief WHERE belief_id = ?)",

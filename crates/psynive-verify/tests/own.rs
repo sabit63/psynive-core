@@ -585,6 +585,11 @@ fn resumes_saved_base_in_personas_without_the_parent_probe() {
     run(&opts, &fake, &Credentials::default()).unwrap();
     let extra = read_json(opts.out.join("extra/learn.json"));
     assert_eq!(extra["parent"], metadata["parent"]);
+    let record = read_json(opts.out.join("learn.json"));
+    assert_eq!(
+        record["settings"]["base_run_id"],
+        metadata["parent"]["run_id"]
+    );
     assert_eq!(extra["beliefs"][2]["links"].as_array().unwrap().len(), 3);
     assert!(fake.inputs.borrow().is_empty());
     assert_eq!(read_json(base.join("base.json")), metadata);

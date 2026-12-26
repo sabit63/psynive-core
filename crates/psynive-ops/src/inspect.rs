@@ -435,6 +435,7 @@ fn evolution_lines(lines: &mut Vec<String>, version: u64, event: &EvolutionEvent
             ));
             lines.extend(changes.iter().map(change));
         }
+        _ => lines.push(format!("{head} unknown event partner={partner}")),
     }
 }
 
@@ -462,6 +463,7 @@ fn change(change: &Change) -> String {
             format!("  linked value {value_id} links={}", link_list(links))
         }
         Change::BeliefArchived { belief_id } => format!("  archived belief {}", belief_id.0),
+        _ => "  unknown change".into(),
     }
 }
 

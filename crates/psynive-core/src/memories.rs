@@ -9,12 +9,16 @@ use rusqlite::{OptionalExtension, params_from_iter};
 use std::collections::{HashMap, HashSet};
 
 const INPUT_BATCH_SIZE: usize = 500;
+pub(crate) const MAX_CURSOR_BYTES: usize = 1024;
 
 /// Materials to include. All three are enabled by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryTargets {
+    /// Include utterances and replies.
     pub conversation: bool,
+    /// Include notes saved for this partner.
     pub notes: bool,
+    /// Include partner-specific and global background.
     pub background: bool,
 }
 
@@ -37,11 +41,17 @@ impl Default for MemoryTargets {
 }
 
 /// Provenance recorded when the original was saved.
+/// Treat unknown variants as private.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MemorySource {
+    /// An original from the partner.
     Utterance,
+    /// A saved response to the partner.
     Reply,
+    /// A host-authored partner note.
     Note,
+    /// A background document with the indicated audience.
     Background(BeliefScope),
 }
 
@@ -73,12 +83,16 @@ impl ConversationSources {
     }
 }
 
+/// Readable original and its provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryItem {
+    /// Store identifier for retrieving this original again.
     pub input_id: InputId,
+    /// Role or document scope of the original.
     pub source: MemorySource,
     /// Original UTC Unix milliseconds, absent for undated background.
     pub occurred_at: Option<i64>,
+    /// Complete body as stored.
     pub text: String,
 }
 
@@ -93,36 +107,51 @@ impl MemoryItem {
     }
 }
 
+/// Ranked search over a partner's selected sources.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchMemoriesInput {
+    /// Partner whose accessible scopes are searched.
     pub partner_id: String,
+    /// Text used to rank matching originals.
     pub query: String,
+    /// Sources to include in the search.
     pub targets: MemoryTargets,
     /// 1 to 100, default 20.
     pub limit: Option<u32>,
+    /// Optional minimum similarity for semantic matches.
     pub min_similarity: Option<f64>,
 }
 
+/// Ranked originals with the status of semantic retrieval.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchMemoriesOutput {
+    /// Readable matches in ranking order.
     pub items: Vec<MemoryItem>,
+    /// Whether semantic retrieval contributed or failed.
     pub semantic: SemanticSearch,
 }
 
+/// Filters and continuation for browsing originals by time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FindMemoriesInput {
+    /// Partner whose accessible scopes are searched.
     pub partner_id: String,
+    /// Sources to include in the search.
     pub targets: MemoryTargets,
+    /// Require all supplied words, or omit to browse without a text filter.
     pub words: Option<String>,
     /// Inclusive start in UTC Unix milliseconds.
     pub from: Option<i64>,
     /// Exclusive end in UTC Unix milliseconds.
     pub to: Option<i64>,
+    /// Continuation from the previous page with identical filters.
     pub cursor: Option<String>,
 }
 
+/// One page of readable originals in reverse chronological order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemoryPage {
+    /// Up to twenty matching originals.
     pub items: Vec<MemoryItem>,
     /// Opaque continuation for the same partner and filters.
     pub next_cursor: Option<String>,
@@ -302,6 +331,10 @@ impl Psynive {
     }
 
     /// Reads full originals in match order. Only conversations and background have vectors.
+    ///
+    /// # Errors
+    /// Fails for invalid search parameters, cancellation or an error reading scopes or
+    /// originals.
     pub fn search_memories(
         &self,
         input: &SearchMemoriesInput,
@@ -379,6 +412,9 @@ impl Psynive {
     }
 
     /// Reads up to 20 originals, newest first, skipping unreadable pages.
+    ///
+    /// # Errors
+    /// Fails for invalid filters, a mismatched cursor, cancellation or a store read error.
     pub fn find_memories(&self, input: &FindMemoriesInput, cancel: &Cancel) -> Result<MemoryPage> {
         let partner = &input.partner_id;
         let targets = input.targets;
@@ -392,6 +428,9 @@ impl Psynive {
             .cursor
             .as_deref()
             .map(|c| {
+                if c.len() > prefix.len().saturating_add(MAX_CURSOR_BYTES) {
+                    return Err(Error::Invalid("cursor"));
+                }
                 c.strip_prefix(&prefix)
                     .map(str::to_owned)
                     .ok_or(Error::Invalid("cursor"))
@@ -427,6 +466,10 @@ impl Psynive {
     }
 
     /// Reads the anchor and up to 50 originals on each side in conversation order.
+    ///
+    /// # Errors
+    /// Fails for invalid bounds or partner, an unavailable anchor, cancellation or store
+    /// errors.
     pub fn memory_context(
         &self,
         partner: &str,

@@ -247,6 +247,16 @@ fn cursor_binds_filters_even_for_shared_background_only() {
         originals[3..23].iter().rev().copied().collect::<Vec<_>>()
     );
     input.cursor = Some(page.next_cursor.unwrap());
+    let mut oversized = input.clone();
+    oversized
+        .cursor
+        .as_mut()
+        .unwrap()
+        .push_str(&"x".repeat(1025));
+    assert!(matches!(
+        sdk.find_memories(&oversized, &c),
+        Err(Error::Invalid("cursor"))
+    ));
     for changed in [
         FindMemoriesInput {
             partner_id: "bob".into(),

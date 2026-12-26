@@ -122,27 +122,31 @@
 
 事前に決めた線で経験則の効き目を確かめたのは、拮抗した 1 場面と、手で置いた例外の 2 場面だけで、どれも各 5 件である。再現性と、別の方に強く寄る場面での効き目は分からない。文字予算で落とす影響、覚え書きと添えた発言の使われ方は未測定である。
 
-基準は、API で直接呼ぶ `claude-haiku-5-5` で、Core の手順は effort high、応答は effort medium、出力の上限は 128,000（指示文の調整前は xhigh）。調整前の台本 14 本の確かめと、まとめる手順の medium の行は、Core の手順も medium で流した。`gpt-6-luna` は OpenAI API 直接と明記した場合を除き Codex の CLI 経由で、CLI では Codex と使う人の全体の指示が入るので、素の API と数を比べない。
+基準は、API で直接呼ぶ `claude-haiku-5-5` で、Core の手順は effort high、応答は effort medium、出力の上限は 128,000（指示文の調整前は xhigh）。調整前の台本 14 本の確かめと、まとめる手順の medium の行は、Core の手順も medium で流した。`gpt-6-luna` は OpenAI API 直接と明記した場合を除き Codex の CLI 経由で、当時の CLI では Codex と使う人の全体の指示が入ったので、素の API と数を比べない。
 
-指示文の調整後、まとめと例外の線（6 回中 4 回以上、退けられた返答 3% 以下）、認める問い、見込みの決まった台本 14 本を通ったため、high に切り替えた（3）。測定者は API の実行前に確認呼出しを含めた回数の見込みを示す。従来の Codex CLI 経由の `gpt-6-luna` は effort medium で、約 1 万トークンの指示文が加わる。モデルや経路が違うときは結果を別の列にし、比較には同じ台本を両条件で流す。内省の使用量は確認を別の行にして合計し、元の応答のモデルと確認のモデルを区別する。
+指示文の調整後、まとめと例外の線（6 回中 4 回以上、退けられた返答 3% 以下）、認める問い、見込みの決まった台本 14 本を通ったため、high に切り替えた（3）。測定者は API の実行前に確認呼出しを含めた回数の見込みを示す。従来の Codex CLI 経由の `gpt-6-luna` は effort medium で、約 1 万トークンの指示文が加わった。モデルや経路が違うときは結果を別の列にし、比較には同じ台本を両条件で流す。内省の使用量は確認を別の行にして合計し、元の応答のモデルと確認のモデルを区別する。
 
 ### 現在の測定用 CLI
 
-[台本](../../crates/psynive-verify/scripts/)は 01〜55 の 55 本である。`seed.json` と `value-learn/seed.json` は人格の入力である。上の 14 本は測定で選んだ組である。基準の設定で台本 01 を流す例を示す。
+[台本](../../crates/psynive-verify/scripts/)は 01〜55 の 55 本である。`seed.json` と `value-learn/seed.json` は人格の入力である。上の 14 本は測定で選んだ組である。次の例は基準の設定で台本 01 を外部 API に送り、課金が発生し得る。出力先は検証専用にする。
 
 ```sh
 cargo run -p psynive-verify -- run \
-  --seed crates/psynive-verify/scripts/seed.json --out runs/preference \
+  --seed crates/psynive-verify/scripts/seed.json --out reports/preference \
   --model claude-haiku-5-5 --reflection-effort high \
   crates/psynive-verify/scripts/01-preference.json
 ```
 
-- `run` には `--seed`、`--out` と台本 1 本以上が要る。出力先には専用のフォルダを使う。同名の台本の作業用人格（`work/personas/<台本名>`）は作り直す。台本ごとに Markdown と JSON、全体に `summary.md` を書く。内省の `InputRejected`、または内省かまとめで `Failed`・`Invalid`・`Rejected` が同じ手順で 3 回続いた場合は、その台本の処理を止め、理由を `stopped` に残す。
-- `--provider` は `anthropic`（既定）、`openai`、`codex`、`claude-code`。後ろの 2 つはそれぞれ `codex`、`claude` を起動する。`anthropic` だけが `--no-fallbacks` を受け付け、`--model` を省ける（既定は `claude-opus-5-5`）。`--effort` は既定で `medium`、`--answers` は 1〜10 で既定は 1 である。
-- API 直接の場合、`anthropic` は `ANTHROPIC_API_KEY`、なければ `ANTHROPIC_AUTH_TOKEN`、`openai` は `OPENAI_API_KEY` を使う。接続先はそれぞれ `ANTHROPIC_BASE_URL`、`OPENAI_BASE_URL` で変更できる。制限時間は 1 回 600 秒で、時間切れ、接続失敗、HTTP 429・5xx に限り、2 秒、5 秒の順で待って最大 2 回再試行する。
-- `run` の内省とまとめには `--reflection-model`（既定は応答と同じモデル）と `--reflection-effort`（応答とは独立に既定は `medium`）を使う。入力上限はどちらも 262,144 バイトである。`--label` の既定は `default`。`--consolidate` で最後の問いの前にまとめ、`--judge-first` で判断を応答から分ける。`--keep-base` で最後の問いの前の状態を `work/<台本名>.base` に残せる。写しから始める `--base <フォルダ>` とは併用できない。
+- `run` には `--seed`、`--out` と台本 1 本以上が要る。出力先の `work/personas/<台本名>` にある同名の作業用人格は作り直す。台本名の重複（大文字・小文字の違いを含む）と予約名 `summary` は拒む。
+- [check_outputs](../../crates/psynive-verify/src/main.rs) は、`<script>.md`、`<script>.json`、追加記録用の `extra/<script>.json`、`summary.md` の全出力先を実行前に検査する。Seed・台本・`--base` の入力ファイルとの衝突、出力同士の衝突、通常ファイル以外の既存の出力先を拒む。Unix ではハードリンクも同一ファイルとして扱う。出力フォルダ、`extra`、各出力ファイルのシンボリックリンクは拒み、書込み直前にも親とファイルを再検査する。衝突しない既存のレポートは上書きする。`work`、`work/personas`、各作業用人格へのシンボリックリンクも拒む。
+- 内省の `InputRejected`・`InputTooLarge`、または内省かまとめで `Failed`・`Invalid`・`Rejected` が同じ手順で計 3 回連続した場合は、その台本を止め、理由を `stopped` に残す。最後の問いで応答が欠けた場合も理由を残す。ほかの台本とレポート生成が正常に終われば、途中停止があってもコマンドの終了コードは 0 になり得る。各台本の JSON の `stopped` も確認する。
+- `--provider` は `anthropic`（既定）、`openai`、`codex`、`claude-code`。後ろの 2 つはそれぞれ `codex`、`claude` を起動する。現行の `codex` プロバイダの [arguments](../../crates/psynive-verify/src/codex.rs) は `codex exec` に `--ignore-user-config` を渡す。上記の過去の CLI 測定とは条件を分けて扱う。`anthropic` だけが `--no-fallbacks` を受け付け、`--model` を省ける（既定は `claude-opus-5-5`）。`--effort` は既定で `medium`、`--answers` は 1〜10 で既定は 1 である。
+- API 直接の場合、`anthropic` は `ANTHROPIC_API_KEY`、なければ `ANTHROPIC_AUTH_TOKEN`、`openai` は `OPENAI_API_KEY` を使う。接続先はそれぞれ `ANTHROPIC_BASE_URL`、`OPENAI_BASE_URL` で変更できる。制限時間は 1 回 600 秒で、時間切れ、接続失敗、HTTP 429・5xx に限り、2 秒、5 秒の順で待って最大 2 回再試行する。HTTP の応答本文と CLI の応答出力は [read_response](../../crates/psynive-verify/src/main.rs) で各 16 MiB を上限に読み、超過時はエラーとする。
+- `run` の内省とまとめには `--reflection-model`（既定は応答と同じモデル）と `--reflection-effort`（応答とは独立に既定は `medium`）を使う。入力上限はどちらも 262,144 バイトである。`--label` の既定は `default`。`--consolidate` で最後の問いの前にまとめ、`--judge-first` で判断を応答から分ける。`--keep-base` で最後の問いの前の状態を `work/<台本名>.base` に残せる。写しから始める `--base <フォルダ>` とは併用できない。`--keep-base` は既存の写しを上書きしない。`--base` では `base.json` の `seed_hash` が指定した Seed ファイルのバイト列から求めたハッシュと一致する必要がある。写しを作るときと、写しから始めるときには、対象の相手に未処理の痕跡があれば失敗する。
 - 最後の問いでは、状態と検索結果の有無を組み合わせる。状態なしでも文脈に残った Seed の考え、現在の価値観の段階、前の会話は渡す。状態ありでは Seed 以外の考えと、考えに添えた発言も渡す。システム文が同じ条件はまとめ、異なる文ごとに `--answers` 回ずつ応答を作る。文字予算と埋め込みは使わない。
-- `generate --cases <cases.json> --out <out.json>` は `id`、`system`、`messages` を持つ入力の配列から応答を作る。出力ファイルは新規に限る。提供元と応答の指定は `run` と共通である。`blind --out <採点用フォルダ> --keys <対応表のフォルダ> <実行結果のフォルダ>...` で採点用の材料と対応表を分け、`tally --key <key.json> <採点ファイル>` で集計する。
+- `generate --cases <cases.json> --out <out.json>` は `id`、`system`、`messages` を持つ入力の配列から応答を作る。提供元と応答の指定は `run` と共通で、出力は新規ファイルに限る。応答生成に失敗したら、失敗したケースまでの入力と取得済みの応答を保存し、`stopped` に停止理由を書き出して終了コード 1 を返す。
+- `blind --out <採点用フォルダ> --keys <対応表のフォルダ> <実行結果のフォルダ>...` は、指定フォルダ直下の JSON を読み、`judge` が空の台本を採点から除く。停止した実行でも得られた応答は含め、採点の組に応答が 1 つもなければ失敗する。同じ台本・同じ `label` では設定の一致を求める。`--base` の有無や写しの元の実行 ID（`base_run_id`）が異なると開始状態が違うため拒む。採点用と対応表のフォルダは同一・入れ子にできず、どちらの出力も既存ファイルやリンクを上書きしない。
+- `tally --key <key.json> <採点ファイル>` は、まず [validate_key](../../crates/psynive-verify/src/measure.rs) で対応表の種別・版、実行 ID、採点対象の整合性を検査する。採点ファイルは、空行を除いた先頭行が `id: <対応表の識別子>` と一致し、以降の各行が `<応答番号> <選択肢の記号>` の 2 項目だけであることを確かめる。行頭・行末の余白、番号の重複・欠落・範囲外、未知の記号を拒む。
 
 ### 判断モデル Jev の検討
 

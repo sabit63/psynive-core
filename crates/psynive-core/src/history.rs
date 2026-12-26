@@ -2,25 +2,41 @@ use crate::{BeliefId, Error, Link, ProposalId, ProposedScope, Psynive, Result, S
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
+/// One committed review or forgetting operation in version order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvolutionEvent {
+    /// Persona version resulting from this operation.
     pub state_version: u64,
+    /// Partner whose experience was processed.
     pub partner_id: String,
+    /// Event time in Unix milliseconds.
     pub created_at: i64,
+    /// Recorded changes or removal counts.
     pub kind: EventKind,
 }
 
+/// Audit payload for a partner's change in state.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EventKind {
+    /// A review was accepted, possibly without new beliefs.
     Proposal {
+        /// Idempotency identifier of the applied proposal.
         proposal_id: ProposalId,
+        /// Traces marked reviewed by this proposal.
         reviewed_trace_ids: Vec<TraceId>,
+        /// Changes in application order.
         changes: Vec<Change>,
     },
+    /// Originals and dependent state were selected for removal.
     Forget {
+        /// Number of original inputs selected.
         inputs: u64,
+        /// Number of traces removed.
         traces: u64,
+        /// Number of beliefs removed, including dependents.
         beliefs: u64,
+        /// Number of evidence links removed.
         links: u64,
     },
 }
@@ -34,24 +50,39 @@ pub(crate) struct ForgetCounts {
     pub links: u64,
 }
 
+/// Historical effect of one operation in an accepted proposal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum Change {
+    /// A new statement entered the belief store.
     BeliefCreated {
+        /// Identifier assigned at creation.
         belief_id: BeliefId,
+        /// Audience relative to the event's partner.
         scope: ProposedScope,
+        /// Earlier belief targeted for replacement, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replaces: Option<BeliefId>,
+        /// Evidence recorded at creation.
         links: Vec<Link>,
     },
+    /// Additional evidence was attached to an existing statement.
     BeliefLinked {
+        /// Belief receiving the new evidence.
         belief_id: BeliefId,
+        /// Contributions added by this operation.
         links: Vec<Link>,
     },
+    /// A value received evidence from this review.
     ValueLinked {
+        /// Seed identifier of the affected value.
         value_id: String,
+        /// Contributions added by this operation.
         links: Vec<Link>,
     },
+    /// A partner belief was closed.
     BeliefArchived {
+        /// Identifier of the archived statement.
         belief_id: BeliefId,
     },
 }
@@ -71,6 +102,9 @@ pub(crate) fn version(value: i64) -> Result<u64> {
 
 impl Psynive {
     /// Returns the current version, or [`Error::SeedMissing`] before seed import.
+    ///
+    /// # Errors
+    /// Fails for a missing seed, unreadable row or invalid stored version.
     pub fn state_version(&self) -> Result<u64> {
         let value = self
             .db
@@ -92,6 +126,9 @@ impl Psynive {
     }
 
     /// Counts proposal and forget events without loading their contents.
+    ///
+    /// # Errors
+    /// Fails if the count cannot be read or represented as a platform size.
     pub fn evolution_event_count(&self) -> Result<usize> {
         let count: i64 = self
             .db
@@ -100,6 +137,9 @@ impl Psynive {
     }
 
     /// Returns proposal and forget events in application order.
+    ///
+    /// # Errors
+    /// Fails if event rows cannot be read or their payloads cannot be decoded.
     pub fn list_evolution_events(&self) -> Result<Vec<EvolutionEvent>> {
         let mut stmt = self.db.prepare(
             "SELECT proposal_id, state_version, partner_id, created_at, reviewed_json, changes_json, forget_json

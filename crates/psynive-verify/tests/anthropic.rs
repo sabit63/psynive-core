@@ -85,10 +85,18 @@ fn parses_text_model_and_usage() {
 }
 
 #[test]
+fn empty_text_blocks_do_not_discard_other_text() {
+    let body = br#"{"content":[{"type":"text","text":"partial"},{"type":"text","text":""}]}"#;
+    assert_eq!(parse(200, body).result.unwrap().text, "partial");
+}
+
+#[test]
 fn errors_keep_usage_and_map_status_codes() {
     for body in [
         "bad",
         r#"{"content":[]}"#,
+        r#"{"content":[{"type":"text","text":""}]}"#,
+        r#"{"content":[{"type":"text","text":"ok"}],"error":{"message":"failed"}}"#,
         r#"{"content":[{"type":"thinking"}]}"#,
     ] {
         assert_eq!(

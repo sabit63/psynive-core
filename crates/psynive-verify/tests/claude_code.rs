@@ -78,7 +78,7 @@ fn passes_only_subscription_and_shell_environment() {
         "CLAUDE_CONFIG_DIR",
         "CLAUDE_CODE_OAUTH_TOKEN",
     ]
-    .map(|key| (key.to_owned(), format!("value-{key}")));
+    .map(|key| (OsString::from(key), OsString::from(format!("value-{key}"))));
     let blocked = [
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_BASE_URL",
@@ -88,7 +88,7 @@ fn passes_only_subscription_and_shell_environment() {
         "CLAUDE_EFFORT",
         "OTHER",
     ]
-    .map(|key| (key.to_owned(), "blocked".to_owned()));
+    .map(|key| (OsString::from(key), OsString::from("blocked")));
     assert_eq!(
         child_env(allowed.clone().into_iter().chain(blocked)),
         allowed
@@ -214,4 +214,22 @@ fn rejects_invalid_input_before_spawn_and_maps_nonzero_exit_to_connection() {
     );
     assert!(tmp.path().join("fake.called").exists());
     assert_eq!(cli.version(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_arguments_and_environment_do_not_panic() {
+    use std::os::unix::ffi::OsStringExt;
+    let invalid = OsString::from_vec(vec![0xff]);
+    assert_eq!(
+        crate::execute_os([invalid.clone()].into_iter())
+            .unwrap_err()
+            .to_string(),
+        "Command arguments must be valid UTF-8."
+    );
+    let home = (OsString::from("HOME"), invalid.clone());
+    assert_eq!(
+        child_env([home.clone(), (invalid, "blocked".into())]),
+        [home]
+    );
 }

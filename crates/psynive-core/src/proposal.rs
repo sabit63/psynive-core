@@ -6,46 +6,66 @@ use std::{
     fmt,
 };
 
+/// Evidence to attach to a belief or value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
+    /// Trace of the partner's original utterance.
     pub trace_id: TraceId,
+    /// Direction of the contribution.
     #[serde(with = "crate::history::StoredStance")]
     pub stance: Stance,
 }
 
+/// Intended audience relative to the partner under review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProposedScope {
+    /// Propose a belief across partners.
     Global,
+    /// Restrict the belief to the partner under review.
     Partner,
 }
 
+/// One ordered change in a review proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Operation {
+    /// Introduce a statement with initial evidence.
     CreateBelief {
+        /// Audience of the new statement.
         scope: ProposedScope,
+        /// Single line of 1 to 500 characters after trimming.
         statement: String,
         /// An open, non-seed belief belonging to the same partner.
         replaces: Option<BeliefId>,
+        /// Initial evidence, including at least one supporting trace.
         links: Vec<Link>,
     },
     /// Evidence for a partner belief must belong to that belief's partner.
     LinkBelief {
+        /// Open belief to receive evidence.
         belief_id: BeliefId,
+        /// Additional evidence distinct from existing links.
         links: Vec<Link>,
     },
+    /// Attach reviewed traces to a revisable value.
     LinkValue {
+        /// Identifier from the seed.
         value_id: String,
+        /// Contributions drawn from this review.
         links: Vec<Link>,
     },
+    /// Close an unestablished partner belief.
     ArchiveBelief {
+        /// Target to exclude from future context and linking.
         belief_id: BeliefId,
     },
 }
 
+/// Identifier shared by retries of one logical proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProposalId(pub uuid::Uuid);
 
 impl ProposalId {
+    /// Generates a fresh random identifier for a new proposal.
     pub fn new() -> Self {
         Self(uuid::Uuid::new_v4())
     }
@@ -69,47 +89,86 @@ pub struct Proposal {
     /// Conversation inputs read while assembling the proposal. Forgetting one removes the
     /// beliefs this proposal created and the evidence it linked to beliefs and values.
     pub read_inputs: Vec<InputId>,
+    /// Changes to validate and apply in order.
     pub operations: Vec<Operation>,
 }
 
+/// Decision returned for an attempted proposal, including retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyOutcome {
+    /// The proposal was committed or its earlier result was recovered.
     Applied {
         /// IDs created at application time. They may no longer exist and are never reused.
         created: Vec<BeliefId>,
     },
+    /// The proposal was declined without applying its changes.
     Rejected(Rejection),
 }
 
+/// Reason a learning result could not be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Rejection {
+    /// The learning reservation is no longer valid.
     LeaseLost,
-    StaleVersion { expected: u64, actual: u64 },
+    /// The stored state changed during preparation.
+    StaleVersion {
+        /// Version used for preparation.
+        expected: u64,
+        /// Version found when committing.
+        actual: u64,
+    },
+    /// No traces were selected for review.
     EmptyReview,
+    /// A trace appears twice in the review list.
     DuplicateReviewTrace,
+    /// A referenced trace is absent.
     MissingTrace,
+    /// A selected trace has already been processed.
     AlreadyReviewed,
+    /// The review spans multiple partners.
     MixedPartners,
+    /// The trimmed statement is empty, exceeds 500 characters or spans lines.
     InvalidStatement,
+    /// A new belief lacks a supporting trace.
     MissingSupport,
+    /// A trace would be linked twice to the same target.
     DuplicateLink,
+    /// A belief or trace belongs to another partner.
     WrongPartner,
+    /// The seed contains no such value.
     MissingValue,
+    /// The value cannot accept evidence.
     HardBoundary,
+    /// Value evidence was not selected for review.
     TraceOutsideReview,
+    /// A referenced belief is absent.
     MissingBelief,
+    /// The target belief no longer accepts evidence.
     ClosedBelief,
+    /// A seed belief cannot be replaced.
     ReplacesSeed,
+    /// Replacement requires two beliefs belonging to the same partner.
     ReplacesOutOfScope,
+    /// Seed beliefs cannot be archived.
     SeedBelief,
+    /// Established beliefs cannot be archived by review.
     EstablishedBelief,
+    /// Global beliefs cannot be archived by review.
     GlobalBelief,
+    /// Evidence does not meet the required backing threshold.
     InsufficientBacking,
+    /// An evidence operation supplied no links.
     EmptyLinks,
+    /// A trace has lost its original utterance.
     MissingUtterance,
+    /// An input listed as read is unavailable in this partner's conversation.
     MissingReadInput,
+    /// The prepared material changed or is no longer pending.
     StaleMaterial,
 }
+
+impl std::error::Error for Rejection {}
 
 impl fmt::Display for Rejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

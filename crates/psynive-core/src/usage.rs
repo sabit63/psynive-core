@@ -8,12 +8,16 @@ use uuid::Uuid;
 
 /// The learning step that sent a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum LlmUsageStage {
+    /// Includes primary reviews and short provider checks.
     Reflection,
+    /// Includes merges and exception decisions.
     Consolidation,
 }
 
 impl LlmUsageStage {
+    /// Returns the stage label stored with each usage record.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Reflection => "reflection",
@@ -25,16 +29,25 @@ impl LlmUsageStage {
 /// Totals for one stage, model, API result and delivery mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LlmUsageSummary {
+    /// Whether the requests used batch delivery.
     pub batch: bool,
+    /// Learning stage shared by all calls in this group.
     pub stage: LlmUsageStage,
+    /// Model identifier used to group the calls.
     pub model_id: String,
     /// Whether the API returned a reply, independent of persona changes.
     pub completed: bool,
+    /// Requests recorded in the group.
     pub calls: u64,
+    /// Sum of request durations in milliseconds.
     pub duration_ms: u64,
+    /// Total reported input tokens.
     pub input_tokens: u64,
+    /// Total reported output tokens.
     pub output_tokens: u64,
+    /// Total reported input tokens served from cache.
     pub cached_input_tokens: u64,
+    /// Total reported output tokens used for reasoning.
     pub reasoning_output_tokens: u64,
 }
 
@@ -43,6 +56,7 @@ pub struct LlmUsageSummary {
 pub struct LlmUsageInterval {
     /// Zero-based index of the starting bound.
     pub interval: usize,
+    /// Group totals restricted to this interval.
     pub summary: LlmUsageSummary,
 }
 
@@ -54,7 +68,7 @@ pub(crate) fn failure_reason(kind: ApiErrorKind) -> &'static str {
         ApiErrorKind::InvalidResponse => "INVALID_RESPONSE",
         ApiErrorKind::HttpStatus(404) => "MODEL_UNAVAILABLE",
         ApiErrorKind::HttpStatus(_) => "HTTP_ERROR",
-        ApiErrorKind::InputLimitMismatch | ApiErrorKind::Cancelled => "UNKNOWN",
+        _ => "UNKNOWN",
     }
 }
 
@@ -141,10 +155,10 @@ impl Psynive {
     }
 
     /// Groups calls by consecutive UTC millisecond intervals `[bounds[i], bounds[i+1])`.
-    /// Omits empty intervals and uses [Self::llm_usage] order within each interval.
+    /// Omits empty intervals and uses [`Self::llm_usage`] order within each interval.
     ///
     /// # Errors
-    /// Requires strictly increasing bounds for 1 to [MAX_USAGE_INTERVALS] intervals.
+    /// Requires strictly increasing bounds for 1 to [`MAX_USAGE_INTERVALS`] intervals.
     /// Returns an error on cancellation or read failure.
     pub fn llm_usage_by_interval(
         &self,

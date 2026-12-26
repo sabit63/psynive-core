@@ -119,7 +119,7 @@ fn nonbillable_or_unowned_empty_responses_leave_truncation_count_unchanged() {
     let prepare = || sdk.prepare_consolidation(&Cancel::new()).unwrap().unwrap();
     let material = prepare();
     let outcome = LeaseOutcome::Reply(truncated("length", NONE));
-    sdk.finish_consolidation(&material, None, &outcome, "test")
+    sdk.finish_consolidation(&material, None, &outcome, Some("test"))
         .unwrap();
     assert_eq!(truncations(&sdk), 1);
     for (token, output_tokens) in [(None, None), (Some("lost"), Some(128_000))] {
@@ -132,7 +132,7 @@ fn nonbillable_or_unowned_empty_responses_leave_truncation_count_unchanged() {
             usage,
         });
         let run = sdk
-            .finish_consolidation(&material, token, &outcome, "test")
+            .finish_consolidation(&material, token, &outcome, Some("test"))
             .unwrap();
         assert_eq!(run.result, Failed(ApiErrorKind::InvalidResponse));
         assert_eq!(run.usage, usage);
@@ -216,7 +216,7 @@ fn stale_or_unowned_truncations_are_rejected_without_counting() {
     let outcome = LeaseOutcome::Reply(truncated("length", NONE));
     let finish = |token| {
         let run = sdk
-            .finish_consolidation(&material, token, &outcome, "test")
+            .finish_consolidation(&material, token, &outcome, Some("test"))
             .unwrap();
         assert_eq!(run.usage, USAGE);
         assert_eq!(truncations(&sdk), 0);

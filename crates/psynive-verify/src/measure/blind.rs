@@ -80,6 +80,9 @@ fn groups(records: &[Record]) -> Result<Vec<Group<'_>>> {
         let script = &record.script;
         let label = &record.label;
         let first = settings.entry((script, label)).or_insert(&record.settings);
+        if first.base_run_id != record.settings.base_run_id {
+            return Err(format!("Different settings for the same script and label ({script}, {label}). The starting states differ.").into());
+        }
         if *first != &record.settings {
             return Err(format!(
                 "Different settings for the same script and label ({script}, {label})."

@@ -89,6 +89,8 @@ struct Settings {
     consolidate: Option<bool>,
     script_hash: String,
     seed_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_run_id: Option<String>,
     answer_model: String,
     answer_effort: String,
     reflection_model: String,
@@ -145,6 +147,11 @@ pub fn write_record(
         consolidate: options.consolidate.then_some(true),
         script_hash,
         seed_hash: seed_hash.to_owned(),
+        base_run_id: run
+            .extra
+            .as_ref()
+            .and_then(crate::extra::Extra::base_run_id)
+            .map(redact),
         answer_model: redact(&options.answer.id),
         answer_effort: redact(&options.answer.effort),
         reflection_model: redact(&options.reflection.id),
@@ -200,6 +207,7 @@ pub fn write_record(
             ConsolidationResult::Invalid(_) => ("invalid", &[]),
             ConsolidationResult::Rejected(_) => ("rejected", &[]),
             ConsolidationResult::NotPermitted => ("not_permitted", &[]),
+            _ => ("unknown", &[]),
         };
         let usage = step.run.usage;
         let mut row = json!({
@@ -236,8 +244,7 @@ pub fn write_record(
         inputs,
     };
     let path = options.out.join(format!("{}.json", script.name));
-    fs::write(path, serde_json::to_vec_pretty(&record)?)?;
-    Ok(())
+    crate::write_report(&path, serde_json::to_vec_pretty(&record)?)
 }
 
 #[derive(Serialize, Deserialize)]

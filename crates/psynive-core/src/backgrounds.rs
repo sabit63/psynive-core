@@ -1,4 +1,4 @@
-use crate::{BeliefScope, NewBackground, Psynive, reflection::Object};
+use crate::{BeliefScope, NewBackground, Psynive, json::Object};
 use serde::{
     Deserialize, Deserializer,
     de::{Error, SeqAccess, Visitor},

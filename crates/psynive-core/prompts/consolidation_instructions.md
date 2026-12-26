@@ -38,8 +38,8 @@ If nothing can be consolidated, set `create` to an empty array. This is often co
 
 # Output
 
-Return only JSON in the following form. Do not include an explanation or preamble.
+Return only JSON in the following form. Do not include an explanation or preamble. The fictional handles below illustrate the format, so use only handles found in `# Input data`.
 
 ```json
-{"create": [{"statement": "…", "sources": ["b…", "b…"]}]}
+{"create": [{"statement": "…", "sources": ["b1", "b2"]}]}
 ```

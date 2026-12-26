@@ -261,11 +261,9 @@ fn stale_billable_api_failure_is_rejected_but_never_completed() {
         usage: USAGE,
     }));
     let attempt = lease.generate(&fake, c);
-    sdk.apply_consolidation_reply(lease.material(), r#"{"create":[]}"#)
+    sdk.apply_consolidation_reply(attempt.material(), r#"{"create":[]}"#)
         .unwrap();
-    let run = sdk
-        .commit_consolidation_lease(&lease, attempt, "fake")
-        .unwrap();
+    let run = sdk.commit_consolidation_attempt(&attempt).unwrap();
     assert_eq!(
         run.result,
         ConsolidationResult::Rejected(Rejection::StaleMaterial)

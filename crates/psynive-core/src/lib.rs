@@ -1,4 +1,51 @@
 //! Persistent persona seeds, conversations and experience traces.
+//!
+//! # Quick Start
+//!
+//! Store one exchange in a temporary home. Passing `None` for embeddings
+//! keeps retrieval local. The host supplies the reply without a model.
+//!
+//! ```
+//! use psynive_core::{Cancel, Home, Persona, Seed, TurnContextInput, TurnInput, UtteranceInput};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let temp = tempfile::tempdir()?;
+//! let home = Home::resolve(Some(temp.path()))?;
+//! let cancel = Cancel::new();
+//! let seed: Seed = serde_json::from_str(r#"{
+//!     "name": "Mira", "profile": "A garden guide", "beliefs": []
+//! }"#)?;
+//! let persona = Persona::create(&home, "mira", &seed, &[], None, &cancel)?;
+//!
+//! persona.operate(|sdk| {
+//!     let message = UtteranceInput {
+//!         partner_id: "alex".into(),
+//!         session_id: "garden".into(),
+//!         text: "I planted basil.".into(),
+//!         occurred_at: 1_700_000_000_000,
+//!         dedupe_key: Some("message-1".into()),
+//!     };
+//!     let trace = sdk.record_utterance(&message, &cancel)?;
+//!     let context = sdk.prepare_turn_context(&TurnContextInput {
+//!         partner_id: message.partner_id.clone(),
+//!         session_id: message.session_id.clone(),
+//!         query: message.text,
+//!         belief_budget: None,
+//!         min_similarity: None,
+//!     }, None, &cancel)?;
+//!     assert!(context.recent.iter().any(|m| m.input_id == trace.input_id));
+//!     sdk.record_turn(&TurnInput {
+//!         partner_id: message.partner_id,
+//!         session_id: message.session_id,
+//!         text: "How much sun does it get?".into(),
+//!         occurred_at: message.occurred_at + 1_000,
+//!         dedupe_key: Some("reply-1".into()),
+//!     }, &cancel)?;
+//!     Ok(())
+//! })?;
+//! # Ok(())
+//! # }
+//! ```
 
 mod admin;
 mod backgrounds;
@@ -12,6 +59,7 @@ mod forget;
 mod history;
 mod home;
 mod http;
+mod json;
 mod knowledge;
 mod learning;
 mod lease;
@@ -55,13 +103,14 @@ pub use http::HttpReflectionGenerator;
 pub use knowledge::{KnowledgeItem, KnowledgeReport, SearchKnowledgeInput};
 pub use learning::{LearnStep, Learner, Learning, ModelsJson};
 pub use lease::{
-    AcquireConsolidation, AcquireReflection, ConsolidationLease, ConsolidationStatus,
-    GeneratedCall, LearningLeaseInfo, LearningLeaseToken, LeaseOutcome, ReflectionLease,
+    AcquireConsolidation, AcquireReflection, ConsolidationAttempt, ConsolidationLease,
+    ConsolidationStatus, GeneratedCall, LearningLeaseInfo, LearningLeaseToken, LeaseOutcome,
+    ReflectionLease,
 };
 pub use markdown::fence;
 pub use memnive_core::{
     ApiError, ApiErrorKind, Cancel, Embedder, Generator, HttpGenerator, InputId, LlmMarkReason,
-    LlmStepOutcome, MAX_USAGE_INTERVALS, Period, SemanticSearch, TargetId, TokenUsage,
+    LlmStepOutcome, MAX_USAGE_INTERVALS, Period, ScopeId, SemanticSearch, TargetId, TokenUsage,
     VectorTarget,
 };
 pub use memories::{
@@ -89,7 +138,7 @@ pub use shared::{
 pub use usage::{LlmUsageInterval, LlmUsageStage, LlmUsageSummary};
 pub use value::{ValueState, ValueTrace};
 
-use memnive_core::{ConversationId, Core, EnvironmentId, EnvironmentInfo, SaveInput, ScopeId};
+use memnive_core::{ConversationId, Core, EnvironmentId, EnvironmentInfo, SaveInput};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, config::DbConfig, params};
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
@@ -98,6 +147,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
+fn read_usize(row: &Row<'_>, index: usize) -> rusqlite::Result<usize> {
+    let value = row.get::<_, i64>(index)?;
+    usize::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
 /// Environment ID used for SDK writes in both storage modes.
 pub const ENVIRONMENT: EnvironmentId =
     EnvironmentId::from_bytes(uuid::uuid!("593e21e9-4397-427f-84d6-d2eeafe8e3f3").into_bytes());
@@ -105,20 +159,30 @@ pub const ENVIRONMENT: EnvironmentId =
 /// A partner's message. Timestamps are UTC Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UtteranceInput {
+    /// Conversation owner, distinct from the seed's speaker name.
     pub partner_id: String,
+    /// Session identifier within this partner's conversations.
     pub session_id: String,
+    /// Original utterance to store as evidence.
     pub text: String,
+    /// Time of the message in Unix milliseconds.
     pub occurred_at: i64,
+    /// Stable key for retries of this message. Omit to save each submission separately.
     pub dedupe_key: Option<String>,
 }
 
 /// A persona's reply. Timestamps are UTC Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnInput {
+    /// Conversation owner, distinct from the seed's speaker name.
     pub partner_id: String,
+    /// Session identifier within this partner's conversations.
     pub session_id: String,
+    /// Reply text to save under the seed's name.
     pub text: String,
+    /// Time of the message in Unix milliseconds.
     pub occurred_at: i64,
+    /// Stable key for retries of this message. Omit to save each submission separately.
     pub dedupe_key: Option<String>,
 }
 
@@ -129,12 +193,19 @@ pub struct TraceId(pub i64);
 /// A reference to a partner's utterance in the memory store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trace {
+    /// Local identifier used when linking evidence.
     pub trace_id: TraceId,
+    /// Partner who supplied the original.
     pub partner_id: String,
+    /// Session in which the partner spoke.
     pub session_id: String,
+    /// Identifier of the original in the memory store.
     pub input_id: InputId,
+    /// Utterance time in Unix milliseconds.
     pub occurred_at: i64,
+    /// Contribution of this trace to weighted evidence.
     pub weight: f64,
+    /// Review time in Unix milliseconds, or `None` while pending.
     pub reviewed_at: Option<i64>,
 }
 
@@ -196,6 +267,9 @@ pub struct Psynive {
 impl Psynive {
     /// Measures the reflection and consolidation input sizes with only seed beliefs, no conversation,
     /// no earlier context and no consolidation candidates. Later experience can only make them larger.
+    ///
+    /// # Errors
+    /// Fails if the seed violates the import constraints.
     pub fn seed_fit(seed: &Seed) -> Result<SeedFit> {
         seed.validate()?;
         let reflection =
@@ -209,6 +283,9 @@ impl Psynive {
     }
 
     /// Opens or creates both databases in the given directory.
+    ///
+    /// # Errors
+    /// Fails on directory, lock or database errors, including an incompatible schema.
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_store(dir, None)
     }
@@ -327,6 +404,9 @@ impl Psynive {
     }
 
     /// Imports the seed once. A different seed returns [`Error::SeedMismatch`].
+    ///
+    /// # Errors
+    /// Fails on invalid input, a different stored seed or a database or serialization error.
     pub fn import_seed(&self, seed: &Seed) -> Result<()> {
         seed.validate()?;
         let tx = self.db.unchecked_transaction()?;
@@ -356,6 +436,9 @@ impl Psynive {
     }
 
     /// Returns [`Error::SeedMissing`] until the first import.
+    ///
+    /// # Errors
+    /// Fails if no seed has been imported or the stored seed cannot be read or decoded.
     pub fn seed(&self) -> Result<Seed> {
         if let Some(seed) = self.seed.get() {
             return Ok(seed.clone());
@@ -375,7 +458,15 @@ impl Psynive {
         Ok(serde_json::from_str(&json)?)
     }
 
-    /// Saves a partner's message and returns its unique trace, including on retry.
+    /// Saves a partner's message and returns its experience trace.
+    ///
+    /// A retry reuses the trace only while the original still exists and the
+    /// same `dedupe_key` is supplied with identical content, including the
+    /// partner, session, text and timestamp. Without a key, each save is distinct.
+    ///
+    /// # Errors
+    /// Fails for a missing seed, invalid identifiers, cancellation or a store error. The
+    /// original may already be saved if recording the trace fails.
     pub fn record_utterance(&self, input: &UtteranceInput, cancel: &Cancel) -> Result<Trace> {
         let name = self.seed()?.name;
         validate_ids(&input.partner_id, &input.session_id)?;
@@ -415,6 +506,10 @@ impl Psynive {
     }
 
     /// Saves a reply under the seed's name without creating a trace.
+    ///
+    /// # Errors
+    /// Fails on invalid identifiers, a missing seed, cancellation or failure to save the reply
+    /// or register its ownership.
     pub fn record_turn(&self, input: &TurnInput, cancel: &Cancel) -> Result<InputId> {
         let name = self.seed()?.name;
         validate_ids(&input.partner_id, &input.session_id)?;
@@ -436,6 +531,10 @@ impl Psynive {
     }
 
     /// Saves a free-form note for one partner and returns its input ID.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner, cancellation or an error opening the scope or saving the
+    /// note.
     pub fn record_note(
         &self,
         partner_id: &str,
@@ -456,6 +555,9 @@ impl Psynive {
     }
 
     /// Saves reference material without changing the persona or creating a trace.
+    ///
+    /// # Errors
+    /// Fails for an invalid scope, cancellation or a memory or database error.
     pub fn record_background(
         &self,
         scope: &BeliefScope,
@@ -472,6 +574,10 @@ impl Psynive {
     }
 
     /// Saves backgrounds in order, returning existing IDs for duplicate items.
+    ///
+    /// # Errors
+    /// Fails on invalid scopes, cancellation or storage errors. Earlier saves can survive a
+    /// later failure.
     pub fn record_backgrounds(
         &self,
         backgrounds: &[NewBackground],
@@ -510,6 +616,9 @@ impl Psynive {
     }
 
     /// Removes only the requested background items in this scope and returns their IDs.
+    ///
+    /// # Errors
+    /// Fails for an invalid scope, cancellation or a store error.
     pub fn forget_background(
         &self,
         scope: &BeliefScope,
@@ -656,6 +765,9 @@ impl Psynive {
     }
 
     /// Lists one partner's traces in chronological order, breaking ties by trace ID.
+    ///
+    /// # Errors
+    /// Fails if the partner ID is invalid or the trace rows cannot be read.
     pub fn list_traces(&self, partner_id: &str) -> Result<Vec<Trace>> {
         validate_id("partner_id", partner_id)?;
         let mut stmt = self.db.prepare(
@@ -715,6 +827,9 @@ impl Psynive {
     }
 
     /// Checks for a stored conversation without registering a partner or session.
+    ///
+    /// # Errors
+    /// Fails for malformed identifiers or a database read error.
     pub fn session_exists(&self, partner: &str, session: &str) -> Result<bool> {
         validate_ids(partner, session)?;
         Ok(self.db.query_row(

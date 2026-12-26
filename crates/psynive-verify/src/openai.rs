@@ -55,9 +55,9 @@ impl<'a> OpenAi<'a> {
             Err(e) => return transport_error(&e),
         };
         let status = response.status().as_u16();
-        let bytes = match response.bytes() {
+        let bytes = match crate::read_response(response) {
             Ok(bytes) => bytes,
-            Err(e) => return transport_error(&e),
+            Err(error) => return Call::failed(HttpSettings::read_error(&error)),
         };
         let call = parse(status, &bytes);
         if call.result.is_err() {

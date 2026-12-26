@@ -532,3 +532,119 @@ fn blind_and_tally_accept_judge_first_without_showing_judgment() {
     let result = tally(&keys.join(format!("{id}.json")), &marks).unwrap();
     assert!(result.contains("Responses actually generated: 1."));
 }
+
+#[test]
+fn blind_distinguishes_saved_starting_states_and_legacy_settings() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let runs = root.join("runs");
+    let mut one = record("1111111111111111");
+    one["settings"]["base_run_id"] = json!("aaaaaaaaaaaaaaaa");
+    save(&runs, "one.json", &one);
+    let mut other = record("2222222222222222");
+    for id in [None, Some("bbbbbbbbbbbbbbbb")] {
+        if let Some(id) = id {
+            other["settings"]["base_run_id"] = json!(id);
+        }
+        save(&runs, "two.json", &other);
+        let error = blind(&root.join("out"), &root.join("keys"), &[&runs]).unwrap_err();
+        assert!(error.to_string().contains("Different settings"));
+    }
+}
+
+#[test]
+fn every_output_is_checked_against_all_inputs_before_play() {
+    for output in [
+        "preference.md",
+        "preference.json",
+        "extra/preference.json",
+        "summary.md",
+    ] {
+        let dir = tempdir().unwrap();
+        let mut opts = options(dir.path(), &FILES[..2]);
+        let source = dir.path().join(output);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        let bytes = fs::read(&opts.scripts[1]).unwrap();
+        fs::write(&source, &bytes).unwrap();
+        opts.scripts[1] = source.clone();
+        let err = run(&opts, &Fake::new(&[]), &Credentials::default()).unwrap_err();
+        assert!(err.to_string().contains("overlaps"), "{err}");
+        assert_eq!(fs::read(source).unwrap(), bytes);
+        assert!(!dir.path().join("work").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_dangling_output_symlinks_and_hard_links_to_inputs_before_play() {
+    for output in [
+        "preference.md",
+        "preference.json",
+        "extra/preference.json",
+        "summary.md",
+        "extra",
+    ] {
+        let dir = tempdir().unwrap();
+        let opts = options(dir.path(), &FILES[..1]);
+        let path = dir.path().join(output);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = dir.path().join("missing");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = run(&opts, &Fake::new(&[]), &Credentials::default()).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(!target.exists() && !dir.path().join("work").exists());
+    }
+    let dir = tempdir().unwrap();
+    let mut opts = options(dir.path(), &FILES[..1]);
+    opts.seed = dir.path().join("source");
+    fs::copy(SEED, &opts.seed).unwrap();
+    fs::hard_link(&opts.seed, dir.path().join("summary.md")).unwrap();
+    let err = run(&opts, &Fake::new(&[]), &Credentials::default()).unwrap_err();
+    assert!(err.to_string().contains("overlaps"));
+    assert!(!dir.path().join("work").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn output_directory_symlink_is_rejected_before_play_with_or_without_slash() {
+    let dir = tempdir().unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    for suffix in ["", "/"] {
+        let out = format!("{}{suffix}", link.display());
+        let opts = Options::parse(
+            [
+                "run",
+                "--seed",
+                SEED,
+                "--out",
+                &out,
+                "scripts/01-preference.json",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let fake = Fake::new(&[]);
+        let err = run(&opts, &fake, &Credentials::default()).unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(fake.inputs.borrow().is_empty() && fake.messages.borrow().is_empty());
+        assert!(!dir.path().join("work").exists());
+    }
+}
+
+#[test]
+fn report_replaces_the_file_and_cleans_up_after_rename_failure() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("report");
+    fs::write(&path, "old").unwrap();
+    let alias = dir.path().join("alias");
+    fs::hard_link(&path, &alias).unwrap();
+    write_report(&path, "new").unwrap();
+    assert_eq!(fs::read(&alias).unwrap(), b"old");
+    assert_eq!(fs::read(&path).unwrap(), b"new");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(write_report(&path, "new").is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}

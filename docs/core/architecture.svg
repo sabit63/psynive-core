@@ -143,7 +143,7 @@
 <line x1="692.0" y1="1186.0" x2="692.0" y2="1291.0" stroke="#59636e" stroke-width="1.6" marker-end="url(#head)"/>
 <rect x="46.0" y="1294.0" width="708.0" height="114.0" rx="8" fill="#ffffff" stroke="#c3c9d1" stroke-width="1.4"/>
 <text x="62.0" y="1318.0" font-size="13" text-anchor="start" font-weight="bold" fill="#1f2328">persona.db（人格の状態）</text>
-<text x="240.4" y="1318.0" font-size="11.5" text-anchor="start" font-weight="normal" fill="#59636e">発言と応答の出所、忘却の控え、内省とまとめのリースを記す</text>
+<text x="240.4" y="1318.0" font-size="11.5" text-anchor="start" font-weight="normal" fill="#59636e">出所と忘却の控え。内省・まとめの learning_lease と埋め込みの vector_lease は独立</text>
 <rect x="62.0" y="1332.0" width="239.8" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>
 <text x="181.9" y="1349.3" font-size="12" text-anchor="middle" font-weight="normal" fill="#1f2328">Seed（気質・価値観・声・初めの考え）</text>
 <rect x="309.8" y="1332.0" width="116.0" height="26.0" rx="8" fill="#f5f6f7" stroke="#8a9099" stroke-width="1.4"/>

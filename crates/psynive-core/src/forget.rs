@@ -4,21 +4,31 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+/// Snapshot of the records affected by forgetting selected originals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgetPreview {
     /// The deletion plan for checked execution.
     pub check: ForgetCheck,
+    /// Number of originals covered by the plan.
     pub inputs: usize,
+    /// Experience traces to remove.
     pub traces: Vec<TraceId>,
+    /// Beliefs to delete, including dependent statements.
     pub beliefs: Vec<BeliefId>,
+    /// Number of affected evidence links across beliefs and values.
     pub links: usize,
 }
 
+/// Removal counts for a completed forgetting operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgetReport {
+    /// Experience traces deleted from the persona.
     pub traces: usize,
+    /// Beliefs deleted directly or through dependencies.
     pub beliefs: usize,
+    /// Evidence links removed.
     pub links: usize,
+    /// Originals removed from the memory store.
     pub memories: usize,
 }
 
@@ -46,7 +56,7 @@ impl ForgetCheck {
     ///
     /// Bind this digest and the persona and partner identities into the host's confirmation
     /// MAC. Recompute the preview, verify the MAC, then pass that preview's check to
-    /// [Psynive::forget_execute_checked] to detect changes during confirmation.
+    /// [`Psynive::forget_execute_checked`] to detect changes during confirmation.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         // A new plan field must also be considered for the confirmation digest.
@@ -173,7 +183,7 @@ impl Psynive {
                              (SELECT count(*) FROM belief_replacement WHERE {REPLACEMENTS}),
                              (SELECT count(*) FROM belief_exception WHERE {EXCEPTIONS})"),
             [serde_json::to_string(ids)?],
-            |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize, r.get::<_, i64>(2)? as usize)),
+            |r| Ok((crate::read_usize(r,0)?, crate::read_usize(r,1)?, crate::read_usize(r,2)?)),
         )?)
     }
 
@@ -205,6 +215,10 @@ impl Psynive {
     }
 
     /// Previews the current impact without reserving the selected records.
+    ///
+    /// # Errors
+    /// Fails for invalid selections, cancellation or an error reading originals or
+    /// dependencies.
     pub fn forget_preview(
         &self,
         partner_id: &str,
@@ -225,6 +239,9 @@ impl Psynive {
     }
 
     /// On failure retry with the same partner and IDs. The persona may already be committed.
+    ///
+    /// # Errors
+    /// Fails for invalid selections, cancellation or a store error during deletion or cleanup.
     pub fn forget_execute(
         &self,
         partner_id: &str,
@@ -235,6 +252,10 @@ impl Psynive {
     }
 
     /// Forgets only when the current plan equals the previewed one.
+    ///
+    /// # Errors
+    /// Returns [`Error::ForgetChanged`] if the plan differs. Invalid inputs, cancellation and
+    /// store failures also return errors. Cleanup can fail after the persona commit.
     pub fn forget_execute_checked(
         &self,
         partner_id: &str,
@@ -476,6 +497,10 @@ impl Psynive {
     }
 
     /// Removes leftover forgotten originals from both partner scopes and returns the number removed.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner, cancellation or failure to remove or verify forgotten
+    /// originals.
     pub fn finish_forgetting(&self, partner_id: &str, cancel: &Cancel) -> Result<usize> {
         crate::validate_id("partner_id", partner_id)?;
         let pending = self.uncleaned_inputs(cancel)?;
@@ -525,6 +550,10 @@ impl Psynive {
 
     /// Removes leftover forgotten originals from every persona scope and returns the number removed.
     /// Input IDs are unique across scopes, so this also reaches partners known only by their notes.
+    ///
+    /// # Errors
+    /// Fails on cancellation or failure to enumerate scopes, remove originals or record
+    /// cleanup.
     pub fn finish_all_forgetting(&self, cancel: &Cancel) -> Result<usize> {
         let pending = self.uncleaned_inputs(cancel)?;
         if pending.is_empty() {

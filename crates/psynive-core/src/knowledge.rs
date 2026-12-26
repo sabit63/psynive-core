@@ -12,28 +12,40 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+/// Work and model usage for one background knowledge step.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct KnowledgeReport {
-    /// None when there was no runnable work.
+    /// `None` when there was no runnable work.
     pub outcome: Option<LlmStepOutcome>,
+    /// Generator calls including retries and checks.
     pub calls: u32,
+    /// Number of invalid results recorded during the step.
     pub invalid: usize,
     /// One entry per call, including retries and provider checks.
     pub usage: Vec<TokenUsage>,
 }
 
+/// Published claim with readable supporting originals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeItem {
+    /// Claim returned by the knowledge search.
     pub text: String,
+    /// Background scope supplying the claim.
     pub source: MemorySource,
+    /// Original input IDs supporting the claim.
     pub evidence: Vec<InputId>,
 }
 
+/// Ranked claim search across global and partner backgrounds.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchKnowledgeInput {
+    /// Partner whose background may contribute.
     pub partner_id: String,
+    /// Text used to retrieve matching claims.
     pub query: String,
+    /// Optional result cap from 1 through 100.
     pub limit: Option<u32>,
+    /// Similarity floor overriding the embedding default.
     pub min_similarity: Option<f64>,
 }
 
@@ -62,13 +74,20 @@ impl Generator for Meter<'_> {
             Ok(r) => r.usage,
             Err(e) => e.usage,
         };
-        self.usage.lock().unwrap().push(usage);
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(usage);
         reply
     }
 }
 
 impl Psynive {
     /// Advance at most one unit of background knowledge, publishing drafts first.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner, cancellation or a failure preparing, executing or
+    /// committing the knowledge job.
     pub fn run_knowledge_step(
         &self,
         partner_id: &str,
@@ -98,7 +117,10 @@ impl Psynive {
             outcome: Some(report.outcome),
             calls: report.calls,
             invalid: report.rejections.len(),
-            usage: meter.usage.into_inner().unwrap(),
+            usage: meter
+                .usage
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         })
     }
 
@@ -155,7 +177,7 @@ impl Psynive {
                 input_limit_bytes: generator.input_limit_bytes(stage),
                 generator_id: generator.generator_id(stage),
                 limit: 1,
-                // Match the sequential Memnive lease, including time to reopen for commit.
+                // Match the sequential memnive-core lease, including time to reopen for commit.
                 ttl_ms: 1_800_000,
                 plan_ready_before: None,
                 contents_kind: Default::default(),
@@ -166,6 +188,10 @@ impl Psynive {
     }
 
     /// Return only published claims whose entire evidence is still readable.
+    ///
+    /// # Errors
+    /// Fails for invalid search parameters, cancellation or an error reading claims or their
+    /// evidence.
     pub fn search_knowledge(
         &self,
         input: &SearchKnowledgeInput,
@@ -252,7 +278,7 @@ impl KnowledgeAttempt {
             })
         ) && !cancel.is_cancelled()
         {
-            // Match Memnive's sequential probe. Change only the input.
+            // Match the sequential probe in memnive-core. Change only the input.
             let mut probe = request.clone();
             probe.input = "memnive".into();
             let id = CallId::from_bytes(*uuid::Uuid::new_v4().as_bytes());
@@ -349,12 +375,13 @@ impl Psynive {
         &self,
         work: &LeasedLlmRequest,
         attempt: Option<&KnowledgeAttempt>,
+        cancel: &Cancel,
     ) -> Result<Option<LlmStepOutcome>> {
         let finish = Cancel::new();
         let id = work.request_id;
         let Some(attempt) = attempt else {
-            if work.request.is_some() {
-                self.memory.fail_llm_request(id, None, &finish)?;
+            if work.request.is_some() || cancel.is_cancelled() {
+                self.memory.cancel_llm_request(id, &finish)?;
                 return Err(memnive_core::Error::Cancelled.into());
             }
             return Ok(Some(
@@ -403,7 +430,7 @@ impl Psynive {
                 .as_ref()
                 .is_some_and(|probe| probe.reply.is_ok()) =>
             {
-                // The public API stores INVALID_RESPONSE until Memnive exposes
+                // The public API stores INVALID_RESPONSE until memnive-core exposes
                 // INPUT_REJECTED. Report the original HTTP status to the caller.
                 match self.memory.fail_llm_request(id, Some(1), &finish)? {
                     FailLlmOutcome::MarkedFailed => {

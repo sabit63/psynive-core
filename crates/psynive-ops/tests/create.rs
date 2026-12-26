@@ -301,7 +301,10 @@ fn unknown_generator_field_prevents_directory_creation() {
         let dir = root.path().join("personas").join(section);
         fs::write(&path, json!({(section): settings}).to_string()).unwrap();
         let error = command_with_models(&dir, Some(&path)).unwrap_err();
-        assert!(error.to_string().contains("baseUrl"), "{error}");
+        assert!(
+            error.to_string().contains("models.json") && !error.to_string().contains("baseUrl"),
+            "{error}"
+        );
         assert!(!dir.try_exists().unwrap());
     }
 }

@@ -38,51 +38,73 @@ pub(crate) const BELIEF_EVIDENCE: &str = "
     CROSS JOIN belief_trace l ON l.belief_id = b.belief_id AND l.trace_id = t.trace_id
     ORDER BY t.occurred_at, t.trace_id, l.belief_id";
 
+/// One entry in a partner's combined history.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HistoryEvent {
+    /// Review or forgetting affecting this partner.
     Evolution(EvolutionEvent),
+    /// Persona-wide merge or exception decision.
     Consolidation(ConsolidationEvent),
+    /// Persona-wide host correction.
     Admin(AdminEvent),
 }
 
+/// Up to twenty changes before a version boundary.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistoryPage {
+    /// Events ordered by descending state version.
     pub events: Vec<HistoryEvent>,
     /// Pass back as the exclusive upper bound for the next page.
     pub next_before_version: Option<u64>,
 }
 
+/// One readable supporting or opposing utterance with its links.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BeliefEvidenceItem {
     /// Each link names the belief it belongs to (the requested belief or an open source).
     pub links: Vec<(BeliefId, BeliefTrace)>,
+    /// Session containing the utterance.
     pub session_id: String,
+    /// Whether the host supplied persona context for this turn.
     pub context_delivery: ContextDelivery,
+    /// Original partner message linked as evidence.
     pub utterance: MemoryItem,
+    /// Paired reply if still readable.
     pub reply: Option<MemoryItem>,
 }
 
+/// A saved pair whose two originals are still readable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationTurn {
+    /// Whether the host supplied persona context for this reply.
     pub context_delivery: ContextDelivery,
+    /// Original partner message.
     pub utterance: MemoryItem,
+    /// Response saved with that message.
     pub reply: MemoryItem,
 }
 
+/// Turns from one session within the current page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationSession {
+    /// Session identifier within this partner's conversations.
     pub session_id: String,
+    /// Complete pairs included on this page.
     pub turns: Vec<ConversationTurn>,
 }
 
+/// Up to twenty complete turns grouped by session.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConversationPage {
+    /// Sessions in order of first appearance on the page.
     pub sessions: Vec<ConversationSession>,
     /// Opaque continuation for the same persona and partner.
     pub next_cursor: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConversationCursor {
     scope: String,
     max_turn_id: i64,
@@ -90,14 +112,17 @@ struct ConversationCursor {
     turn_id: i64,
 }
 
+/// One page of readable evidence for a partner and belief.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BeliefEvidencePage {
+    /// Distinct utterances with their associated evidence links.
     pub items: Vec<BeliefEvidenceItem>,
     /// Opaque continuation for the same persona, partner and belief.
     pub next_cursor: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EvidenceCursor {
     scope: String,
     belief_id: i64,
@@ -105,19 +130,38 @@ struct EvidenceCursor {
     trace_id: i64,
 }
 
+fn decode_cursor<T: serde::de::DeserializeOwned>(cursor: &str) -> Result<T> {
+    if cursor.len() > crate::memories::MAX_CURSOR_BYTES {
+        return Err(Error::Invalid("cursor"));
+    }
+    serde_json::from_str::<crate::json::Object<T>>(cursor)
+        .map(|object| object.0)
+        .map_err(|_| Error::Invalid("cursor"))
+}
+
 impl SharedPersona {
-    /// See [Psynive::list_beliefs]. Includes global, seed and archived beliefs.
+    /// See [`Psynive::list_beliefs`]. Includes global, seed and archived beliefs.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner ID or an error recovering releases or reading evidence.
     pub fn list_beliefs(&self, partner: &str) -> Result<Vec<Belief>> {
         self.ready(&Cancel::new())?.list_beliefs(partner)
     }
 
-    /// See [Psynive::list_values]. Includes both seed and current levels.
+    /// See [`Psynive::list_values`]. Includes both seed and current levels.
+    ///
+    /// # Errors
+    /// Fails if recovery fails or the seed or evidence cannot be read.
     pub fn list_values(&self) -> Result<Vec<ValueState>> {
         self.ready(&Cancel::new())?.list_values()
     }
 
     /// The partner's proposals and forgetting, plus persona-wide consolidation
     /// and admin events. Returns at most 20 events in descending state version.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner ID or an error recovering releases or decoding stored
+    /// events.
     pub fn list_history(&self, partner: &str, before_version: Option<u64>) -> Result<HistoryPage> {
         Psynive::validate_partner_id(partner)?;
         let sdk = self.ready(&Cancel::new())?;
@@ -158,6 +202,10 @@ impl SharedPersona {
     }
 
     /// Reads one visible conversation message, note or background by its original ID.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner, cancellation or a store error. An invisible or absent
+    /// original yields `None`.
     pub fn get_memory(
         &self,
         partner: &str,
@@ -176,6 +224,10 @@ impl SharedPersona {
 
     /// Up to 20 utterances in time and trace order, including open sources of consolidated rules.
     /// Returns each readable utterance once, only for this partner, with its reply if available.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner or cursor, cancellation or a store error during recovery or
+    /// retrieval.
     pub fn list_belief_evidence(
         &self,
         partner: &str,
@@ -193,9 +245,12 @@ impl SharedPersona {
             };
         };
         let mut position = if let Some(cursor) = cursor {
-            let position: EvidenceCursor =
-                serde_json::from_str(cursor).map_err(|_| Error::Invalid("cursor"))?;
-            if position.scope != scope.to_string() || position.belief_id != belief_id.0 {
+            let position: EvidenceCursor = decode_cursor(cursor)?;
+            if position.scope != scope.to_string()
+                || position.belief_id != belief_id.0
+                || position.belief_id <= 0
+                || position.trace_id <= 0
+            {
                 return Err(Error::Invalid("cursor"));
             }
             position
@@ -244,7 +299,7 @@ impl SharedPersona {
                 };
                 batch
                     .last_mut()
-                    .unwrap()
+                    .ok_or(Error::Invalid("evidence"))?
                     .links
                     .push((BeliefId(row.get(6)?), link));
             }
@@ -281,6 +336,10 @@ impl SharedPersona {
 
     /// Up to 20 complete pairs, newest reply time first, then newest save.
     /// Sessions are grouped within the page in order of their first appearance.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner or cursor, cancellation or a store error during recovery or
+    /// retrieval.
     pub fn list_conversations(
         &self,
         partner: &str,
@@ -297,9 +356,11 @@ impl SharedPersona {
             };
         };
         let position = if let Some(cursor) = cursor {
-            let position: ConversationCursor =
-                serde_json::from_str(cursor).map_err(|_| Error::Invalid("cursor"))?;
-            if position.scope != scope.to_string() {
+            let position: ConversationCursor = decode_cursor(cursor)?;
+            if position.scope != scope.to_string()
+                || position.turn_id <= 0
+                || position.turn_id > position.max_turn_id
+            {
                 return Err(Error::Invalid("cursor"));
             }
             position

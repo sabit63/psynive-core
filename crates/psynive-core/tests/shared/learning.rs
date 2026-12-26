@@ -758,18 +758,15 @@ fn consolidation_off_thread_protects_sources_and_other_reads_for_later_forgettin
     ));
     drop(sdk);
     assert_eq!(Arc::strong_count(&core), 1);
-    let (lease, outcome) = thread::spawn(move || {
+    let attempt = thread::spawn(move || {
         let fake = Fake::new(&[r#"{"create":[{"statement":"Rule.","sources":["b1","b2"]}]}"#]);
-        let outcome = lease.generate(&fake, &Cancel::new());
-        (lease, outcome)
+        lease.generate(&fake, &Cancel::new())
     })
     .join()
     .unwrap();
     assert_eq!(Arc::strong_count(&core), 1);
     let sdk = SharedPersona::open(dir.path(), core).unwrap();
-    let run = sdk
-        .commit_consolidation_lease(&lease, &outcome, "fake")
-        .unwrap();
+    let run = sdk.commit_consolidation_attempt(&attempt).unwrap();
     let ConsolidationResult::Applied { created } = run.result else {
         panic!("{run:?}")
     };
@@ -1045,9 +1042,7 @@ fn consolidation_usage_survives_reopening_and_retry_without_a_second_charge() {
     thread::sleep(Duration::from_millis(5));
     let sdk = SharedPersona::open(dir.path(), core).unwrap();
     for _ in 0..2 {
-        let run = sdk
-            .commit_consolidation_lease(&lease, &attempt, "fallback")
-            .unwrap();
+        let run = sdk.commit_consolidation_attempt(&attempt).unwrap();
         assert_eq!(
             run.result,
             ConsolidationResult::Failed(ApiErrorKind::Timeout)

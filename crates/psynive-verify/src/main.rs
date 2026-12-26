@@ -1,3 +1,5 @@
+//! Runs persona verification scenarios and reports measurements.
+
 mod anthropic;
 mod claude_code;
 mod cli;
@@ -18,7 +20,13 @@ use anthropic::{Anthropic, Credentials};
 use psynive_core::Seed;
 use runner::{Llm, Model};
 use script::Script;
-use std::{collections::HashSet, env, fs, path::PathBuf, process::ExitCode};
+use std::{
+    collections::HashSet,
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -34,6 +42,23 @@ The default provider is anthropic. openai, codex and claude-code require --model
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_EFFORT: &str = "medium";
 const DEFAULT_ANSWERS: usize = 1;
+
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_response(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::{self, Read};
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Response exceeds 16 MiB.",
+        ));
+    }
+    Ok(bytes)
+}
 
 fn parse_answers(value: &str) -> Result<usize> {
     value
@@ -123,7 +148,7 @@ impl Options {
             };
             match arg.as_str() {
                 "--seed" => seed = Some(value()?.into()),
-                "--out" => out = Some(value()?.into()),
+                "--out" => out = Some(Path::new(&value()?).components().collect::<PathBuf>()),
                 "--label" => {
                     label = value()?;
                     if label.contains(['\n', '\r']) {
@@ -139,7 +164,9 @@ impl Options {
                 "--judge-first" => judge_first = true,
                 "--answers" => answers = parse_answers(&value()?)?,
                 "--keep-base" if base.is_none() && !keep_base => keep_base = true,
-                "--base" if !keep_base && base.is_none() => base = Some(value()?.into()),
+                "--base" if !keep_base && base.is_none() => {
+                    base = Some(Path::new(&value()?).components().collect::<PathBuf>())
+                }
                 "--no-fallbacks" => no_fallbacks = true,
                 s if s.starts_with('-') => return Err(USAGE.into()),
                 _ => scripts.push(arg.into()),
@@ -208,6 +235,84 @@ fn run_command(options: &Options, credentials: &Credentials) -> Result<()> {
     run_scripts(options, &seed, llm.as_ref(), credentials)
 }
 
+#[cfg(unix)]
+fn file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
+}
+
+fn reject_output_link(path: &Path) -> Result<()> {
+    if path.is_symlink() {
+        return Err(format!("Output cannot be a symbolic link ({}).", path.display()).into());
+    }
+    Ok(())
+}
+
+// Recheck links after generation, which may take a long time.
+fn write_report(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        reject_output_link(dir)?;
+    }
+    reject_output_link(path)?;
+    let temp = path.with_file_name(format!(".{}.tmp", measure::run_id("report")?));
+    let mut file = fs::File::create_new(&temp)?;
+    let written = file.write_all(bytes.as_ref());
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&temp, path)) {
+        let _ = fs::remove_file(temp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn check_outputs(
+    options: &Options,
+    scripts: &[(Script, String)],
+    sources: &HashSet<PathBuf>,
+) -> Result<()> {
+    let extra = options.out.join("extra");
+    for folder in [&options.out, &extra] {
+        reject_output_link(folder)?;
+    }
+    let mut files = HashSet::new();
+    for path in sources {
+        files.insert(file_identity(path)?);
+    }
+    if let Some(base) = &options.base {
+        for name in extra::BASE_FILES {
+            let path = base.join(name);
+            if path.try_exists()? {
+                files.insert(file_identity(&path)?);
+            }
+        }
+    }
+    let reports = scripts.iter().flat_map(|(script, _)| {
+        let name = &script.name;
+        [
+            options.out.join(format!("{name}.md")),
+            options.out.join(format!("{name}.json")),
+            extra.join(format!("{name}.json")),
+        ]
+    });
+    for path in reports.chain([options.out.join("summary.md")]) {
+        reject_output_link(&path)?;
+        if path.try_exists()? && (!path.is_file() || !files.insert(file_identity(&path)?)) {
+            return Err(format!(
+                "Run output overlaps with an input or another output ({}).",
+                path.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn run_scripts(
     options: &Options,
     seed: &(Seed, String),
@@ -223,7 +328,7 @@ fn run_scripts(
         let bytes = fs::read(path)?;
         let script: Script = serde_json::from_slice(&bytes)?;
         let name = &script.name;
-        if std::path::Path::new(name).file_name() != Some(name.as_ref())
+        if Path::new(name).file_name() != Some(name.as_ref())
             || name.contains(['/', '\\', '\0'])
             || name.eq_ignore_ascii_case("summary")
             || !names.insert(name.to_lowercase())
@@ -232,18 +337,7 @@ fn run_scripts(
         }
         scripts.push((script, measure::fingerprint(&bytes)));
     }
-    for (script, _) in &scripts {
-        for folder in [&options.out, &options.out.join("extra")] {
-            let path = folder.join(format!("{}.json", script.name));
-            if path.try_exists()? && sources.contains(&path.canonicalize()?) {
-                return Err(format!(
-                    "Run record overlaps with a script or Seed ({}).",
-                    path.display()
-                )
-                .into());
-            }
-        }
-    }
+    check_outputs(options, &scripts, &sources)?;
     let work = options.out.join("work");
     let home = psynive_core::Home::resolve(Some(&work))?;
     let personas = work.join("personas");
@@ -268,7 +362,7 @@ fn run_scripts(
             .out
             .ancestors()
             .find(|p| p.exists())
-            .unwrap_or(std::path::Path::new("."));
+            .unwrap_or(Path::new("."));
         if ancestor.canonicalize()?.starts_with(&source)
             || (personas.exists() && personas.canonicalize()? == source)
             || (work.exists() && work.canonicalize()? == source)
@@ -301,8 +395,8 @@ fn run_scripts(
         let run = runner::play(&home, seed, &script, options, llm)?;
         let redact = |s: &str| credentials.redact(s);
         let markdown = report::render(&script, options, &run, redact);
-        fs::write(
-            options.out.join(format!("{}.md", script.name)),
+        write_report(
+            &options.out.join(format!("{}.md", script.name)),
             credentials.redact(&markdown),
         )?;
         measure::write_record(options, &script, script_hash, seed_hash, &run, credentials)?;
@@ -314,8 +408,10 @@ fn run_scripts(
         eprintln!("Finished {name}");
     }
     summary.push_str(&answers);
-    fs::write(options.out.join("summary.md"), credentials.redact(&summary))?;
-    Ok(())
+    write_report(
+        &options.out.join("summary.md"),
+        credentials.redact(&summary),
+    )
 }
 
 fn execute(args: impl Iterator<Item = String>) -> Result<()> {
@@ -333,8 +429,18 @@ fn execute(args: impl Iterator<Item = String>) -> Result<()> {
     result.map_err(|error| credentials.redact(&error.to_string()).into())
 }
 
+fn execute_os(args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let args = args
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "Command arguments must be valid UTF-8.")
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    execute(args.into_iter())
+}
+
 fn main() -> ExitCode {
-    match execute(env::args().skip(1)) {
+    match execute_os(env::args_os().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

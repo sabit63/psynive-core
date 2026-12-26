@@ -70,6 +70,21 @@ impl HttpSettings {
         max_attempts: 3,
     };
 
+    pub(crate) fn read_error(error: &std::io::Error) -> ApiErrorKind {
+        match error.kind() {
+            std::io::ErrorKind::InvalidData => ApiErrorKind::InvalidResponse,
+            std::io::ErrorKind::TimedOut => ApiErrorKind::Timeout,
+            _ if error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<reqwest::Error>())
+                .is_some_and(reqwest::Error::is_timeout) =>
+            {
+                ApiErrorKind::Timeout
+            }
+            _ => ApiErrorKind::Connection,
+        }
+    }
+
     pub(crate) fn error_message(
         &self,
         status: u16,
@@ -128,9 +143,9 @@ impl<'a> Anthropic<'a> {
             Err(e) => return transport_error(&e),
         };
         let status = response.status().as_u16();
-        let bytes = match response.bytes() {
+        let bytes = match crate::read_response(response) {
             Ok(bytes) => bytes,
-            Err(e) => return transport_error(&e),
+            Err(error) => return Call::failed(HttpSettings::read_error(&error)),
         };
         let call = parse(status, &bytes);
         if call.result.is_err() {
@@ -256,14 +271,17 @@ fn parse(status: u16, bytes: &[u8]) -> Call {
     let model = envelope["model"].as_str().map(str::to_owned);
     let stop_reason = envelope["stop_reason"].as_str().map(str::to_owned);
     let text = envelope["content"].as_array().and_then(|items| {
-        let mut blocks = items.iter().filter(|b| b["type"] == "text").peekable();
-        blocks.peek()?;
-        blocks
+        items
+            .iter()
+            .filter(|b| b["type"] == "text")
             .map(|b| b["text"].as_str())
             .collect::<Option<String>>()
+            .filter(|text| !text.is_empty())
     });
     let result = match (status, text) {
-        (200..=299, Some(text)) if stop_reason.as_deref() != Some("refusal") => {
+        (200..=299, Some(text))
+            if envelope["error"].is_null() && stop_reason.as_deref() != Some("refusal") =>
+        {
             Ok(ReflectionReply {
                 text,
                 usage,

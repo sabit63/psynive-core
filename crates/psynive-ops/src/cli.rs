@@ -154,7 +154,7 @@ fn learn() -> Command {
         .arg(option(
             "max-calls-24h",
             "N",
-            "Limit model calls in the last 24 hours",
+            "Limit model calls in the last 24 hours for reflection, consolidation or run",
         ))
 }
 
@@ -228,7 +228,7 @@ pub(super) fn root() -> Command {
             .subcommand(persona("status", "Show pending traces, failures and active lease").arg(json()))
             .subcommand(persona("clear", "Clear reflection failures for a partner").arg(partner())))
         .subcommand(group("inspect", "Inspect persona state and history")
-            .subcommand(persona("state", "Show beliefs and values").arg(partner()))
+            .subcommand(persona("state", "Show beliefs, state version and event count").arg(partner()))
             .subcommand(persona("context", "Show context for a partner").arg(partner())
                 .arg(option("query", "TEXT", "Search query")))
             .subcommand(persona("calls", "List model calls"))

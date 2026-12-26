@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{
     fmt::Write,
     fs::{self, File},
-    io,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -51,8 +51,12 @@ pub fn execute(
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return fs::read(stdout),
-            Ok(Some(status)) => return Err(io::Error::other(status.to_string())),
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(io::Error::other(status.to_string()));
+                }
+                return read_output(stdout);
+            }
             Ok(None) if start.elapsed() < timeout => thread::sleep(Duration::from_millis(50)),
             result => {
                 let _ = child.kill();
@@ -65,9 +69,15 @@ pub fn execute(
     }
 }
 
+pub fn read_output(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+    crate::read_response(File::open(path)?)
+}
+
 pub fn transport_error(program: &str, error: io::Error) -> ApiError {
     eprintln!("Failed to run {program}. {error}");
-    ApiError::new(if error.kind() == io::ErrorKind::TimedOut {
+    ApiError::new(if error.kind() == io::ErrorKind::InvalidData {
+        ApiErrorKind::InvalidResponse
+    } else if error.kind() == io::ErrorKind::TimedOut {
         ApiErrorKind::Timeout
     } else {
         ApiErrorKind::Connection
@@ -93,12 +103,38 @@ pub fn print_tail(label: &str, text: &str, credentials: &Credentials) {
     eprintln!("Tail of {label}: {}", &safe[tail..]);
 }
 
+fn stderr_tail(root: &Path) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 64 * 1024;
+    let mut file = File::open(root.join("stderr"))?;
+    let start = file.metadata()?.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 pub fn print_stderr(program: &str, root: &Path, credentials: &Credentials) {
-    if let Ok(bytes) = fs::read(root.join("stderr")) {
+    if let Ok(bytes) = stderr_tail(root) {
         print_tail(
             &format!("{program} stderr"),
             &String::from_utf8_lossy(&bytes),
             credentials,
         );
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn large_streams_preserve_exit_status_and_stderr_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "head -c 16777217 /dev/zero; head -c 16777217 /dev/zero >&2; echo diagnostic >&2; exit 7",
+    ]);
+    let error = execute(command, root.path(), "", TIMEOUT).unwrap_err();
+    assert!(error.to_string().contains("exit status: 7"), "{error}");
+    let tail = stderr_tail(root.path()).unwrap();
+    assert_eq!(tail.len(), 64 * 1024);
+    assert!(tail.ends_with(b"diagnostic\n"));
 }

@@ -455,7 +455,7 @@ fn lease_blocks_release_until_reclaimed_and_forgetting_finishes_first() {
     });
     let run = sdk
         .0
-        .commit_reflection_lease(&lease, outcome, "fake")
+        .commit_reflection_lease(&lease, &outcome, "fake")
         .unwrap();
     assert!(matches!(
         run.result,

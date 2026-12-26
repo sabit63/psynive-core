@@ -139,6 +139,7 @@ fn rejection(reason: AdminRejection) -> String {
             "No evidence link between the specified value and trace.".into()
         }
         AdminRejection::NoEvidence => "No evidence for the specified value.".into(),
+        _ => "Admin change rejected (unknown reason).".into(),
     }
 }
 

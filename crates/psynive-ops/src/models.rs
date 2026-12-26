@@ -10,6 +10,16 @@ use std::{
 
 const REDACTED: &str = "[redacted]";
 
+// JSON diagnostics can include rejected values and duplicate or unknown keys.
+pub(super) fn safe_error(error: psynive_core::Error) -> psynive_core::Error {
+    match error {
+        psynive_core::Error::Json(_) => {
+            psynive_core::Error::Invalid("models.json syntax, fields or types")
+        }
+        other => other,
+    }
+}
+
 pub(super) const SECTIONS: [&str; 4] = ["reflection", "consolidation", "vector", "knowledge"];
 
 pub(super) fn command(matches: &clap::ArgMatches) -> Result<String> {
@@ -176,8 +186,10 @@ fn update(
 fn read(path: &Path) -> Result<Option<Value>> {
     match fs::read(path) {
         Ok(bytes) => {
-            ModelsJson::parse(&bytes)?;
-            Ok(Some(serde_json::from_slice(&bytes)?))
+            ModelsJson::parse(&bytes).map_err(safe_error)?;
+            Ok(Some(
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid models.json.")?,
+            ))
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
@@ -185,8 +197,9 @@ fn read(path: &Path) -> Result<Option<Value>> {
 }
 
 fn validate(bytes: &[u8], seed: &Seed, source: &str) -> Result<()> {
-    let models = ModelsJson::parse(bytes)?;
-    let sections: serde_json::Map<String, Value> = serde_json::from_slice(bytes)?;
+    let models = ModelsJson::parse(bytes).map_err(safe_error)?;
+    let sections: serde_json::Map<String, Value> =
+        serde_json::from_slice(bytes).map_err(|_| "Invalid models.json.")?;
     for (name, section) in &sections {
         if !SECTIONS.contains(&name.as_str()) {
             return Err(
