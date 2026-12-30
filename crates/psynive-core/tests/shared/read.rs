@@ -519,3 +519,197 @@ fn cursor_limits_apply_before_decoding_and_ids_must_be_consistent() {
         }
     }
 }
+
+#[test]
+fn admin_delete_records_single_and_cascading_impacts() {
+    for cascade in [false, true] {
+        let (_dir, sdk) = fixture();
+        let c = &Cancel::new();
+        for day in 1..=6 {
+            save(
+                &sdk,
+                &format!("s{day}"),
+                day * 86_400_000,
+                "question",
+                "reply",
+            );
+        }
+        let ids = alice_traces(&sdk);
+        let sources = apply(
+            &sdk.0,
+            &ids,
+            vec![
+                create(ProposedScope::Partner, "First.", &ids[..3]),
+                create(ProposedScope::Partner, "Second.", &ids[3..]),
+            ],
+        );
+        let mut beliefs = vec![sources[0]];
+        if cascade {
+            beliefs.push(consolidation::merge(&sdk.0, &sources));
+        }
+        let change = AdminChange::DeleteBelief {
+            belief_id: sources[0],
+        };
+        let expected = AdminImpact {
+            beliefs,
+            links: 3,
+            replacements: 0,
+            exceptions: 0,
+        };
+        let before = sdk.list_beliefs("alice").unwrap();
+        let base = sdk.0.state_version().unwrap();
+        let AdminOutcome::Accepted {
+            state_version,
+            impact,
+        } = sdk.preview_admin_change(&change, c).unwrap()
+        else {
+            panic!("expected valid deletion")
+        };
+        assert_eq!(state_version, base);
+        assert_eq!(impact, expected);
+        assert_eq!(sdk.list_beliefs("alice").unwrap(), before);
+        assert_eq!(
+            sdk.apply_admin_change(&change, state_version, c).unwrap(),
+            AdminOutcome::Accepted {
+                state_version: base + 1,
+                impact: expected.clone()
+            }
+        );
+        assert_eq!(sdk.0.state_version().unwrap(), base + 1);
+        let remaining: Vec<_> = sdk
+            .list_beliefs("alice")
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(remaining, [before[0].id, sources[1]]);
+        let history = sdk.list_history("alice", None).unwrap();
+        let HistoryEvent::Admin(event) = &history.events[0] else {
+            panic!("missing admin event")
+        };
+        assert_eq!(event.state_version, base + 1);
+        assert_eq!(event.change, change);
+        assert_eq!(event.impact, expected);
+        assert_eq!(
+            sdk.apply_admin_change(&change, base, c).unwrap(),
+            AdminOutcome::Rejected(AdminRejection::StaleVersion {
+                expected: base,
+                actual: base + 1
+            })
+        );
+    }
+}
+
+#[test]
+fn admin_delete_rejects_seed_and_unknown_beliefs() {
+    let (_dir, sdk) = fixture();
+    let c = &Cancel::new();
+    let base = sdk.0.state_version().unwrap();
+    let seed = sdk.list_beliefs("alice").unwrap()[0].id;
+    for (belief_id, reason) in [
+        (seed, AdminRejection::SeedBelief),
+        (BeliefId(999), AdminRejection::UnknownBelief),
+    ] {
+        let change = AdminChange::DeleteBelief { belief_id };
+        let rejected = AdminOutcome::Rejected(reason);
+        assert_eq!(sdk.preview_admin_change(&change, c).unwrap(), rejected);
+        assert_eq!(sdk.apply_admin_change(&change, base, c).unwrap(), rejected);
+    }
+    assert_eq!(sdk.0.state_version().unwrap(), base);
+}
+
+fn learned_deletion(sdk: &SharedPersona) -> AdminChange {
+    save(sdk, "s1", 1, "question", "reply");
+    let ids = alice_traces(sdk);
+    let belief_id = apply(
+        &sdk.0,
+        &ids,
+        vec![create(ProposedScope::Partner, "First.", &ids)],
+    )[0];
+    AdminChange::DeleteBelief { belief_id }
+}
+
+fn pending_reply(sdk: &SharedPersona, ttl: Duration) -> ReflectionAttempt {
+    use crate::tests::reflection::{EMPTY, Fake};
+    let c = &Cancel::new();
+    save(sdk, "s2", 3, "another question", "reply");
+    let AcquireReflection::Acquired(lease) =
+        sdk.acquire_reflection_lease(u32::MAX, ttl, c).unwrap()
+    else {
+        panic!("expected reflection lease")
+    };
+    lease.generate(&Fake::new(&[EMPTY]), std::num::NonZeroU32::MAX, c)
+}
+
+#[test]
+fn admin_delete_can_preview_but_cannot_apply_during_learning() {
+    let (_dir, sdk) = fixture();
+    let c = &Cancel::new();
+    let change = learned_deletion(&sdk);
+    let attempt = pending_reply(&sdk, Duration::from_secs(90));
+    let AdminOutcome::Accepted { state_version, .. } =
+        sdk.preview_admin_change(&change, c).unwrap()
+    else {
+        panic!("expected valid deletion")
+    };
+    assert!(matches!(
+        sdk.apply_admin_change(&change, state_version, c),
+        Err(Error::Leased)
+    ));
+    assert_eq!(sdk.0.state_version().unwrap(), state_version);
+    assert_eq!(
+        sdk.commit_reflection_attempt(&attempt).unwrap().result,
+        ReflectionResult::NoProposal
+    );
+}
+
+#[test]
+fn rejected_admin_delete_preserves_expired_reply() {
+    let (_dir, sdk) = fixture();
+    let change = learned_deletion(&sdk);
+    let attempt = pending_reply(&sdk, Duration::ZERO);
+    let actual = sdk.0.state_version().unwrap();
+    let expected = actual - 1;
+    assert_eq!(
+        sdk.apply_admin_change(&change, expected, &Cancel::new())
+            .unwrap(),
+        AdminOutcome::Rejected(AdminRejection::StaleVersion { expected, actual })
+    );
+    assert_eq!(
+        sdk.commit_reflection_attempt(&attempt).unwrap().result,
+        ReflectionResult::NoProposal
+    );
+}
+
+#[test]
+fn accepted_admin_delete_reclaims_expired_lease() {
+    let (_dir, sdk) = fixture();
+    let change = learned_deletion(&sdk);
+    let attempt = pending_reply(&sdk, Duration::ZERO);
+    let base = sdk.0.state_version().unwrap();
+    assert!(matches!(
+        sdk.apply_admin_change(&change, base, &Cancel::new())
+            .unwrap(),
+        AdminOutcome::Accepted { .. }
+    ));
+    assert_eq!(
+        sdk.commit_reflection_attempt(&attempt).unwrap().result,
+        ReflectionResult::Rejected(Rejection::LeaseLost)
+    );
+}
+
+#[test]
+fn cancelled_admin_delete_preserves_version_and_history() {
+    let (_dir, sdk) = fixture();
+    let change = learned_deletion(&sdk);
+    let base = sdk.0.state_version().unwrap();
+    let events = sdk.0.list_admin_events().unwrap();
+    let c = Cancel::new();
+    c.cancel();
+    assert!(matches!(
+        sdk.apply_admin_change(&change, base, &c),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+    assert_eq!(sdk.0.state_version().unwrap(), base);
+    assert_eq!(sdk.0.list_admin_events().unwrap(), events);
+}

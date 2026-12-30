@@ -146,7 +146,20 @@ impl Psynive {
         change: &AdminChange,
         base_version: u64,
     ) -> Result<AdminOutcome> {
+        self.apply_admin_change_inner(change, base_version, false)
+    }
+
+    pub(crate) fn apply_admin_change_inner(
+        &self,
+        change: &AdminChange,
+        base_version: u64,
+        check_lease: bool,
+    ) -> Result<AdminOutcome> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        if check_lease {
+            // Reclaim expired leases only if the correction commits.
+            self.ensure_unleased()?;
+        }
         let actual = self.state_version()?;
         if actual != base_version {
             return Ok(AdminOutcome::Rejected(AdminRejection::StaleVersion {

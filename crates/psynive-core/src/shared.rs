@@ -13,12 +13,12 @@ pub use read::{
 pub use turn::{ContextDelivery, SharedTurnSelection, TurnMessage};
 
 use crate::{
-    AcquireConsolidation, AcquireReflection, BeliefScope, Cancel, ConsolidationAttempt,
-    ConsolidationLease, ConsolidationRun, ConsolidationStatus, Embedding, Error, FindMemoriesInput,
-    ForgetCheck, ForgetPreview, ForgetReport, InputId, LeaseOutcome, MemoryItem, MemoryPage,
-    NewBackground, Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result,
-    SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput, SearchMemoriesOutput,
-    Seed, SeedTemplate, Trace,
+    AcquireConsolidation, AcquireReflection, AdminChange, AdminOutcome, BeliefScope, Cancel,
+    ConsolidationAttempt, ConsolidationLease, ConsolidationRun, ConsolidationStatus, Embedding,
+    Error, FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LeaseOutcome,
+    MemoryItem, MemoryPage, NewBackground, Psynive, ReflectionAttempt, ReflectionRun,
+    ReflectionStatus, Result, SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput,
+    SearchMemoriesOutput, Seed, SeedTemplate, Trace,
 };
 use memnive_core::{Core, ScopeId};
 use rusqlite::Connection;
@@ -414,6 +414,43 @@ impl SharedPersona {
     ) -> Result<Vec<MemoryItem>> {
         self.ready(cancel)?
             .memory_context(partner, input_id, before, after, cancel)
+    }
+
+    /// Finishes pending releases and forgetting, then previews a correction
+    /// without reserving the affected records. Hosts must verify administrator
+    /// authorization because the preview covers the entire persona.
+    ///
+    /// # Errors
+    /// Fails on cancellation or errors recovering pending work or reading the plan.
+    pub fn preview_admin_change(
+        &self,
+        change: &AdminChange,
+        cancel: &Cancel,
+    ) -> Result<AdminOutcome> {
+        let sdk = self.ready(cancel)?;
+        sdk.finish_all_forgetting(cancel)?;
+        cancel.check()?;
+        sdk.preview_admin_change(change)
+    }
+
+    /// Finishes pending releases and forgetting, then applies a correction at
+    /// the version returned by [`Self::preview_admin_change`]. Hosts must verify
+    /// administrator authorization because changes can affect the entire persona.
+    /// Version conflicts are returned as rejections.
+    ///
+    /// # Errors
+    /// Returns [`Error::Leased`] if the transaction finds an active learning lease.
+    /// Also fails on cancellation or a store error during recovery or application.
+    pub fn apply_admin_change(
+        &self,
+        change: &AdminChange,
+        base_version: u64,
+        cancel: &Cancel,
+    ) -> Result<AdminOutcome> {
+        let sdk = self.ready(cancel)?;
+        sdk.finish_all_forgetting(cancel)?;
+        cancel.check()?;
+        sdk.apply_admin_change_inner(change, base_version, true)
     }
 
     /// Computes the deletion plan for the selected partner originals without reserving them.

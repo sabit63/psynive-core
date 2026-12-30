@@ -251,6 +251,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 記憶を引く | `search_memories(input, cancel)`、`find_memories`、`memory_context` | この人格の Scope から読む（5.6.1）。`SharedPersona::search_memories` は埋め込み引数を持たず、語の一致だけで探す |
 | 原文を 1 件読む | `get_memory(partner, input_id, cancel)` | `find_memories` と同じ範囲から、指定の相手の発言・応答・覚え書き・背景または共通の背景を `MemoryItem` で返す。該当なし、忘却済み、本文の片づけ済み、ほかの相手や人格だけに見える原文は `None` を返す |
 | 考えと価値観 | `list_beliefs(partner)`、`list_values()` | 単体と同じ。共通と指定の相手の考えを、Seed と棄却済みも含め、状態、支持・反証の集計、置き換えた元の ID とともに返す。価値観は Seed の段階と現在の段階を返す |
+| 人の操作 | `SharedPersona::preview_admin_change(change, cancel)`、`SharedPersona::apply_admin_change(change, base_version, cancel)` | 人格全体を対象に影響を下見し、版を照合して適用する。ホストはどちらの呼出しでも管理権限を確認する（5.11） |
 | 変化の履歴 | `list_history(partner, before_version)` | 指定の相手の提案と忘却（`EvolutionEvent`）、人格共通のまとめ（`ConsolidationEvent`）と人の操作（`AdminEvent`）を版の降順に最大 20 件、`HistoryPage` で返す。最初は `None`、続きは `next_before_version` を渡し、その版を含めずに読む |
 | 考えの根拠 | `list_belief_evidence(partner, belief_id, cursor, cancel)` | 指定の考えと、棄却していないまとめの元に結んだ、指定の相手の本文が読める発言を `BeliefEvidencePage.items` に最大 20 件返す。発言時刻の古い順、同時刻なら痕跡 ID の昇順。発言ごとに 1 件の `BeliefEvidenceItem` に全リンク（考えの ID、支持・反証、痕跡の ID）、会話の ID、発言、残っていれば応答をまとめる。最初は `None`、続きは `next_cursor` をそのまま渡す。別の人格・相手・考えのカーソルは `Error::Invalid("cursor")` で拒む |
 | 会話の一覧 | `list_conversations(partner, cursor, cancel)` | 指定の相手の発言と応答を組にし、最大 20 組をページ内で会話ごとにまとめて `ConversationPage` で返す。最初は `None`、続きは同じ人格と相手で `next_cursor` を渡す |
@@ -757,6 +758,10 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 ### 5.11 人の手で取り消す操作
 
 ホストは、`AdminChange` を `preview_admin_change` に渡す。下見と適用は、`AdminOutcome::Accepted` に版と影響（`AdminImpact`）、`Rejected` に理由（`AdminRejection`）を返す。版は下見では現在の版、適用では適用後の版である。影響は、削除する考えの ID、証拠の結びつきの数、取って代わる関係の数、例外の対応の数である。例外の対応の数を持たない前の記録は、0 と読む。そのため、前の記録の `DeleteBelief` が消した例外の対応は、履歴の数に出ない。
+
+`SharedPersona::preview_admin_change` と `SharedPersona::apply_admin_change` は、先に中断した本文削除と忘却を完了する。どちらも相手の範囲に限らず人格全体を対象とするため、ホストは呼出し前にその人格の管理権限を確認する。
+
+下見は学びのリースが有効でもできる。適用時は `BEGIN IMMEDIATE` で始めた同じトランザクション内で、版の照合より先にリースを確認する。有効なリースがあれば `Error::Leased` を返す。期限切れのリースの削除は、変更と履歴の書込みとともに確定する。適用を拒んだ場合は削除も取り消すため、元のリースの応答を引き続き受け付けられる。
 
 | 操作 | 指定と範囲 |
 |---|---|
