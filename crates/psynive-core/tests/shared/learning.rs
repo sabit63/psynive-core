@@ -223,6 +223,8 @@ fn a_large_paste_uses_fenced_pieces_and_only_excerpts_context() {
                 query: "next".into(),
                 belief_budget: None,
                 min_similarity: None,
+                preferred_directory: None,
+                lexical_filter: None,
             },
             c,
         )

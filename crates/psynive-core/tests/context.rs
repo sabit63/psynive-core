@@ -8,6 +8,8 @@ fn input(partner: &str, query: &str) -> TurnContextInput {
         query: query.into(),
         belief_budget: None,
         min_similarity: None,
+        preferred_directory: None,
+        lexical_filter: None,
     }
 }
 
@@ -873,6 +875,8 @@ fn notes_are_partner_scoped_ordered_deduplicated_and_forgotten() {
                 query: "父".into(),
                 belief_budget: None,
                 min_similarity: None,
+                preferred_directory: None,
+                lexical_filter: None,
             },
             None,
             &Cancel::new(),

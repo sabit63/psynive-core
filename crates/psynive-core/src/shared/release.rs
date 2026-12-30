@@ -174,10 +174,17 @@ impl Psynive {
             self.memory.forget(scope, &ids, cancel)?;
         }
         cancel.check()?;
-        self.db.execute(
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM shared_turn_directory WHERE utterance_id IN
+             (SELECT utterance_id FROM shared_turn WHERE text_state = 'releasing')",
+            [],
+        )?;
+        tx.execute(
             "UPDATE shared_turn SET text_state = 'released' WHERE text_state = 'releasing'",
             [],
         )?;
+        tx.commit()?;
         Ok(())
     }
 }

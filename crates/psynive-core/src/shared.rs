@@ -372,6 +372,7 @@ impl SharedPersona {
         embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
     ) -> Result<SearchBackgroundsOutput> {
+        crate::context::validate_lexical_filter(input.lexical_filter)?;
         let sdk = self.ready(cancel)?;
         let scopes = sdk.background_scopes(input.partner_id, cancel)?;
         sdk.matching_background(&scopes, input, embedding, cancel)

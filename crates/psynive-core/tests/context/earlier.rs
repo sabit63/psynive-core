@@ -123,6 +123,10 @@ fn search_and_belief_evidence_skip_both_conversation_windows() {
     assert_eq!(ctx.earlier.last().unwrap().input_id, earlier.input_id);
     assert_eq!(ctx.recent[0].input_id, recent.input_id);
     assert!(ctx.memories.is_empty());
+    assert_eq!(ctx.earlier_deduped_memories, 2);
+    let unmatched = context(&sdk, "alice", "zucchini");
+    assert!(unmatched.memories.is_empty());
+    assert_eq!(unmatched.earlier_deduped_memories, 0);
     let said = &ctx.beliefs[1].said;
     assert_eq!(said.len(), 1);
     assert_eq!(said[0].occurred_at, 0);
@@ -161,6 +165,7 @@ fn selection_leaves_omitted_messages_available_for_search_and_belief_evidence() 
     assert_eq!(ctx.recent[0].input_id, recent.input_id);
     assert_eq!(ctx.memories.len(), 1);
     assert_eq!(ctx.memories[0].input_id, omitted.input_id);
+    assert_eq!(ctx.earlier_deduped_memories, 2);
     let belief = ctx.beliefs.iter().find(|b| b.id == id).unwrap();
     assert_eq!(belief.said.last().unwrap().input_id, omitted.input_id);
 }

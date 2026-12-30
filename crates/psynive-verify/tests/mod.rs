@@ -244,6 +244,8 @@ fn reads_seed_and_runs_all_ten_scripts_offline() {
                 query: String::new(),
                 belief_budget: None,
                 min_similarity: None,
+                preferred_directory: None,
+                lexical_filter: None,
             },
             None,
             &psynive_core::Cancel::new(),

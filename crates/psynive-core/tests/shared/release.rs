@@ -88,6 +88,8 @@ fn input(session: &str) -> TurnContextInput {
         query: "Question1".into(),
         belief_budget: None,
         min_similarity: None,
+        preferred_directory: None,
+        lexical_filter: None,
     }
 }
 

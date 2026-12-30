@@ -32,6 +32,8 @@
 //!         query: message.text,
 //!         belief_budget: None,
 //!         min_similarity: None,
+//!         preferred_directory: None,
+//!         lexical_filter: None,
 //!     }, None, &cancel)?;
 //!     assert!(context.recent.iter().any(|m| m.input_id == trace.input_id));
 //!     sdk.record_turn(&TurnInput {
@@ -109,9 +111,9 @@ pub use lease::{
 };
 pub use markdown::fence;
 pub use memnive_core::{
-    ApiError, ApiErrorKind, Cancel, Embedder, Generator, HttpGenerator, InputId, LlmMarkReason,
-    LlmStepOutcome, MAX_USAGE_INTERVALS, Period, ScopeId, SemanticSearch, TargetId, TokenUsage,
-    VectorTarget,
+    ApiError, ApiErrorKind, Cancel, Embedder, Generator, HttpGenerator, InputId, LexicalFilter,
+    LlmMarkReason, LlmStepOutcome, MAX_USAGE_INTERVALS, Period, ScopeId, SemanticSearch, TargetId,
+    TokenUsage, VectorTarget,
 };
 pub use memories::{
     FindMemoriesInput, MemoryItem, MemoryPage, MemorySource, MemoryTargets, SearchMemoriesInput,
@@ -352,15 +354,16 @@ impl Psynive {
             || !db.table_exists(None, "reflection_input_rejected")?
             || !db.table_exists(None, "reflection_probe")?
             || !db.table_exists(None, "vector_lease")?
+            || (shared && !db.table_exists(None, "shared_turn_directory")?)
             || !has_required_indexes(&db)?
         {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let found = check_schema(&tx, version, true)?;
             tx.execute_batch(include_str!("schema.sql"))?;
+            if shared {
+                tx.execute_batch(include_str!("shared.sql"))?;
+            }
             if found != version {
-                if shared {
-                    tx.execute_batch(include_str!("shared.sql"))?;
-                }
                 tx.pragma_update(None, "user_version", version)?;
             }
             tx.commit()?;

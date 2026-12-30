@@ -52,6 +52,8 @@ fn context(sdk: &SharedPersona, c: &Cancel) -> TurnContext {
             query: "Beacon".into(),
             belief_budget: None,
             min_similarity: None,
+            preferred_directory: None,
+            lexical_filter: None,
         },
         c,
     )

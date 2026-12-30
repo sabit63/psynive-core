@@ -67,6 +67,8 @@ fn budgeted(sdk: &Psynive, partner: &str, budget: usize) -> TurnContext {
             query: String::new(),
             belief_budget: Some(budget),
             min_similarity: None,
+            preferred_directory: None,
+            lexical_filter: None,
         },
         None,
         &Cancel::new(),

@@ -85,6 +85,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 | 手順の進み具合 | `reflection_failure`、`reflection_too_large`、`reflection_input_rejected`、`consolidation_state`、`consolidation_exception`、`consolidation_recognition`、`consolidation_truncation` | 相手ごとの内省の失敗回数と、入力が大きすぎた相手の必要なバイト数、入力拒否の印と、まとめで検討済みの入力、答えた例外の束、例外かを答えた組の控えと、材料ごとの打ち切り回数。これらの更新だけでは、版は進まない |
 | 共有時の Scope | `shared_material` | 覚え書きと背景の用途名をホスト側の Scope ID に対応づける。会話の Scope は `partner` に記す |
 | 共有時のターン | `shared_turn`、`shared_text_trace` | 発言・応答の組、再送の鍵、本文の状態と読み位置を記す。ビュー `shared_text_trace` は本文が `present` の発言に対応する痕跡だけを返す |
+| 共有時のディレクトリ | `shared_turn_directory` | 鍵を指定した組だけ、発言の ID（`utterance_id`）に 32 バイトの鍵（`directory_key`）を結ぶ |
 | 埋め込みの実行権 | `vector_lease` | 人格ごとに 1 行。トークン、相手、取得時刻と期限を持つ（5.8.1） |
 | 学びの実行権 | `learning_lease` | 内省とまとめで共用する 1 行。種別、トークン、内省なら相手と会話、取得時刻と期限を持つ（5.9） |
 | モデル呼出し | `llm_usage`、`reflection_probe` | 内省とまとめる手順で、実際にモデルを呼んだ回ごとに、種類、相手、提供元とモデルの ID、開始時刻、所要時間、API の成否と失敗理由、人格への適用結果、使用量を記す。許可されなかった回は、記さない |
@@ -116,7 +117,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 公開する型は [lib.rs](../../crates/psynive-core/src/lib.rs) にまとめている。`Result<T>` の失敗は `Error` である。`Invalid` は不正な欄、`Memory`、`Sqlite`、`Json`、`Io` は元のエラーを持つ。`is_in_use()` が真なのは `Memory(memnive_core::Error::InUse)` だけで、学びの実行権を取れない `Leased` や確定待ちを打ち切った `CommitInUse` とは区別する。提案や人の操作の却下は、各操作の戻り値で理由を返す。
 
-`ScopeId` は `memnive-core` から再エクスポートしており、`psynive_core::ScopeId` として使える。[Error::is_cancelled()](../../crates/psynive-core/src/error.rs) は `Error::Memory(memnive_core::Error::Cancelled)` のときだけ真を返す。提案の却下理由 [Rejection](../../crates/psynive-core/src/proposal.rs) も `std::error::Error` を実装する。
+`ScopeId` と `LexicalFilter` は `memnive-core` から再エクスポートしており、`psynive_core::ScopeId` と `psynive_core::LexicalFilter` として使える。[Error::is_cancelled()](../../crates/psynive-core/src/error.rs) は `Error::Memory(memnive_core::Error::Cancelled)` のときだけ真を返す。提案の却下理由 [Rejection](../../crates/psynive-core/src/proposal.rs) も `std::error::Error` を実装する。
 
 次の公開 enum 18 件は `#[non_exhaustive]` である。SDK の外から `match` するときは、将来の追加に備え `_` の分岐を用意する。
 
@@ -152,7 +153,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 ### ホストの役割
 
-ホストは、相手と会話の ID を指定し、忘却の確認中は保存を止める。単体では `Psynive` で発言と応答を個別に保存する。ホストの DB を借りる場合は `SharedPersona::commit_turn` に 2 つの `TurnMessage` を渡す。
+ホストは、相手と会話の ID を指定し、忘却の確認中は保存を止める。単体では `Psynive` で発言と応答を個別に保存する。ホストの DB を借りる場合は `SharedPersona::commit_turn` か `SharedPersona::commit_turn_with_directory` に 2 つの `TurnMessage` を渡す。
 
 材料を文にするのは、アダプタである。`fence` は、本文の中で最も長く続く backtick より長い（3 つ以上の）フェンスを返す。発言をこれで囲めば、本文が見出しを偽れない。
 
@@ -229,13 +230,14 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - **ホストに知らせること。** `scope_bindings` は、この人格の Scope の ID と用途（`ScopePurpose`: 会話とその相手、覚え書きとその相手、背景と共通か相手か）を返す。ホストは、Scope の作成や書込みのあとにこれを読み、自分の設定に対応を持つ。SDK が作る Scope の名前の形は、`is_shared_scope_name` で見分ける。この形の名前は、対応のないものも含めて、ほかの用途に使わない。
 - **使用量。** `SharedPersona` でも `llm_usage` と `llm_usage_by_interval` を使える。`SharedPersona::inspect_llm_usage` と `SharedPersona::inspect_llm_usage_by_interval` は、ホストの DB を開かずに、既存の `persona.db` を読み取り専用で集計する。版が 0 でユーザーの表がなければ空の一覧を返す。いずれも原文の片づけを再開しない。
 - **復旧時の操作。** ホストの DB を閉じたまま、既存の `persona.db` を移行せずに使える。[SharedPersona::inspect_seed(dir)](../../crates/psynive-core/src/shared/inspect.rs) は `persona.db` を読み取り専用で開き、取り込んだ Seed を返す。未取り込みなら `Error::SeedMissing` を返す。`SharedPersona::inspect_scope_bindings(dir)` は登録済みの Scope と用途を読み取り専用で返す。版が 0 でユーザーテーブルがなければ空の一覧を返し、Scope ID の重複は拒む。`SharedPersona::abort_learning_lease(dir, &token)` は、内省・まとめのリースから `token()` で取得したトークンに一致するリースだけを解放し、解放できたときに `true` を返す。
-- **版。** 借りた DB の形の `persona.db` の `user_version` は `0x50530005` である。新規作成を除き、この版だけを開く。版が違えば移行せずに `Error::UnsupportedSchema` を返す。単体の入口は、借りた DB の人格の `persona.db` を開かない。逆も同じである。原文の ID が、別の DB を指しているためである。単体の `Persona::delete` と `Persona::reset` も、下見と実行のどちらでも、借りた DB の人格を拒む（`Error::UnsupportedSchema`）。`force` でも拒む。ホストの DB に原文を残したまま、Scope の対応と忘却の控えを失うためである。
+- **版。** 借りた DB の形の `persona.db` の `user_version` は `0x50530005` である。新規作成を除き、この版だけを開く。この版で `shared_turn_directory` がなければ、書込みのできる形で開くときに、版を変えずに表と索引を作る。版が違えば移行せずに `Error::UnsupportedSchema` を返す。単体の入口は、借りた DB の人格の `persona.db` を開かない。逆も同じである。原文の ID が、別の DB を指しているためである。単体の `Persona::delete` と `Persona::reset` も、下見と実行のどちらでも、借りた DB の人格を拒む（`Error::UnsupportedSchema`）。`force` でも拒む。ホストの DB に原文を残したまま、Scope の対応と忘却の控えを失うためである。
 
 | 用途 | 入口 | 動作 |
 |---|---|---|
 | 新しい人格のひな形 | `SharedPersona::seed_template(cancel)` | 中断した本文削除を復旧し、元の Seed と現在の共通の背景を `SeedTemplate` で返す。背景のページ間で同じスナップショットを保証しないため、取得中の書込みはホストが止める |
 | 応答の材料 | `prepare_turn_context`、`prepare_turn_context_with_selection` | 単体と同じ規則で材料を返す。ただし、指定の会話の原文は入れない（下の「応答の材料」）。埋め込みは使わず、背景も会話も語の一致だけで探す |
 | ターンの保存 | `commit_turn(partner, session, utterance, reply, delivery, cancel)` | 発言と応答を 1 組で保存し、痕跡を記す。発言、応答の順に 2 つの `InputId` を返す。人格の文脈を渡せたとホストが確かめたときは `ContextDelivery::Supplied`、渡せなかったときや分からないときは `ContextDelivery::NotSupplied` を渡す |
+| ディレクトリを添えて保存 | `commit_turn_with_directory(partner, session, utterance, reply, delivery, directory_key, cancel)` | `directory_key: Option<[u8; 32]>` を受け取る。`None` は `commit_turn` と同じ。返す ID と再送の規則も同じ |
 | 内省 | `acquire_reflection_lease`、`commit_reflection_attempt` | 実行権を取って材料を作り、生成と確認の結果をまとめて確定する（5.9） |
 | まとめの待機確認 | `consolidation_status(input_limit_bytes, cancel)` | DB に書き込まず、実行権の有無と入力の状態を `ConsolidationStatus` で返す（5.9） |
 | まとめる手順 | `acquire_consolidation_lease`、`commit_consolidation_attempt`、`commit_consolidation_lease` | 実行権を取得し、生成した試行または手動の結果を確定する（5.4、5.9） |
@@ -265,6 +267,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 - **文脈の受け渡し。** `ConversationTurn` と `BeliefEvidenceItem` の `context_delivery` は、応答のためにホストが人格の文脈を渡せたときは `ContextDelivery::Supplied`、渡せなかったときや確認できなかったときは `ContextDelivery::NotSupplied`。応答の本文が残っていない根拠にも保存時の印を返す。
 - **`list_conversations`** は借りた DB の形で、発言と応答の両方の本文が読める組だけを、終了時刻の新しい順、同時刻なら後に保存した順で選ぶ。保存の途中、片づけ済み、片方でも忘却済みの組は出さない。会話はページ内で最初の組が出た順に並び、複数のページにまたがる会話は `session_id` でつなげられる。続きでは最初のページのあとに保存した組を除き、いま読めるかを照合し直す。
 - **ターンの記録。** 借りた DB の形だけが、`persona.db` の `shared_turn` に、保存の済んだターンを 1 組 1 行で持つ。本文がなくても組をたどれるように、相手、発言と応答の原文の ID、ホストの鍵 2 つ、終了時刻、文脈を渡せたかの印、本文の状態（`present`、`releasing`、`released`）を記す。分けて読む発言には、どこまで読んだかをバイト数（`read_bytes`、初めは 0）で持つ。終了時刻は応答の元の時刻で、同時刻なら表に書いた順とする。出所と痕跡と同じトランザクションで記し、呼び直しても最初の印を変えない。
+- **ディレクトリの鍵。** ホストが同じディレクトリを見分けるために渡す。SDK は鍵の中身を解釈せず、応答の材料を選ぶときに一致だけを見る（5.6）。組と同じトランザクションで記し、鍵がない場合も含めて初回の保存で決める。再送では追加も変更もしない。発言か応答のどちらかを忘却したときと、本文の片づけを終えて `released` にするときに、その組の鍵を消す。
 - **学び。** ホストは実行権を取り、人格を閉じたまま別のスレッドでモデルを呼び、同じ人格を開き直して結果を確定できる。まとめの結果も借りて確定し、エラーのときは同じ結果でやり直せる。呼出し中も保存と忘却を受け付ける。保存だけでは版は進まない。忘却で版が進むと、忘却前の材料から作った提案は確定のときに `StaleVersion` で却下する。
 - **期限で手放す仮説。** `release_turn_text` は、本文を残す組を決める前に、その相手に限った仮説と、内省が棄てた仮説（`Archived`）を調べる。その相手の内省済みの発言のうちいちばん新しいものが、最後に支持を結んだ発言より 90 日以上あとなら、仮説を消す。どちらも発言時刻で比べる。途中まで読んだ発言を最新の内省済みの発言には数えない。内省を待つ発言や、時間の経過だけでは期限は進まない。
   - Seed、共通の考え、確立した考えは消さない。まとめの元（`belief_source`）と、まとめるときに読んだ考え（`belief_read`）も残す。
@@ -284,7 +287,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
   - DB を前の時点に戻すときは、`persona.db` も 1 組で戻す。
   - 環境を登録するたびに自分の控えを作り直すホストは、人格を開いたあとにも作り直す。
   - ハンドルを捨てれば、SDK は DB への参照を持たない。
-- **背景を意味でも探す。** 借りた DB の形では、SDK は Vector を作らない。ホストが、`scope_bindings` の返す背景の Scope（`ScopePurpose::Background`）に対して、自分の巡回で Vector を作る。会話と覚え書きの Scope は対象にしない。`search_backgrounds` は、背景を許した `Embedding`（`materials.background`）を受け取ったときだけ、語の一致に意味の一致を足す。渡さなければ語の一致だけで探す。近さの下限は、入力、`Embedding`、`memnive-core` の既定の順に決める。問いの Vector をホストのメモリ上のキャッシュに置くかどうかは、入力の `query_vector_cache` で選び、既定では置かない。問いの埋め込みが失敗したとき（時間切れを含む）は、語の一致の結果を返し、`semantic` に失敗を返す。`Cancel` が立つと、検索の全体を `Cancelled` で止める。問いが空白だけのときと、背景の Scope がないときは、何も返さず、埋め込みも呼ばない。検索自体は相手・会話を登録せず、検索結果も保存しない。ただし、中断した本文削除があれば、検索に先立って `finish_releases` で復旧する。応答の材料（`prepare_turn_context`）とは別の呼出しなので、ホストは、語の一致で材料を得たあとに、残りの時間で意味の一致を足せる。
+- **背景を意味でも探す。** 借りた DB の形では、SDK は Vector を作らない。ホストが、`scope_bindings` の返す背景の Scope（`ScopePurpose::Background`）に対して、自分の巡回で Vector を作る。会話と覚え書きの Scope は対象にしない。`SearchBackgroundsInput.lexical_filter` で、応答用の文脈と同じように一致を絞れる（5.6）。`search_backgrounds` は、背景を許した `Embedding`（`materials.background`）を受け取ったときだけ、語の一致に意味の一致を足す。渡さなければ語の一致だけで探す。近さの下限は、入力、`Embedding`、`memnive-core` の既定の順に決める。問いの Vector をホストのメモリ上のキャッシュに置くかどうかは、入力の `query_vector_cache` で選び、既定では置かない。問いの埋め込みが失敗したとき（時間切れを含む）は、語の一致の結果を返し、`semantic` に失敗を返す。`Cancel` が立つと、検索の全体を `Cancelled` で止める。問いが空白だけのときと、背景の Scope がないときは、何も返さず、埋め込みも呼ばない。検索自体は相手・会話を登録せず、検索結果も保存しない。ただし、中断した本文削除があれば、検索に先立って `finish_releases` で復旧する。応答の材料（`prepare_turn_context`）とは別の呼出しなので、ホストは、語の一致で材料を得たあとに、残りの時間で意味の一致を足せる。
 - **ないもの。** 背景の知識グラフ、会話と覚え書きの埋め込み、SDK による Vector の作成、人格のフォルダの作成・削除・リセットは、借りた DB の形にはない。単体で育てた人格を移す入口もない。
 - **内省の入力が大きすぎるとき。** 発言を分けても 1 片に必要な大きさを取れなければ（5.9）、その相手の内省を止める。その入力に使った本文を片づけても、必要なバイト数の控えは残る。同じ上限でその相手の内省を再開するには、ホストが内省の失敗の記録を消す必要がある。
 - **残りうるもの。** Scope を作った直後、`persona.db` に記す前に止まると、空の予約名の Scope が DB に残る。SDK は、それを引き取らない。
@@ -464,19 +467,22 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 ### 5.6 応答用の文脈
 
-`prepare_turn_context` は、`TurnContextInput` の `partner_id`、`session_id`、`query`、`belief_budget`、`min_similarity` を使う。材料を次の欄に分ける。
+`prepare_turn_context` は、`TurnContextInput` の `partner_id`、`session_id`、`query`、`belief_budget`、`min_similarity`、`lexical_filter`、`preferred_directory` を使う。`TurnContextInput::default()` では、相手と会話の ID と問いは空の文字列で、残りはすべて `None` である。材料を次の欄に分ける。
 
 | `TurnContext` の欄 | 中身 |
 |---|---|
 | `profile`、`traits`、`values`、`voice` | プロフィール、気質（`ContextTrait`）、価値観（`ContextValue`）、普段の話し方 |
 | `beliefs` | 固定の Seed の全部と、変わりうる初期の考え、共通かその相手の考えのうち、確立していて選択に残ったもの |
+| `has_belief_candidates: bool` | 固定の Seed を除き、見送りと取って代わられたものを外したあと、文字予算を当てる前に、変わりうる初期の考えか学んだ考えの候補があるか。選択時にも分かり、予算で全部落ちても真のままである |
 | `replaced`、`withheld`、`omitted` | 取って代わられて外れたもの、反対で見送った共通のもの、文字予算で入らなかったものの ID を、それぞれ ID 順で返す |
 | `recent` | 指定の会話の、直近のやり取り |
-| `earlier` | その相手との、ほかの直近の会話の原文。単独の `Psynive` では、指定の会話より前のものに限る |
+| `earlier` | その相手との、ほかの会話から選んだ原文。単独の `Psynive` では、指定の会話より前のものに限る |
+| `same_directory_earlier: HashSet<InputId>` | 指定のディレクトリと鍵が一致する `earlier` の原文の ID。選択時は全候補、選択後は残ったものだけを対象とする。指定がないときと単独の `Psynive` では空 |
 | `host_replies` | 借りた DB で、`earlier` と `memories` のうちホストに帰属する応答の ID。配信を確認できなかった場合も含め、`ContextDelivery::NotSupplied` の応答が該当する。選択時は `earlier` の候補だけを対象とする。単独の `Psynive` では空 |
 | `earlier_pairs` | 借りた DB で、応答の ID から対になる発言の ID への対応。選択時は両方が `earlier` の候補にある組、選択後は両方が残った組だけを含む。単独の `Psynive` では空 |
 | `previously_available_earlier` | 借りた DB で、この相手と会話に、`ContextDelivery::Supplied` のターンの発言の痕跡が残っているときだけ値を持つ。その最後のターンの文脈を用意した時点で、すでに `earlier` の候補だったと見なす発言と応答の ID である。候補だったと見なすのは、応答の時刻とメモリの保存の時刻がどちらもそのターンの発言より前で、ターンの保存も先のものである。同じ時刻は含めない。実際に選ばれたか、届いたかは表さない。選択時は全候補、選択後は残ったものだけを含む。残っていない会話と、単独の `Psynive` では値がない |
-| `memories`、`semantic` | 問いで検索した過去の発言と、意味検索の状態 |
+| `memories`、`semantic` | 問いで検索した過去の発言と応答（組で添えた応答を含む）と、意味検索の状態 |
+| `earlier_deduped_memories: usize` | 会話の検索に直接当たり、`recent` か選択後の `earlier` にあるために外した原文の ID の数。同じ ID は 1 回だけ、応答を添える前、5 件に限る前に数える。選択時と会話を検索しないときは 0 |
 | `notes` | その相手についての、ホストの覚え書き |
 | `background` | 問いで検索した、共通と、その相手の背景 |
 
@@ -486,9 +492,21 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 借りた DB の形では、`recent` はいつも空で、指定の会話の原文を `memories` と `said` にも入れない（4 の「借りた DB で動く人格」）。`earlier` は、指定の会話の最初の痕跡で区切らず、指定の会話を除いた、その相手の全痕跡から選ぶ。指定の会話が始まったあとに、ほかの会話で話されたターンも入る。内省の `earlier` は区切ったままである。`earlier` では、3 会話と 20 発言を選ぶ前に、本文を片づけた発言を外す。`said` の証拠の発言は片づけの対象外であり、添える原文がなければ `Error::UtteranceMissing` を返す。`search_memories` と `find_memories` に片づけた原文は出ない。その ID を `memory_context` に渡すと `Error::UtteranceMissing` を返す。
 
+**ディレクトリを優先する。** 借りた DB で `TurnContextInput.preferred_directory: Option<[u8; 32]>` に鍵を指定すると、`earlier` と `memories` で同じ鍵の組を先に選ぶ。ほかの鍵の組と鍵がない組も使える。単独の `Psynive` では指定を使わない。
+
+- `earlier` は、3 会話と 20 発言に限る前に、鍵が一致する発言から上と同じ新しい順で選ぶ。空きがあれば、残りの発言から新しい順に会話を補い、選んだ会話の中から発言を補う。一致する発言があれば、間の発言が抜けることがあるため、選んだ各発言の直前と直後を 1 件ずつ読む。添えた応答の鍵は、その応答自身の組で調べる。重複を除き、返す順は上と同じく古い順である。一致する発言がなければ、通常の手順で選ぶ。
+- `memories` は、検索に当たった中から、指定の会話と重複を外したあと、5 件に限る前に、鍵が一致する発言と応答を先にする。一致するものの中でも、それ以外の中でも、検索の順を保つ。
+
 `Psynive::prepare_turn_context_with_selection` は、`earlier` の候補を古い順に `select` に渡す。`EarlierSelection.included` に ID がある候補だけを `earlier` に残し、`output` を結果と一緒に返す。`memories` と `said` からは、`recent` と選択後の `earlier` にある原文を除く。外した原文が `said` に入れば、その本文も文字予算に含める。
 
-会話用の Scope があり、問いに空白以外の文字があれば、その相手の会話用の Scope 全体から、原文を最大 20 件検索する。借りた DB の形では、外す会話が上位を占めてもほかの会話に届くように、最大 100 件検索する。上の条件に合わないものと、`recent` か `earlier` にあるものを除き、検索の順に 5 件まで返す。検索しなければ、`semantic` は `NotRequested` である。会話の埋め込みを許した `Embedding` を渡すと意味でも検索し、それ以外は語の一致だけで検索する。原文の Vector は `run_vector_step` で作る。会話と背景の検索では、問いの Vector を使い回せるときは使い回す。類似度の下限は 5.8.1 による。
+**問いに合う原文を絞る。** `TurnContextInput.lexical_filter` は会話と背景の検索に、`SearchBackgroundsInput.lexical_filter` は背景の検索に使う。どちらも `Option<LexicalFilter>` で、`None` なら `memnive_core::Core::search` で探す。`Some` なら `Core::search_relevant_memories` に渡し、1 つの箇所で、絞り込みに使える語が問いの語のうち `min_coverage` 以上の割合で一致したものか、意味で直接一致したものに限る。絞り込みに使えるのは、当たった原文が 5 件以下の語か、その原文自身を除いた出現率が `max_prevalence` 以下の語である。どちらの値も 0 以上 1 以下とし、範囲を外れれば、検索しないときでも `Error::Invalid("min_coverage")` か `Error::Invalid("max_prevalence")` を返す。
+
+会話用の Scope があり、問いに空白以外の文字があれば、その相手の会話用の Scope 全体から、原文を最大 20 件検索する。借りた DB の形では、外す会話が上位を占めてもほかの会話に届くように、最大 100 件検索する。上の条件に合わないものと、`recent` か `earlier` にあるものを除き、ディレクトリの優先を反映した検索の順に、添える応答を含めて 5 件まで返す。検索しなければ、`semantic` は `NotRequested` である。会話の埋め込みを許した `Embedding` を渡すと意味でも検索し、それ以外は語の一致だけで検索する。原文の Vector は `run_vector_step` で作る。会話と背景の検索では、問いの Vector を使い回せるときは使い回す。類似度の下限は 5.8.1 による。
+
+**応答を組で添える。** 借りた DB で `lexical_filter` が `Some` のときだけ、[matching_messages](../../crates/psynive-core/src/context/messages.rs) は、検索に当たって残った発言の ID（`utterance_id`）から、その相手の `shared_turn` で `text_state` が `present` の組をまとめて引く。
+
+- 発言と応答の出所がその相手の発言と応答で、どちらも忘却されておらず、応答も選択後の `earlier` にないときは、応答が検索に当たらなくても、保存した応答（`reply_id`）を発言の直後に添える。ホストに帰属する応答も添え、その ID を `host_replies` に入れる。
+- 両方が当たったときは、順位が高い方の位置に、発言、応答の順で 1 回だけ入れる。残りが 1 件分なら組ごと飛ばし、単独で入る原文を続けて探す。応答だけが当たっても発言は添えない。組にならない原文は、直接当たって上の条件を満たしたものだけを 1 件ずつ選ぶ。
 
 **係争と発言。** `ContextBelief` は、`scope`、`id`、`statement`、`is_seed`、`contested`、`exception_of`、`said` を持つ。仮説と棄てた考えは、応答の材料にも、外した考えの ID 一覧にも入れない。
 
@@ -540,7 +558,7 @@ SDK が守るのは、人格の続く状態を変えてよい条件と、だれ�
 
 `record_background` は、範囲（`BeliefScope`）、自由な文、任意の時刻、任意の重複防止のキーを受け取る。`record_backgrounds` と `Persona::create` は、時刻と文から同じ重複防止のキーを作る。背景は、作者や運用者が、要るときに読ませたい資料である。原作の資料、キャラシート、台詞集などを、読ませたいまとまりごとに分けて保存する。SDK は、分割も、要約も、分類もしない。話し手と会話の ID は、付けない。時刻のない資料に、時刻を補わない。人格側には、出所も痕跡も作らない。内省やまとめの入力にも使わない。いつでも追記できる。
 
-**`prepare_turn_context` での検索。** 問いに空白以外の文字があれば、会話の有無によらず、会話とは別に、共通とその相手の背景を一緒に検索する。背景を許した `Embedding` を渡すと、Vector を作った背景は意味でも当たる。類似度の下限は 5.8.1 による。
+**`prepare_turn_context` での検索。** 問いに空白以外の文字があれば、会話の有無によらず、会話とは別に、共通とその相手の背景を一緒に検索する。語の一致の絞り方は 5.6 による。背景を許した `Embedding` を渡すと、Vector を作った背景は意味でも当たる。類似度の下限は 5.8.1 による。
 
 - 両方を合わせて、検索の順に 5 件まで返す。共通と相手のあいだに、最低の件数はない。一致の点が同じなら、時刻の新しい方を先にする。時刻のない資料は、保存の時刻で比べる。
 - `Background` は、`scope`、`input_id`、`text`、`occurred_at` を持つ。`scope` は、保存した Scope を表す。文がその相手にだけ当てはまるかも、どちらを優先するかも、表さない。`text` は、抜粋ではなく、原文の全部である。

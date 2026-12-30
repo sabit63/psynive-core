@@ -1324,6 +1324,8 @@ fn forgotten_originals_stay_out_of_reflection_recent_and_search() {
                 query: "紅茶".into(),
                 belief_budget: None,
                 min_similarity: None,
+                preferred_directory: None,
+                lexical_filter: None,
             },
             None,
             &c,

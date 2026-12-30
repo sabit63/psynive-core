@@ -16,6 +16,7 @@ pub fn prompt_context() -> TurnContext {
         traits: vec![],
         values: vec![],
         voice: Value::Null,
+        has_belief_candidates: true,
         beliefs: vec![
             ContextBelief {
                 scope: psynive_core::BeliefScope::Global,
@@ -39,7 +40,9 @@ pub fn prompt_context() -> TurnContext {
         notes: vec![],
         background: vec![],
         memories: vec![message("alice", "昔")],
+        earlier_deduped_memories: 0,
         earlier: vec![],
+        same_directory_earlier: Default::default(),
         earlier_pairs: Default::default(),
         previously_available_earlier: None,
         host_replies: Default::default(),

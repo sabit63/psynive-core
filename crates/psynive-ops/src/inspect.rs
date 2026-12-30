@@ -104,6 +104,8 @@ fn context(sdk: &Psynive, partner_id: String, query: String) -> psynive_core::Re
         query,
         belief_budget: None,
         min_similarity: None,
+        preferred_directory: None,
+        lexical_filter: None,
     };
     let view = sdk.prepare_turn_context(&input, None, &Cancel::new())?;
     let origins: std::collections::HashMap<_, _> = sdk

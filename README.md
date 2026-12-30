@@ -81,6 +81,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             query: message.text,
             belief_budget: None,
             min_similarity: None,
+            preferred_directory: None,
+            lexical_filter: None,
         }, None, &cancel)?;
         assert!(context.recent.iter().any(|m| m.input_id == trace.input_id));
         sdk.record_turn(&TurnInput {

@@ -1,5 +1,7 @@
 use super::*;
-use crate::tests::semantic::FakeEmbedder;
+use crate::tests::semantic::{FakeEmbedder, vectorize};
+
+mod directory;
 
 fn setup(seed: &Seed) -> (tempfile::TempDir, SharedPersona) {
     let dir = tempdir().unwrap();
@@ -16,11 +18,335 @@ fn input(session: &str) -> TurnContextInput {
         query: "Beacon".into(),
         belief_budget: None,
         min_similarity: None,
+        preferred_directory: None,
+        lexical_filter: None,
     }
 }
 
 fn ids(messages: &[Message]) -> Vec<InputId> {
     messages.iter().map(|m| m.input_id).collect()
+}
+
+const FULL_COVERAGE: LexicalFilter = LexicalFilter {
+    min_coverage: 1.0,
+    max_prevalence: 1.0,
+};
+
+#[test]
+fn lexical_filter_is_validated_even_without_a_query_or_scopes() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    for query in ["", "Beacon"] {
+        let mut turn = input("now");
+        turn.query = query.into();
+        let mut search = SearchBackgroundsInput {
+            partner_id: "alice",
+            query,
+            ..Default::default()
+        };
+        for value in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            for (field, filter) in [
+                (
+                    "min_coverage",
+                    LexicalFilter {
+                        min_coverage: value,
+                        ..FULL_COVERAGE
+                    },
+                ),
+                (
+                    "max_prevalence",
+                    LexicalFilter {
+                        max_prevalence: value,
+                        ..FULL_COVERAGE
+                    },
+                ),
+            ] {
+                turn.lexical_filter = Some(filter);
+                search.lexical_filter = Some(filter);
+                assert!(matches!(
+                    sdk.prepare_turn_context(&turn, c),
+                    Err(Error::Invalid(name)) if name == field
+                ));
+                assert!(matches!(
+                    sdk.search_backgrounds(&search, None, c),
+                    Err(Error::Invalid(name)) if name == field
+                ));
+            }
+        }
+        for value in [0.0, 1.0] {
+            let filter = LexicalFilter {
+                min_coverage: value,
+                max_prevalence: value,
+            };
+            turn.lexical_filter = Some(filter);
+            search.lexical_filter = Some(filter);
+            sdk.prepare_turn_context(&turn, c).unwrap();
+            sdk.search_backgrounds(&search, None, c).unwrap();
+        }
+    }
+}
+
+#[test]
+fn lexical_filter_restores_only_the_committed_reply_and_its_attribution() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let query = "Beacon orchard compass";
+    let (strong, reply) = sdk
+        .commit_turn(
+            "alice",
+            "old",
+            message(query),
+            TurnMessage {
+                text: "Host response",
+                ..REPLY
+            },
+            NotSupplied,
+            c,
+        )
+        .unwrap();
+    // Both originals fall between the matched utterance and its committed reply.
+    let (weak, _) = save(&sdk, "old", 124, "Beacon", "Another reply");
+    save(&sdk, "now", 500, query, "Current reply");
+    for text in [query, "Beacon"] {
+        sdk.record_background(&BeliefScope::Global, text, None, None, c)
+            .unwrap();
+    }
+    let prepare = |lexical_filter, included: &[InputId]| {
+        let turn = TurnContextInput {
+            query: query.into(),
+            lexical_filter,
+            ..input("now")
+        };
+        let (context, ()) = sdk
+            .prepare_turn_context_with_selection(&turn, c, |_| SharedTurnSelection {
+                earlier: EarlierSelection {
+                    included: included.iter().copied().collect(),
+                    output: (),
+                },
+                belief_budget: 0,
+                belief_len: |_: &ContextBelief| 0,
+            })
+            .unwrap();
+        let search = SearchBackgroundsInput {
+            partner_id: "alice",
+            query,
+            lexical_filter,
+            ..Default::default()
+        };
+        assert_eq!(
+            context.background,
+            sdk.search_backgrounds(&search, None, c).unwrap().items
+        );
+        context
+    };
+    let unfiltered = prepare(None, &[]);
+    assert_eq!(unfiltered.background.len(), 2);
+    assert!(ids(&unfiltered.memories).contains(&weak));
+
+    let filter = Some(FULL_COVERAGE);
+    let filtered = prepare(filter, &[]);
+    assert_eq!(filtered.earlier_deduped_memories, 0);
+    assert_eq!(filtered.background.len(), 1);
+    assert_eq!(filtered.background[0].text, query);
+    assert_eq!(ids(&filtered.memories), [strong, reply]);
+    assert_eq!(filtered.host_replies, HashSet::from([reply]));
+    // Make the host reply the preceding message of an earlier candidate.
+    save(&sdk, "old", 470, "Next question", "Next reply");
+    let kept = prepare(filter, &[reply]);
+    assert_eq!(ids(&kept.earlier), [reply]);
+    assert_eq!(ids(&kept.memories), [strong]);
+    assert_eq!(kept.host_replies, HashSet::from([reply]));
+    assert_eq!(kept.earlier_deduped_memories, 0);
+    let quoted = prepare(filter, &[strong]);
+    assert_eq!(ids(&quoted.earlier), [strong]);
+    assert!(quoted.memories.is_empty());
+    assert_eq!(quoted.earlier_deduped_memories, 1);
+
+    sdk.0.forget_execute("alice", &[reply], c).unwrap();
+    let forgotten = prepare(filter, &[]);
+    assert_eq!(ids(&forgotten.memories), [strong]);
+    assert!(forgotten.host_replies.is_empty());
+}
+
+#[test]
+fn semantic_utterance_hit_restores_its_reply_at_the_similarity_floor() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let (utterance, reply) = save(&sdk, "old", 1, "住まい", "Understood");
+    let fake = FakeEmbedder::new();
+    vectorize(&sdk.0, "alice", &fake);
+    let prepare = |lexical_filter, min_similarity| {
+        let turn = TurnContextInput {
+            query: "引っ越し".into(),
+            lexical_filter,
+            min_similarity,
+            ..input("now")
+        };
+        let (ctx, ()) = sdk
+            .0
+            .prepare_turn_context_with_selection(&turn, Some(&all_materials(&fake)), c, |_| {
+                EarlierSelection::all(&[])
+            })
+            .unwrap();
+        assert!(ctx.host_replies.is_empty());
+        ids(&ctx.memories)
+    };
+    assert_eq!(prepare(Some(FULL_COVERAGE), None), [utterance, reply]);
+    assert!(prepare(Some(FULL_COVERAGE), Some(0.95)).is_empty());
+}
+
+#[test]
+fn lexical_filter_keeps_pairs_atomic_even_when_both_sides_match() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let pairs = [1, 3, 5].map(|at| save(&sdk, "old", at, "Beacon question", "Beacon"));
+    let prepare = |lexical_filter| {
+        let turn = TurnContextInput {
+            lexical_filter,
+            ..input("now")
+        };
+        let (ctx, ()) = sdk
+            .0
+            .prepare_turn_context_with_selection(&turn, None, c, |_| EarlierSelection::all(&[]))
+            .unwrap();
+        ids(&ctx.memories)
+    };
+    let ranked = sdk
+        .search_memories(
+            &SearchMemoriesInput {
+                partner_id: "alice".into(),
+                query: "Beacon".into(),
+                limit: Some(5),
+                ..Default::default()
+            },
+            c,
+        )
+        .unwrap();
+    assert_eq!(ranked.items.len(), 5);
+    assert_eq!(
+        prepare(None),
+        ranked
+            .items
+            .iter()
+            .map(|item| item.input_id)
+            .collect::<Vec<_>>()
+    );
+    let matched = prepare(Some(FULL_COVERAGE));
+    assert_eq!(matched.len(), 4);
+    assert_eq!(matched.iter().collect::<HashSet<_>>().len(), 4);
+    for &[utterance, reply] in matched.as_chunks::<2>().0 {
+        assert!(pairs.contains(&(utterance, reply)));
+    }
+    let (_, single) = save(&sdk, "old", 7, "Unrelated", "Beacon");
+    let matched = prepare(Some(FULL_COVERAGE));
+    assert_eq!(matched.len(), 5);
+    assert!(matched.contains(&single));
+}
+
+#[test]
+fn selective_topic_matches_survive_as_the_document_count_grows() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    for n in 0..20 {
+        sdk.record_background(&BeliefScope::Global, &format!("Manual {n}"), None, None, c)
+            .unwrap();
+    }
+    let mut turn = input("now");
+    turn.lexical_filter = Some(LexicalFilter {
+        min_coverage: 1.0,
+        max_prevalence: 1.0 / 3.0,
+    });
+    let search = SearchBackgroundsInput {
+        partner_id: "alice",
+        query: &turn.query,
+        lexical_filter: turn.lexical_filter,
+        ..Default::default()
+    };
+    for n in 1..=10 {
+        sdk.record_background(&BeliefScope::Global, &format!("Beacon {n}"), None, None, c)
+            .unwrap();
+        let hits = sdk.search_backgrounds(&search, None, c).unwrap().items;
+        assert_eq!(hits.len(), n.min(5), "topic documents = {n}");
+        assert_eq!(hits, sdk.prepare_turn_context(&turn, c).unwrap().background);
+    }
+    let common = SearchBackgroundsInput {
+        query: "Manual",
+        ..search
+    };
+    assert!(
+        sdk.search_backgrounds(&common, None, c)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
+#[test]
+fn lexical_filter_keeps_direct_semantic_matches_before_the_background_limit() {
+    let (_dir, sdk) = setup(&seed());
+    let c = &Cancel::new();
+    let fake = FakeEmbedder::new();
+    let mut embedding = all_materials(&fake);
+    // The store maps cosine to [0, 1], giving the partial hit 0.5 and the others about 0.9.
+    let weak = sdk
+        .record_background(
+            &BeliefScope::Global,
+            "Beacon orchard compass",
+            None,
+            None,
+            c,
+        )
+        .unwrap();
+    for n in 0..6 {
+        sdk.record_background(&BeliefScope::Global, &format!("住まい {n}"), None, None, c)
+            .unwrap();
+    }
+    vectorize(&sdk.0, "alice", &fake);
+    let mut request = SearchBackgroundsInput {
+        partner_id: "alice",
+        query: "Beacon orchard compass 引っ越し",
+        ..Default::default()
+    };
+    let search = |request: &SearchBackgroundsInput<'_>, embedding: &Embedding<'_>| {
+        let items = sdk
+            .search_backgrounds(request, Some(embedding), c)
+            .unwrap()
+            .items;
+        let turn = TurnContextInput {
+            query: request.query.into(),
+            min_similarity: request.min_similarity,
+            lexical_filter: request.lexical_filter,
+            ..input("now")
+        };
+        assert_eq!(
+            items,
+            sdk.0
+                .prepare_turn_context(&turn, Some(embedding), c)
+                .unwrap()
+                .background
+        );
+        items
+    };
+    let original = search(&request, &embedding);
+    assert_eq!(original.len(), 5);
+    assert!(original.iter().any(|b| b.input_id == weak));
+    request.lexical_filter = Some(FULL_COVERAGE);
+    let filtered = search(&request, &embedding);
+    assert_eq!(filtered.len(), 5);
+    assert!(filtered.iter().all(|b| b.text.starts_with("住まい")));
+
+    embedding.min_similarity = Some(0.95);
+    assert!(search(&request, &embedding).is_empty());
+    request.min_similarity = Some(0.85);
+    assert_eq!(search(&request, &embedding), filtered);
+    request.min_similarity = Some(0.5);
+    assert!(
+        search(&request, &embedding)
+            .iter()
+            .any(|b| b.input_id == weak)
+    );
+    embedding.materials.background = false;
+    assert!(search(&request, &embedding).is_empty());
 }
 
 #[test]
@@ -230,6 +556,7 @@ fn current_session_is_excluded_before_search_and_evidence_limits() {
     assert!(ctx.beliefs[1].said.is_empty());
     let (selected, ()) = sdk
         .prepare_turn_context_with_selection(&input("now"), c, |draft| {
+            assert_eq!(draft.earlier_deduped_memories, 0);
             assert!(draft.recent.is_empty());
             assert_eq!(draft.earlier, ctx.earlier);
             SharedTurnSelection {
@@ -333,6 +660,7 @@ fn selection_sees_fixed_material_and_measures_only_unselected_evidence() {
                 assert_eq!(draft.values, default.values);
                 assert_eq!(draft.voice, seed.voice);
                 assert_eq!(draft.beliefs, default.beliefs[..1]);
+                assert!(draft.has_belief_candidates);
                 assert_eq!(ids(&draft.notes), [note]);
                 assert_eq!(draft.earlier, default.earlier);
                 let kept = &draft.earlier[2..];
@@ -352,6 +680,7 @@ fn selection_sees_fixed_material_and_measures_only_unselected_evidence() {
             })
             .unwrap();
         assert_eq!(output, "Beacon kept");
+        assert!(ctx.has_belief_candidates);
         assert_eq!(ids(&ctx.earlier), [second.0, second.1]);
         assert_eq!(
             ids(&ctx.memories).into_iter().collect::<HashSet<_>>(),
@@ -389,6 +718,7 @@ fn exception_is_measured_with_its_rule_but_can_survive_alone() {
         let (ctx, ()) = sdk
             .prepare_turn_context_with_selection(&request, c, |draft| {
                 assert!(draft.earlier.is_empty());
+                assert!(draft.has_belief_candidates);
                 SharedTurnSelection {
                     earlier: EarlierSelection::all(&draft.earlier),
                     belief_budget: limit,
@@ -404,6 +734,7 @@ fn exception_is_measured_with_its_rule_but_can_survive_alone() {
                 }
             })
             .unwrap();
+        assert!(ctx.has_belief_candidates);
         match limit {
             1 => assert_eq!(ctx.omitted, [rule, exception]),
             2 => {
@@ -558,6 +889,8 @@ fn previous_candidates_require_a_supplied_turn_in_this_session() {
         let (ctx, ()) = sdk
             .prepare_turn_context_with_selection(&request, c, |draft| {
                 assert!(draft.previously_available_earlier.is_none());
+                assert!(!draft.has_belief_candidates);
+                assert_eq!(draft.beliefs.len(), 1);
                 SharedTurnSelection {
                     earlier: EarlierSelection::all(&draft.earlier),
                     belief_budget: 0,
@@ -566,6 +899,7 @@ fn previous_candidates_require_a_supplied_turn_in_this_session() {
             })
             .unwrap();
         assert!(ctx.previously_available_earlier.is_none());
+        assert!(!ctx.has_belief_candidates);
     }
 }
 

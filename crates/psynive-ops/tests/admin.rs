@@ -249,6 +249,8 @@ fn delete_keeps_originals_and_removes_belief_from_next_context() {
                     query: "選びたい".into(),
                     belief_budget: None,
                     min_similarity: None,
+                    preferred_directory: None,
+                    lexical_filter: None,
                 },
                 None,
                 &Cancel::new(),

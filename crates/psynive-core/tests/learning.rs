@@ -384,6 +384,8 @@ fn vector_embedding_allows_conversation_and_retries_only_commit() {
                     query: "hello".into(),
                     belief_budget: None,
                     min_similarity: None,
+                    preferred_directory: None,
+                    lexical_filter: None,
                 },
                 None,
                 &c,

@@ -833,6 +833,8 @@ fn failed_utterance_is_hidden_until_retry() {
                     query: String::new(),
                     belief_budget: None,
                     min_similarity: None,
+                    preferred_directory: None,
+                    lexical_filter: None,
                 },
                 None,
                 &cancel,

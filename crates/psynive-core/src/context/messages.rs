@@ -1,7 +1,9 @@
 use super::{ContextBelief, Message, SAID_MESSAGES, TurnContextInput, message, originals_search};
-use crate::{Cancel, Embedding, Error, InputId, Psynive, Result, SemanticSearch, validate_id};
+use crate::{
+    Cancel, Embedding, Error, InputId, MemorySource, Psynive, Result, SemanticSearch, validate_id,
+};
 use memnive_core::{ConversationContextInput, ScopeId, SearchRecord};
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, params_from_iter};
 use std::collections::{HashMap, HashSet};
 
 impl Psynive {
@@ -164,21 +166,20 @@ impl Psynive {
         scope_id: ScopeId,
         input: &TurnContextInput,
         included: &HashSet<InputId>,
-        embedding: Option<Embedding<'_>>,
+        embedding: Option<&Embedding<'_>>,
         cancel: &Cancel,
-    ) -> Result<(Vec<Message>, SemanticSearch)> {
+    ) -> Result<(Vec<Message>, SemanticSearch, usize)> {
         // The current session is dropped after the search, so look past its hits.
         let limit = if self.shared { 100 } else { 20 };
-        let output = self.memory.search(
-            &originals_search(
+        let output = self.search_context(
+            originals_search(
                 vec![scope_id],
                 &input.query,
                 Some(limit),
-                input
-                    .min_similarity
-                    .or_else(|| embedding.and_then(|e| e.min_similarity)),
+                input.min_similarity,
             ),
-            embedding.map(|e| e.embedder),
+            input.lexical_filter,
+            embedding,
             cancel,
         )?;
         // Replies have no trace, but both sides carry the stored conversation ID.
@@ -199,19 +200,15 @@ impl Psynive {
                 _ => None,
             })
             .collect();
-        let mut sources = self.conversation_sources(&input.partner_id, &ids)?;
-        let mut selected_ids = Vec::new();
-        for id in ids {
-            if sources.get(id)?.is_none() || included.contains(&id) {
-                continue;
-            }
-            selected_ids.push(id);
-            if selected_ids.len() == 5 {
-                break;
-            }
-        }
+        // Count direct hits before selection adds adjacent replies or stops at five messages.
+        let deduped = ids
+            .iter()
+            .filter(|id| included.contains(*id))
+            .collect::<HashSet<_>>()
+            .len();
+        let selected_ids = self.select_message_ids(input, ids, included)?;
         if selected_ids.is_empty() {
-            return Ok((Vec::new(), output.semantic));
+            return Ok((Vec::new(), output.semantic, deduped));
         }
         let mut memories: HashMap<_, _> = self
             .memory
@@ -224,6 +221,108 @@ impl Psynive {
             let memory = memories.remove(&id).ok_or(Error::UtteranceMissing)?;
             messages.push(message(memory)?);
         }
-        Ok((messages, output.semantic))
+        Ok((messages, output.semantic, deduped))
+    }
+
+    fn select_message_ids(
+        &self,
+        input: &TurnContextInput,
+        mut ids: Vec<InputId>,
+        included: &HashSet<InputId>,
+    ) -> Result<Vec<InputId>> {
+        const MESSAGE_LIMIT: usize = 5;
+        if self.shared && (input.preferred_directory.is_some() || input.lexical_filter.is_some()) {
+            ids.retain(|id| !included.contains(id));
+        }
+        if self.shared
+            && let Some(key) = input.preferred_directory
+        {
+            let same = self.directory_matches(&input.partner_id, key, ids.iter())?;
+            ids.sort_by_key(|id| !same.contains(id));
+        }
+        let pairs = if self.shared && input.lexical_filter.is_some() {
+            self.matching_turns(&input.partner_id, &ids)?
+        } else {
+            Vec::new()
+        };
+        let direct_count = ids.len();
+        let mut by_hit = HashMap::new();
+        for pair @ [utterance, reply] in pairs {
+            if !included.contains(&reply) {
+                // Rank a pair at its first hit, even if the reply ranked higher.
+                by_hit.insert(utterance, pair);
+                by_hit.insert(reply, pair);
+                ids.push(reply);
+            }
+        }
+        // Check all originals in one batch, but only direct hits can start a match.
+        let mut sources = self.conversation_sources(&input.partner_id, &ids)?;
+        let mut selected = Vec::new();
+        for &id in &ids[..direct_count] {
+            if selected.contains(&id) {
+                continue;
+            }
+            if let Some(&[utterance, reply]) = by_hit.get(&id)
+                && sources.get(utterance)? == Some(MemorySource::Utterance)
+                && sources.get(reply)? == Some(MemorySource::Reply)
+            {
+                if selected.len() + 2 <= MESSAGE_LIMIT {
+                    selected.extend([utterance, reply]);
+                }
+            } else if sources.get(id)?.is_some() && !included.contains(&id) {
+                selected.push(id);
+            }
+            if selected.len() == MESSAGE_LIMIT {
+                break;
+            }
+        }
+        Ok(selected)
+    }
+
+    // Probe both unique input indexes from the bounded candidate batch. An
+    // adjacent reply can belong to a different directory than its anchor.
+    pub(super) fn directory_matches<'a>(
+        &self,
+        partner: &str,
+        key: [u8; 32],
+        ids: impl ExactSizeIterator<Item = &'a InputId>,
+    ) -> Result<HashSet<InputId>> {
+        if ids.len() == 0 {
+            return Ok(HashSet::new());
+        }
+        let values = vec!["(?)"; ids.len()].join(",");
+        let mut stmt = self.db.prepare_cached(&format!(
+            "WITH hits(id) AS (VALUES {values})
+             SELECT h.id FROM hits h
+             CROSS JOIN shared_turn s ON s.utterance_id = h.id OR s.reply_id = h.id
+             CROSS JOIN shared_turn_directory d ON d.utterance_id = s.utterance_id
+             WHERE s.partner_id = ? AND s.text_state = 'present' AND d.directory_key = ?"
+        ))?;
+        let params = rusqlite::params![partner, key];
+        let ids = ids.map(|id| id as &dyn rusqlite::ToSql);
+        let rows = stmt.query_map(params_from_iter(ids.chain(params.iter().copied())), |row| {
+            row.get(0)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn matching_turns(&self, partner: &str, ids: &[InputId]) -> Result<Vec<[InputId; 2]>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The search limit bounds this batch to at most 100 IDs.
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let mut statement = self.db.prepare_cached(&format!(
+            "SELECT utterance_id, reply_id FROM shared_turn
+             WHERE partner_id = ? AND text_state = 'present'
+               AND utterance_id IN ({placeholders})"
+        ))?;
+        let params = rusqlite::params![partner];
+        let ids = ids.iter().map(|id| id as &dyn rusqlite::ToSql);
+        let rows = statement
+            .query_map(params_from_iter(params.iter().copied().chain(ids)), |row| {
+                Ok([row.get(0)?, row.get(1)?])
+            })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

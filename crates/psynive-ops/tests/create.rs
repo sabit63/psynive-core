@@ -210,6 +210,8 @@ fn imports_seed_and_backgrounds_with_scope_and_time() {
                         query: "ORBIT782".into(),
                         belief_budget: None,
                         min_similarity: None,
+                        preferred_directory: None,
+                        lexical_filter: None,
                     },
                     None,
                     &Cancel::new(),

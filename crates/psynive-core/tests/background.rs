@@ -115,6 +115,8 @@ fn background_preserves_scope_full_text_and_optional_time_without_conversations(
                 query: "紅茶".into(),
                 belief_budget: Some(0),
                 min_similarity: None,
+                preferred_directory: None,
+                lexical_filter: None,
             },
             None,
             &cancel,

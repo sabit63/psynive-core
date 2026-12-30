@@ -4,10 +4,12 @@ mod vector;
 
 use crate::{
     BeliefId, BeliefScope, BeliefStatus, Cancel, ContextTrait, ContextValue, Embedding, Error,
-    InputId, MemoryTargets, Psynive, Result, SemanticSearch, validate_ids,
+    InputId, LexicalFilter, MemoryTargets, Psynive, Result, SemanticSearch, validate_ids,
 };
 use budget::belief_chars;
-use memnive_core::{Memory, RecordKind, ScopeId, SearchInput, SearchRecord, SearchScope};
+use memnive_core::{
+    Memory, RecordKind, ScopeId, SearchInput, SearchOutput, SearchRecord, SearchScope,
+};
 use std::collections::{HashMap, HashSet};
 pub use vector::VectorReport;
 pub(crate) use vector::VectorWork;
@@ -31,7 +33,7 @@ pub(super) const SAID_MESSAGES: &str = "
     ORDER BY l.pos, t.occurred_at DESC, t.trace_id DESC";
 
 /// A partner session and the query for retrieving earlier messages and background.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnContextInput {
     /// Partner whose beliefs and originals are eligible.
     pub partner_id: String,
@@ -44,6 +46,13 @@ pub struct TurnContextInput {
     pub belief_budget: Option<usize>,
     /// Optional similarity floor overriding the embedding default.
     pub min_similarity: Option<f64>,
+    /// Prefer shared turns with this opaque directory key in `earlier` and
+    /// `memories`. Other directories remain eligible. Ignored in standalone mode.
+    pub preferred_directory: Option<[u8; 32]>,
+    /// Require selective query coverage or a direct semantic match for background
+    /// and conversation hits. In shared mode, qualifying utterances also bring
+    /// their committed replies. `None` keeps ordinary ranking without expansion.
+    pub lexical_filter: Option<LexicalFilter>,
 }
 
 /// Selected earlier messages to keep in reply context, paired with caller-defined output.
@@ -77,6 +86,9 @@ pub struct TurnContext {
     pub voice: serde_json::Value,
     /// Visible statements retained after filtering and budgeting.
     pub beliefs: Vec<ContextBelief>,
+    /// Whether any revisable or learned beliefs qualified before budgeting,
+    /// even if the budget ultimately excludes them all.
+    pub has_belief_candidates: bool,
     /// Otherwise visible beliefs omitted due to effective replacements, in ID order.
     pub replaced: Vec<BeliefId>,
     /// Otherwise visible global beliefs omitted for this partner, in ID order.
@@ -91,8 +103,18 @@ pub struct TurnContext {
     pub recent: Vec<Message>,
     /// Selected messages from other sessions.
     pub earlier: Vec<Message>,
-    /// Additional conversation hits matching the query.
+    /// IDs in `earlier` matching [`TurnContextInput::preferred_directory`].
+    /// Covers all candidates during selection and only retained messages afterward.
+    /// Empty without a preference.
+    pub same_directory_earlier: HashSet<InputId>,
+    /// Up to five additional conversation messages. With a lexical filter in
+    /// shared mode, each eligible committed reply follows its matching utterance.
+    /// A pair is skipped if only one slot remains, leaving room for a single hit.
     pub memories: Vec<Message>,
+    /// Distinct conversation search hits omitted from `memories` because their
+    /// input IDs are already in `recent` or selected `earlier` messages.
+    /// Zero during earlier selection and when conversation search is skipped.
+    pub earlier_deduped_memories: usize,
     /// Attribute replies marked [`crate::ContextDelivery::NotSupplied`] to the host,
     /// including turns with unconfirmed delivery. During selection this covers only
     /// `earlier` candidates, then selected `earlier` and `memories`. Empty for standalone personas.
@@ -156,6 +178,9 @@ pub struct SearchBackgroundsInput<'a> {
     pub query: &'a str,
     /// Overrides the embedding's similarity floor, then the memory store's default.
     pub min_similarity: Option<f64>,
+    /// Require selective query coverage or a direct semantic match.
+    /// `None` keeps all ranked hits eligible.
+    pub lexical_filter: Option<LexicalFilter>,
     /// Reuse and store query vectors in the host's in-memory cache. Defaults to `false`.
     pub query_vector_cache: bool,
 }
@@ -180,6 +205,18 @@ pub struct Message {
     pub text: String,
     /// Message time in Unix milliseconds.
     pub occurred_at: i64,
+}
+
+pub(super) fn validate_lexical_filter(lexical_filter: Option<LexicalFilter>) -> Result<()> {
+    if let Some(filter) = lexical_filter {
+        if !(0.0..=1.0).contains(&filter.min_coverage) {
+            return Err(Error::Invalid("min_coverage"));
+        }
+        if !(0.0..=1.0).contains(&filter.max_prevalence) {
+            return Err(Error::Invalid("max_prevalence"));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn message(memory: Memory) -> Result<Message> {
@@ -251,6 +288,7 @@ impl Psynive {
     where
         F: FnMut(&ContextBelief) -> usize,
     {
+        validate_lexical_filter(input.lexical_filter)?;
         let persona = self.seed()?.into_persona(self, |v| ContextValue {
             statement: v.statement,
             rigidity: v.rigidity,
@@ -306,6 +344,7 @@ impl Psynive {
             values: persona.values,
             voice: persona.voice,
             beliefs: fixed_beliefs,
+            has_belief_candidates: !candidates.is_empty(),
             replaced,
             withheld,
             omitted: Vec::new(),
@@ -320,6 +359,7 @@ impl Psynive {
                         partner_id: &input.partner_id,
                         query: &input.query,
                         min_similarity: input.min_similarity,
+                        lexical_filter: input.lexical_filter,
                         query_vector_cache: true,
                     },
                     embedding,
@@ -328,7 +368,9 @@ impl Psynive {
                 .items,
             recent: Vec::new(),
             earlier: Vec::new(),
+            same_directory_earlier: HashSet::new(),
             memories: Vec::new(),
+            earlier_deduped_memories: 0,
             host_replies: HashSet::new(),
             earlier_pairs: HashMap::new(),
             previously_available_earlier: None,
@@ -344,17 +386,11 @@ impl Psynive {
                 None
             };
             let mut available = HashSet::new();
-            context.earlier = self.earlier_messages(
-                scope_id,
-                &input.partner_id,
-                &input.session_id,
-                cancel,
-                |attributes| {
-                    if previous.is_some_and(|(_, start)| attributes.saved_at < start) {
-                        available.insert(attributes.input_id);
-                    }
-                },
-            )?;
+            context.earlier = self.earlier_messages(scope_id, input, cancel, |attributes| {
+                if previous.is_some_and(|(_, start)| attributes.saved_at < start) {
+                    available.insert(attributes.input_id);
+                }
+            })?;
             if let Some((turn, start)) = previous {
                 let mut ids = HashSet::new();
                 for message in &context.earlier {
@@ -367,6 +403,10 @@ impl Psynive {
             }
             if self.shared {
                 let ids: HashSet<_> = context.earlier.iter().map(|m| m.input_id).collect();
+                if let Some(key) = input.preferred_directory {
+                    context.same_directory_earlier =
+                        self.directory_matches(&input.partner_id, key, ids.iter())?;
+                }
                 for &reply in &ids {
                     if let Some((utterance, host)) = self.shared_reply(reply)? {
                         if host {
@@ -383,6 +423,9 @@ impl Psynive {
         context
             .earlier
             .retain(|m| selection.included.contains(&m.input_id));
+        context
+            .same_directory_earlier
+            .retain(|id| selection.included.contains(id));
         context
             .host_replies
             .retain(|id| selection.included.contains(id));
@@ -401,11 +444,15 @@ impl Psynive {
                 .collect();
             self.said_messages(scope_id, input, &mut candidates, &included, cancel)?;
             if has_query {
-                (context.memories, context.semantic) = self.matching_messages(
+                (
+                    context.memories,
+                    context.semantic,
+                    context.earlier_deduped_memories,
+                ) = self.matching_messages(
                     scope_id,
                     input,
                     &included,
-                    embedding.filter(|e| e.materials.conversation).copied(),
+                    embedding.filter(|e| e.materials.conversation),
                     cancel,
                 )?;
                 if self.shared {
@@ -459,19 +506,19 @@ impl Psynive {
                 semantic: SemanticSearch::NotRequested,
             });
         }
-        let embedding = embedding.filter(|e| e.materials.background);
         let mut search = originals_search(
             scopes.keys().copied().collect(),
             input.query,
             Some(5),
-            input
-                .min_similarity
-                .or_else(|| embedding.and_then(|e| e.min_similarity)),
+            input.min_similarity,
         );
         search.query_vector_cache = input.query_vector_cache;
-        let output = self
-            .memory
-            .search(&search, embedding.map(|e| e.embedder), cancel)?;
+        let output = self.search_context(
+            search,
+            input.lexical_filter,
+            embedding.filter(|e| e.materials.background),
+            cancel,
+        )?;
         let mut hits = Vec::new();
         for hit in output.hits {
             let SearchRecord::Memory { attributes, .. } = hit.record else {
@@ -495,6 +542,25 @@ impl Psynive {
         Ok(SearchBackgroundsOutput {
             items,
             semantic: output.semantic,
+        })
+    }
+
+    fn search_context(
+        &self,
+        mut search: SearchInput,
+        lexical_filter: Option<LexicalFilter>,
+        embedding: Option<&Embedding<'_>>,
+        cancel: &Cancel,
+    ) -> Result<SearchOutput> {
+        search.min_similarity = search
+            .min_similarity
+            .or_else(|| embedding.and_then(|e| e.min_similarity));
+        let embedder = embedding.map(|e| e.embedder);
+        Ok(match lexical_filter {
+            Some(filter) => self
+                .memory
+                .search_relevant_memories(&search, filter, embedder, cancel)?,
+            None => self.memory.search(&search, embedder, cancel)?,
         })
     }
 }

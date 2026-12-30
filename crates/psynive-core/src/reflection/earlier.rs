@@ -1,5 +1,5 @@
 use super::EarlierUtterance;
-use crate::{Cancel, Error, Message, Psynive, Result, Trace, read_trace};
+use crate::{Cancel, Error, Message, Psynive, Result, Trace, TurnContextInput, read_trace};
 use memnive_core::{ConversationContext, ConversationContextInput, Memory, ScopeId};
 use rusqlite::OptionalExtension;
 use std::collections::{HashMap, HashSet};
@@ -30,8 +30,9 @@ pub(crate) fn earlier_sql_from(
     }
     if session_count > 0 {
         // Merge ordered index scans only for the selected sessions.
+        let first = if bounded { 4 } else { 3 };
         select = (0..session_count)
-            .map(|i| format!("{select} AND session_id = ?{}", i + 4))
+            .map(|i| format!("{select} AND session_id = ?{}", i + first))
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
     }
@@ -59,13 +60,27 @@ impl Psynive {
     pub(crate) fn earlier_messages(
         &self,
         scope_id: ScopeId,
-        partner: &str,
-        session: &str,
+        input: &TurnContextInput,
         cancel: &Cancel,
         observe: impl FnMut(&memnive_core::MemoryAttributes),
     ) -> Result<Vec<Message>> {
-        let earlier =
-            self.earlier_utterances(scope_id, partner, session, false, cancel, observe)?;
+        let partner = &input.partner_id;
+        let session = &input.session_id;
+        let earlier = if self.shared
+            && let Some(key) = input.preferred_directory
+            && let Some(traces) = self.directory_traces(partner, session, key, cancel)?
+        {
+            self.read_earlier(
+                scope_id,
+                partner,
+                traces.into_iter().map(Ok),
+                true,
+                cancel,
+                observe,
+            )?
+        } else {
+            self.earlier_utterances(scope_id, partner, session, false, cancel, observe)?
+        };
         let mut seen = HashSet::new();
         let mut messages: Vec<_> = earlier
             .into_iter()
@@ -77,25 +92,104 @@ impl Psynive {
         Ok(messages)
     }
 
+    fn directory_traces(
+        &self,
+        partner: &str,
+        session: &str,
+        key: [u8; 32],
+        cancel: &Cancel,
+    ) -> Result<Option<Vec<Trace>>> {
+        // Start from the directory index so a rare key needn't scan the partner's history.
+        let preferred = "(SELECT t.* FROM shared_turn_directory d
+                          CROSS JOIN shared_text_trace t ON t.input_id = d.utterance_id
+                          WHERE d.directory_key = ?3)";
+        let mut sessions = HashSet::new();
+        let mut traces = Vec::new();
+        let mut stmt = self
+            .db
+            .prepare_cached(&earlier_sql_from(preferred, false, false, 0))?;
+        let mut rows = stmt.query((partner, session, key))?;
+        while traces.len() < EARLIER_UTTERANCE_LIMIT
+            && let Some(row) = rows.next()?
+        {
+            cancel.check()?;
+            let trace = read_trace(row)?;
+            if sessions.len() < EARLIER_SESSION_LIMIT || sessions.contains(&trace.session_id) {
+                sessions.insert(trace.session_id.clone());
+                traces.push(trace);
+            }
+        }
+        // Use the ordinary contiguous window when there are no local turns.
+        if traces.is_empty() {
+            return Ok(None);
+        }
+        // Fill spare session slots by recency, then restrict any remaining
+        // search to those sessions so we can skip unrelated history.
+        let mut selected: HashSet<_> = traces.iter().map(|t| t.trace_id).collect();
+        if sessions.len() < EARLIER_SESSION_LIMIT && traces.len() < EARLIER_UTTERANCE_LIMIT {
+            let mut stmt =
+                self.db
+                    .prepare_cached(&earlier_sql_from(self.text_traces(), false, false, 0))?;
+            let mut rows = stmt.query([partner, session])?;
+            while sessions.len() < EARLIER_SESSION_LIMIT
+                && traces.len() < EARLIER_UTTERANCE_LIMIT
+                && let Some(row) = rows.next()?
+            {
+                cancel.check()?;
+                let trace = read_trace(row)?;
+                if selected.insert(trace.trace_id) {
+                    sessions.insert(trace.session_id.clone());
+                    traces.push(trace);
+                }
+            }
+        }
+        if sessions.len() == EARLIER_SESSION_LIMIT && traces.len() < EARLIER_UTTERANCE_LIMIT {
+            let mut stmt = self.db.prepare_cached(&earlier_sql_from(
+                self.text_traces(),
+                false,
+                false,
+                sessions.len(),
+            ))?;
+            let params = rusqlite::params![partner, session];
+            let ids = sessions.iter().map(|id| id as &dyn rusqlite::ToSql);
+            let mut rows = stmt.query(rusqlite::params_from_iter(
+                params.iter().copied().chain(ids),
+            ))?;
+            while traces.len() < EARLIER_UTTERANCE_LIMIT
+                && let Some(row) = rows.next()?
+            {
+                cancel.check()?;
+                let trace = read_trace(row)?;
+                if !selected.contains(&trace.trace_id) {
+                    traces.push(trace);
+                }
+            }
+        }
+        traces.sort_by_key(|t| std::cmp::Reverse((t.occurred_at, t.trace_id.0)));
+        Ok(Some(traces))
+    }
+
     fn earlier_contexts(
         &self,
         scope_id: ScopeId,
         partner: &str,
         batch: &[Trace],
-        sessions: &HashMap<String, Option<usize>>,
+        sessions: &HashMap<String, usize>,
+        sparse: bool,
         cancel: &Cancel,
     ) -> Result<Vec<Option<ConversationContext>>> {
         let mut pending = HashSet::new();
         let requests: Vec<_> = batch
             .iter()
             .map(|trace| {
-                let first = sessions[&trace.session_id].is_none()
+                let first = !sessions.contains_key(&trace.session_id)
                     && pending.insert(trace.session_id.as_str());
                 ConversationContextInput {
                     scope_id,
                     input_id: trace.input_id,
                     before: 1,
-                    after: u32::from(first),
+                    // With gaps, the next anchor may not bring this reply.
+                    after: u32::from(sparse || first),
                     known_at: None,
                 }
             })
@@ -140,7 +234,7 @@ impl Psynive {
         session: &str,
         reviewed_only: bool,
         cancel: &Cancel,
-        mut observe: impl FnMut(&memnive_core::MemoryAttributes),
+        observe: impl FnMut(&memnive_core::MemoryAttributes),
     ) -> Result<Vec<EarlierUtterance>> {
         // Reflection reads only what preceded this session. A shared reply also
         // quotes turns that other sessions had after it began.
@@ -157,7 +251,7 @@ impl Psynive {
                 )
                 .optional()?
         };
-        let mut sessions: HashMap<String, Option<usize>> = HashMap::new();
+        let mut sessions = HashSet::new();
         let mut prefix = Vec::new();
         {
             let mut stmt = self.db.prepare_cached(&earlier_sql_from(
@@ -173,7 +267,7 @@ impl Psynive {
             while let Some(row) = rows.next()? {
                 cancel.check()?;
                 let trace = read_trace(row)?;
-                sessions.entry(trace.session_id.clone()).or_default();
+                sessions.insert(trace.session_id.clone());
                 prefix.push(trace);
                 if sessions.len() == EARLIER_SESSION_LIMIT
                     || prefix.len() == EARLIER_UTTERANCE_LIMIT
@@ -195,12 +289,25 @@ impl Psynive {
             sessions.len(),
         ))?;
         let params = rusqlite::params![partner, last.occurred_at, last.trace_id.0];
-        let ids = sessions.keys().map(|id| id as &dyn rusqlite::ToSql);
+        let ids = sessions.iter().map(|id| id as &dyn rusqlite::ToSql);
         let remaining = stmt.query_map(
             rusqlite::params_from_iter(params.iter().copied().chain(ids)),
             read_trace,
         )?;
-        let mut traces = prefix.into_iter().map(Ok).chain(remaining);
+        let traces = prefix.into_iter().map(Ok).chain(remaining);
+        self.read_earlier(scope_id, partner, traces, false, cancel, observe)
+    }
+
+    fn read_earlier(
+        &self,
+        scope_id: ScopeId,
+        partner: &str,
+        mut traces: impl Iterator<Item = rusqlite::Result<Trace>>,
+        sparse: bool,
+        cancel: &Cancel,
+        mut observe: impl FnMut(&memnive_core::MemoryAttributes),
+    ) -> Result<Vec<EarlierUtterance>> {
+        let mut sessions = HashMap::new();
         let mut earlier: Vec<EarlierUtterance> = Vec::new();
         while earlier.len() < EARLIER_UTTERANCE_LIMIT {
             let needed = EARLIER_UTTERANCE_LIMIT - earlier.len();
@@ -212,7 +319,8 @@ impl Psynive {
             if batch.is_empty() {
                 break;
             }
-            let contexts = self.earlier_contexts(scope_id, partner, &batch, &sessions, cancel)?;
+            let contexts =
+                self.earlier_contexts(scope_id, partner, &batch, &sessions, sparse, cancel)?;
             for (trace, context) in batch.into_iter().zip(contexts) {
                 let Some(context) = context else {
                     if self.shared {
@@ -223,7 +331,6 @@ impl Psynive {
                 for memory in &context.memories {
                     observe(&memory.attributes);
                 }
-                let newest = sessions.entry(trace.session_id).or_default();
                 let mut memories = context.memories.into_iter();
                 let previous = if context.anchor == 1 {
                     memories.next()
@@ -238,7 +345,7 @@ impl Psynive {
                 let following = self.earlier_reply(partner, memories.next())?;
                 // Equal timestamps can reverse trace order relative to memory order.
                 // Keep a shared reply in its usual position before the utterance.
-                if let (Some(index), Some(reply)) = (*newest, &preceding)
+                if let (Some(&index), Some(reply)) = (sessions.get(&trace.session_id), &preceding)
                     && earlier[index]
                         .following
                         .as_ref()
@@ -246,7 +353,7 @@ impl Psynive {
                 {
                     earlier[index].following = None;
                 }
-                newest.get_or_insert(earlier.len());
+                sessions.entry(trace.session_id).or_insert(earlier.len());
                 earlier.push(EarlierUtterance {
                     trace_id: trace.trace_id,
                     utterance: crate::context::message(memory)?,

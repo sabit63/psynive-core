@@ -214,6 +214,8 @@ impl SharedPersona {
     ///
     /// `select` sees the persona, only the fixed seed beliefs, notes, background and
     /// chronological `earlier` candidates. It runs once even when there are no candidates.
+    /// [`TurnContext::has_belief_candidates`] indicates whether to reserve space
+    /// for revisable or learned beliefs.
     /// The SDK then attaches evidence excluding the selected messages and calls
     /// `belief_len` once per remaining candidate belief, including active exception
     /// links. A link is cleared in the result if its rule does not fit.
@@ -259,6 +261,30 @@ impl SharedPersona {
         utterance: TurnMessage<'_>,
         reply: TurnMessage<'_>,
         delivery: ContextDelivery,
+        cancel: &Cancel,
+    ) -> Result<(InputId, InputId)> {
+        self.commit_turn_with_directory(partner, session, utterance, reply, delivery, None, cancel)
+    }
+
+    /// Commits a turn with an optional opaque directory key for reply retrieval.
+    ///
+    /// The first commit fixes the key, including its absence. Forgetting either
+    /// message or releasing the turn's text removes the key.
+    ///
+    /// # Errors
+    /// The same validation, retry and storage errors as [`Self::commit_turn`] apply.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extend commit_turn with one optional key"
+    )]
+    pub fn commit_turn_with_directory(
+        &self,
+        partner: &str,
+        session: &str,
+        utterance: TurnMessage<'_>,
+        reply: TurnMessage<'_>,
+        delivery: ContextDelivery,
+        directory_key: Option<[u8; 32]>,
         cancel: &Cancel,
     ) -> Result<(InputId, InputId)> {
         fn key(value: Option<&str>) -> Result<&str> {
@@ -309,6 +335,12 @@ impl SharedPersona {
                     delivery == ContextDelivery::Supplied
                 ],
             )?;
+            if let Some(key) = directory_key {
+                tx.execute(
+                    "INSERT INTO shared_turn_directory(utterance_id, directory_key) VALUES (?, ?)",
+                    (utterance_id, key),
+                )?;
+            }
         }
         tx.commit()?;
         Ok((utterance_id, reply_id))

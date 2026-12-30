@@ -97,6 +97,8 @@ fn prepare(
             query: query.into(),
             belief_budget: None,
             min_similarity: None,
+            preferred_directory: None,
+            lexical_filter: None,
         },
         embedder,
         &Cancel::new(),
@@ -104,7 +106,7 @@ fn prepare(
     .unwrap()
 }
 
-fn vectorize(sdk: &Psynive, partner: &str, embedder: &dyn Embedder) {
+pub(super) fn vectorize(sdk: &Psynive, partner: &str, embedder: &dyn Embedder) {
     for _ in 0..20 {
         if sdk
             .run_vector_step(partner, &all_materials(embedder), &Cancel::new())
@@ -189,6 +191,11 @@ fn semantic_search_is_optional_partner_scoped_cached_and_forgotten() {
         query: "住まいのこと".into(),
         belief_budget: None,
         min_similarity: Some(0.95),
+        preferred_directory: None,
+        lexical_filter: Some(LexicalFilter {
+            min_coverage: 1.0,
+            max_prevalence: 1.0,
+        }),
     };
     assert!(
         sdk.prepare_turn_context(&high, Some(&all_materials(&fake)), &Cancel::new())

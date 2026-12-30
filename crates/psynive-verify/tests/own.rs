@@ -127,6 +127,8 @@ fn generation_uses_state_earlier_conversations_and_previous_reply() {
                 query: "続けて".into(),
                 belief_budget: None,
                 min_similarity: None,
+                preferred_directory: None,
+                lexical_filter: None,
             },
             None,
             &cancel,

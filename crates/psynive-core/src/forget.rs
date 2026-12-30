@@ -329,6 +329,13 @@ impl Psynive {
         let mut added = 0;
         let mut forgot_conversation = false;
         for id in &inputs {
+            if self.shared {
+                tx.prepare_cached(
+                    "DELETE FROM shared_turn_directory WHERE utterance_id = ?1
+                     OR utterance_id = (SELECT utterance_id FROM shared_turn WHERE reply_id = ?1)",
+                )?
+                .execute([id])?;
+            }
             tx.execute("DELETE FROM recorded_input WHERE input_id = ?", [id])?;
             let inserted = tx.execute(
                 "INSERT INTO forgotten_input(input_id) VALUES (?) ON CONFLICT DO NOTHING",
