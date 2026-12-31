@@ -67,6 +67,7 @@ mod learning;
 mod learning_direction;
 mod lease;
 mod markdown;
+mod material;
 mod memories;
 mod models;
 mod persona;
@@ -115,6 +116,7 @@ pub use lease::{
     ReflectionLease,
 };
 pub use markdown::fence;
+pub use material::{ExportedBackground, ExportedNote, NewNote};
 pub use memnive_core::{
     ApiError, ApiErrorKind, Cancel, Embedder, Generator, HttpGenerator, InputId, LexicalFilter,
     LlmMarkReason, LlmStepOutcome, MAX_USAGE_INTERVALS, Period, ScopeId, SemanticSearch, TargetId,
@@ -559,6 +561,24 @@ impl Psynive {
         let scope_id = self
             .notes_scope(partner_id, true, cancel)?
             .ok_or(memnive_core::Error::ScopeConflict)?;
+        self.save_note(scope_id, text, occurred_at, dedupe_key, cancel)
+    }
+
+    fn save_note(
+        &self,
+        scope_id: ScopeId,
+        text: &str,
+        occurred_at: i64,
+        dedupe_key: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<InputId> {
+        let dedupe_key = dedupe_key.map(|key| {
+            if self.shared {
+                shared::shared_dedupe_key(scope_id, key.as_bytes())
+            } else {
+                key.as_bytes().to_vec()
+            }
+        });
         let input_id = self.save_material(scope_id, text, Some(occurred_at), dedupe_key, cancel)?;
         if self.is_forgotten(input_id)? {
             return Err(Error::Forgotten);
@@ -582,7 +602,13 @@ impl Psynive {
         let scope_id = self
             .named_scope(&name, true, cancel)?
             .ok_or(memnive_core::Error::ScopeConflict)?;
-        self.save_material(scope_id, text, occurred_at, dedupe_key, cancel)
+        self.save_material(
+            scope_id,
+            text,
+            occurred_at,
+            dedupe_key.map(|key| key.as_bytes().to_vec()),
+            cancel,
+        )
     }
 
     /// Saves backgrounds in order, returning existing IDs for duplicate items.
@@ -620,7 +646,7 @@ impl Psynive {
                     scope_id,
                     &background.text,
                     background.occurred_at,
-                    Some(&dedupe_key),
+                    Some(dedupe_key.into_bytes()),
                     cancel,
                 )
             })
@@ -649,7 +675,7 @@ impl Psynive {
         scope_id: ScopeId,
         text: &str,
         occurred_at: Option<i64>,
-        dedupe_key: Option<&str>,
+        dedupe_key: Option<Vec<u8>>,
         cancel: &Cancel,
     ) -> Result<InputId> {
         Ok(self.memory.save(
@@ -662,7 +688,7 @@ impl Psynive {
                 occurred_at,
                 source_tag: None,
                 conversation_id: None,
-                dedupe_key: dedupe_key.map(|s| s.as_bytes().to_vec()),
+                dedupe_key,
             },
             cancel,
         )?)

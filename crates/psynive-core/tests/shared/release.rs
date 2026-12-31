@@ -467,7 +467,7 @@ fn lease_blocks_release_until_reclaimed_and_forgetting_finishes_first() {
 
 #[test]
 fn interrupted_mark_resumes_before_read_learning_or_reopen() {
-    for next in ["read", "learn", "open"] {
+    for next in ["read", "learn", "open", "notes", "backgrounds"] {
         let (dir, mut sdk) = setup();
         let all = turns(&sdk, "chat", 1..=21);
         let c = Cancel::new();
@@ -497,6 +497,8 @@ fn interrupted_mark_resumes_before_read_learning_or_reopen() {
                 Err(Error::UtteranceMissing)
             )),
             "learn" => assert!(!material(&sdk).read_inputs().contains(&all[0].0)),
+            "notes" => assert!(sdk.export_notes("alice", c).unwrap().is_empty()),
+            "backgrounds" => assert!(sdk.export_backgrounds("alice", c).unwrap().is_empty()),
             _ => {
                 let host = sdk.0.memory.clone();
                 drop(sdk);

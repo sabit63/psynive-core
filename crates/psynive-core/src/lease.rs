@@ -386,6 +386,20 @@ impl Psynive {
         )?)
     }
 
+    /// Checks for an active reflection or consolidation lease without reclaiming expired leases.
+    ///
+    /// `false` only means no unexpired lease is active at this instant. The holder
+    /// of an expired token can still commit until the lease is reclaimed.
+    /// For stable state, serialize access or compare
+    /// [`Self::state_version`]
+    /// before and after the operation to detect version changes.
+    ///
+    /// # Errors
+    /// Fails if the lease cannot be read.
+    pub fn has_active_learning_lease(&self) -> Result<bool> {
+        Ok(self.active_lease()?.is_some())
+    }
+
     pub(crate) fn active_lease(&self) -> Result<Option<LearningLeaseInfo>> {
         Self::read_active_lease(&self.db)
     }

@@ -15,11 +15,11 @@ pub use turn::{ContextDelivery, SharedTurnSelection, TurnMessage};
 use crate::{
     AcquireConsolidation, AcquireReflection, AdminChange, AdminOutcome, BeliefScope, Cancel,
     ConsolidationAttempt, ConsolidationLease, ConsolidationRun, ConsolidationStatus,
-    EffectiveLearningDirection, Embedding, Error, FindMemoriesInput, ForgetCheck, ForgetPreview,
-    ForgetReport, InputId, LearningDirectionOutcome, LeaseOutcome, MemoryItem, MemoryPage,
-    NewBackground, Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result,
-    SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput, SearchMemoriesOutput,
-    Seed, SeedTemplate, Trace,
+    EffectiveLearningDirection, Embedding, Error, ExportedBackground, ExportedNote,
+    FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LearningDirectionOutcome,
+    LeaseOutcome, MemoryItem, MemoryPage, NewBackground, NewNote, Psynive, ReflectionAttempt,
+    ReflectionRun, ReflectionStatus, Result, SearchBackgroundsInput, SearchBackgroundsOutput,
+    SearchMemoriesInput, SearchMemoriesOutput, Seed, SeedTemplate, Trace,
 };
 use memnive_core::{Core, ScopeId};
 use rusqlite::Connection;
@@ -30,6 +30,11 @@ use uuid::Uuid;
 
 // Shared persona scopes use this prefix followed by a UUID.
 const SHARED_SCOPE_PREFIX: &str = "psynive-";
+
+// dedupe_scopes looks across the store. Keep host keys private to their scope.
+pub(super) fn shared_dedupe_key(scope: ScopeId, key: &[u8]) -> Vec<u8> {
+    [b"psynive\0".as_slice(), scope.as_bytes(), key].concat()
+}
 
 /// Whether a name has the format used for scopes created by shared personas.
 pub fn is_shared_scope_name(name: &str) -> bool {
@@ -226,6 +231,34 @@ impl SharedPersona {
         self.ready(cancel)?.seed_template(cancel)
     }
 
+    /// Returns the partner's surviving notes in save order with their original timestamps.
+    ///
+    /// Pages do not share a single snapshot. Prevent concurrent writes and
+    /// forgetting throughout the export.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner, cancellation, recovery failure or a store error.
+    /// Recovery can return [`Error::Leased`] if learning blocks a pending release.
+    pub fn export_notes(&self, partner: &str, cancel: &Cancel) -> Result<Vec<ExportedNote>> {
+        self.ready(cancel)?.export_notes(partner, cancel)
+    }
+
+    /// Returns global backgrounds followed by this partner's backgrounds in save order per scope.
+    ///
+    /// Pages do not share a single snapshot. Prevent concurrent writes and
+    /// forgetting throughout the export.
+    ///
+    /// # Errors
+    /// Fails for an invalid partner, cancellation, recovery failure or a store error.
+    /// Recovery can return [`Error::Leased`] if learning blocks a pending release.
+    pub fn export_backgrounds(
+        &self,
+        partner: &str,
+        cancel: &Cancel,
+    ) -> Result<Vec<ExportedBackground>> {
+        self.ready(cancel)?.export_backgrounds(partner, cancel)
+    }
+
     /// Lists the bindings to persist in the host configuration after writes.
     ///
     /// # Errors
@@ -338,6 +371,20 @@ impl SharedPersona {
         self.0.reflection_status()
     }
 
+    /// Checks for an active reflection or consolidation lease without resuming releases.
+    ///
+    /// `false` only means no unexpired lease is active at this instant. The holder
+    /// of an expired token can still commit until the lease is reclaimed.
+    /// For stable state, serialize access or compare
+    /// the `state_version` from [`Self::effective_learning_direction`]
+    /// before and after the operation to detect version changes.
+    ///
+    /// # Errors
+    /// Fails if the lease cannot be read.
+    pub fn has_active_learning_lease(&self) -> Result<bool> {
+        self.0.has_active_learning_lease()
+    }
+
     /// Clears this partner's review blocks and reports whether any records were removed.
     ///
     /// # Errors
@@ -381,6 +428,30 @@ impl SharedPersona {
         }
         self.0
             .save_material(scope, text, Some(occurred_at), None, cancel)
+    }
+
+    /// Saves notes in order using each note's retry key as in [`Psynive::record_notes`].
+    /// Keys are scoped to the partner's notes in the host store. Distinct keys
+    /// preserve consecutive notes with identical text.
+    ///
+    /// Once [`Self::finish_all_forgetting`] removes a forgotten note, reusing
+    /// its key creates a new note at the end of the scope. For crash recovery,
+    /// keep the destination persona unpublished until import completes and
+    /// prevent concurrent writes and forgetting for this partner during retries.
+    ///
+    /// # Errors
+    /// Invalid input or failed release recovery stops the batch before saving.
+    /// Recovery can return [`Error::Leased`] if learning blocks a pending release.
+    /// A key matching an existing note with different content returns
+    /// [`memnive_core::Error::Conflict`] inside [`Error::Memory`]. Such a conflict,
+    /// cancellation, forgotten inputs or storage errors may leave earlier items saved.
+    pub fn record_notes(
+        &self,
+        partner: &str,
+        notes: &[NewNote],
+        cancel: &Cancel,
+    ) -> Result<Vec<InputId>> {
+        self.ready(cancel)?.record_notes(partner, notes, cancel)
     }
 
     /// Saves a document in the selected background scope and returns its original ID.

@@ -72,8 +72,7 @@ impl Fields {
         if let Some(id) = &self.partner_id {
             Psynive::validate_partner_id(id).map_err(|error| error.to_string())?;
         }
-        if self.text.is_empty() || self.text.contains('\0') || self.text.chars().count() > 1_048_576
-        {
+        if !crate::material::valid_material_text(&self.text) {
             return Err("invalid text".into());
         }
         let occurred_at = self

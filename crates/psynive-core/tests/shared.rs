@@ -1022,3 +1022,164 @@ fn inspect_scope_bindings_refuses_symlinks() {
     std::os::unix::fs::symlink(target, dir.path().join("persona.db")).unwrap();
     assert!(SharedPersona::inspect_scope_bindings(dir.path()).is_err());
 }
+
+#[test]
+fn note_batches_validate_all_fields_before_creating_a_scope() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    let c = &Cancel::new();
+    let note = |text: &str, occurred_at, key: &str| NewNote {
+        text: text.into(),
+        occurred_at,
+        dedupe_key: key.into(),
+    };
+    let first = note("first", 0, "1");
+    assert!(sdk.record_notes(PARTNER, &[], c).unwrap().is_empty());
+    assert!(sdk.export_notes(PARTNER, c).unwrap().is_empty());
+    assert!(sdk.export_backgrounds(PARTNER, c).unwrap().is_empty());
+    assert!(sdk.scope_bindings(c).unwrap().is_empty());
+    assert!(matches!(
+        sdk.record_notes("bad id", std::slice::from_ref(&first), c),
+        Err(Error::Invalid("partner_id"))
+    ));
+    for (invalid, field) in [
+        (note("second", 1, ""), "dedupe_key"),
+        (note("second", -1, "2"), "occurred_at"),
+        (note("", 1, "2"), "text"),
+        (note("x\0", 1, "2"), "text"),
+        (note(&"茶".repeat(1_048_577), 1, "2"), "text"),
+    ] {
+        assert!(matches!(
+            sdk.record_notes(PARTNER, &[first.clone(), invalid], c),
+            Err(Error::Invalid(actual)) if actual == field
+        ));
+    }
+    let conflict = note("first", 1, "1");
+    assert!(matches!(
+        sdk.record_notes(PARTNER, &[first, conflict], c),
+        Err(Error::Memory(memnive_core::Error::Conflict))
+    ));
+    assert!(sdk.scope_bindings(c).unwrap().is_empty());
+}
+
+#[test]
+fn shared_note_retries_keep_the_raw_key_private_to_the_host() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    let c = &Cancel::new();
+    let notes = [NewNote {
+        text: "private".into(),
+        occurred_at: 1,
+        dedupe_key: "user".into(),
+    }];
+    let ids = sdk.record_notes(PARTNER, &notes, c).unwrap();
+    assert!(core.dedupe_scopes(&["user"], c).unwrap()[0].is_empty());
+    let (host, _) = host_memory(&core, "work", c);
+    assert_eq!(sdk.record_notes(PARTNER, &notes, c).unwrap(), ids);
+    assert_eq!(core.dedupe_scopes(&["user"], c).unwrap(), [vec![host]]);
+    assert_eq!(sdk.export_notes(PARTNER, c).unwrap().len(), 1);
+}
+
+#[test]
+fn note_import_resumes_in_save_order_and_preserves_repeated_text_across_pages() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    let c = &Cancel::new();
+    let notes: Vec<_> = (0..103)
+        .map(|i| NewNote {
+            text: ["A", "B", "C", "A"][i % 4].into(),
+            occurred_at: 103 - i as i64 / 5,
+            dedupe_key: format!("source-{i}"),
+        })
+        .collect();
+    let prefix = sdk.record_notes(PARTNER, &notes[..2], c).unwrap();
+    drop(sdk);
+
+    let mut sdk = SharedPersona::open(dir.path(), core.clone()).unwrap();
+    let ids = sdk.record_notes(PARTNER, &notes, c).unwrap();
+    assert_eq!(ids[..2], prefix);
+    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), notes.len());
+    assert_eq!(sdk.record_notes(PARTNER, &notes, c).unwrap(), ids);
+    sdk.record_notes("bob", &notes[..1], c).unwrap();
+    let scope = sdk.ensure_notes_scope(PARTNER, c).unwrap();
+    let exported = sdk.export_notes(PARTNER, c).unwrap();
+    assert_eq!(exported.len(), notes.len());
+    for ((item, note), id) in exported.iter().zip(&notes).zip(&ids) {
+        assert_eq!(item.input_id, *id);
+        assert_eq!(item.text, note.text);
+        assert_eq!(item.occurred_at, Some(note.occurred_at));
+    }
+    let original = core.get(scope, ids[0], c).unwrap().unwrap();
+    assert_eq!(exported[0].saved_at, original.attributes.saved_at);
+
+    interrupt_after_commit(&mut sdk.0, PARTNER, &ids[..1]);
+    assert!(matches!(
+        sdk.record_notes(PARTNER, &notes, c),
+        Err(Error::Forgotten)
+    ));
+    assert_eq!(sdk.export_notes(PARTNER, c).unwrap(), exported[1..]);
+
+    assert_eq!(sdk.finish_all_forgetting(c).unwrap(), 1);
+    let recreated = sdk.record_notes(PARTNER, &notes[..1], c).unwrap();
+    assert_ne!(recreated[0], ids[0]);
+    let after = sdk.export_notes(PARTNER, c).unwrap();
+    assert_eq!(after[..notes.len() - 1], exported[1..]);
+    assert_eq!(after.last().unwrap().input_id, recreated[0]);
+}
+
+#[test]
+fn background_export_is_scoped_stable_and_independent_of_seed_template() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    let c = &Cancel::new();
+    let private = BeliefScope::Partner(PARTNER.into());
+    let global = BeliefScope::Global;
+    let save = |scope: &BeliefScope, text: &str, time| {
+        sdk.record_background(scope, text, time, None, c).unwrap()
+    };
+    let first = save(&private, "private", None);
+    save(&BeliefScope::Partner("bob".into()), "other", None);
+    let late = save(&global, "late", Some(20));
+    let gone = save(&global, "gone", None);
+    let early = save(&global, "early", Some(10));
+    let duplicate = save(&private, "private", None);
+    sdk.0.forget_background(&global, &[gone], c).unwrap();
+
+    let docs = sdk.export_backgrounds(PARTNER, c).unwrap();
+    assert_eq!(docs, sdk.export_backgrounds(PARTNER, c).unwrap());
+    assert_eq!(
+        docs.iter()
+            .map(|doc| (doc.input_id, &doc.scope, doc.text.as_str(), doc.occurred_at))
+            .collect::<Vec<_>>(),
+        [
+            (late, &global, "late", Some(20)),
+            (early, &global, "early", Some(10)),
+            (first, &private, "private", None),
+            (duplicate, &private, "private", None),
+        ]
+    );
+    let scopes = sdk.0.background_scopes(PARTNER, c).unwrap();
+    for doc in &docs {
+        let (&id, _) = scopes
+            .iter()
+            .find(|(_, scope)| **scope == doc.scope)
+            .unwrap();
+        let original = sdk.0.memory.get(id, doc.input_id, c).unwrap().unwrap();
+        assert_eq!(doc.saved_at, original.attributes.saved_at);
+    }
+    assert_eq!(
+        sdk.seed_template(c)
+            .unwrap()
+            .backgrounds
+            .iter()
+            .map(|doc| doc.text.as_str())
+            .collect::<Vec<_>>(),
+        ["early", "late"]
+    );
+}

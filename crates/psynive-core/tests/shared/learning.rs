@@ -684,6 +684,10 @@ fn consolidation_status_matches_acquisition_without_writing_or_reclaiming() {
     let status = |limit| {
         sdk.0.db.pragma_update(None, "query_only", true).unwrap();
         let result = sdk.consolidation_status(limit, c).unwrap();
+        assert_eq!(
+            sdk.has_active_learning_lease().unwrap(),
+            matches!(result, ConsolidationStatus::Leased { .. })
+        );
         sdk.0.db.pragma_update(None, "query_only", false).unwrap();
         result
     };

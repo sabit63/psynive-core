@@ -1,4 +1,4 @@
-use super::SharedPersona;
+use super::{SharedPersona, shared_dedupe_key};
 use crate::{
     Cancel, ContextBelief, EarlierSelection, Error, InputId, Psynive, Result, TurnContext,
     TurnContextInput, validate_ids,
@@ -88,11 +88,6 @@ struct TurnMatch {
     present: bool,
 }
 
-// dedupe_scopes looks across the store. Keep host keys private to their scope.
-fn shared_turn_key(scope: ScopeId, key: &[u8]) -> Vec<u8> {
-    [b"psynive\0".as_slice(), scope.as_bytes(), key].concat()
-}
-
 impl Psynive {
     // Leave provenance uncommitted so a shared persona can record the turn atomically.
     fn record_pair(
@@ -111,7 +106,7 @@ impl Psynive {
             let (Some(u), Some(r)) = (utterance.dedupe_key, reply.dedupe_key) else {
                 return Err(Error::Invalid("dedupe_key"));
             };
-            let keys = [u, r].map(|key| shared_turn_key(scope, key.as_bytes()));
+            let keys = [u, r].map(|key| shared_dedupe_key(scope, key.as_bytes()));
             let scopes = self.memory.dedupe_scopes(&keys, cancel)?;
             let known = scopes[0].contains(&scope);
             if known != scopes[1].contains(&scope) {
@@ -133,7 +128,7 @@ impl Psynive {
                 .dedupe_key
                 .as_mut()
                 .ok_or(Error::Invalid("dedupe_key"))?;
-            *key = shared_turn_key(scope, key);
+            *key = shared_dedupe_key(scope, key);
             if shared_retry {
                 let id = self.memory.save(input, cancel)?;
                 if self.is_forgotten(id)? {

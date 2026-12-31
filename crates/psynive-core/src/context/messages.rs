@@ -31,36 +31,18 @@ impl Psynive {
         cancel: &Cancel,
         mut visit: impl FnMut(Message),
     ) -> Result<()> {
-        let mut position = None;
-        loop {
-            let page = self
-                .memory
-                .export_memories(scope_id, 100, position, cancel)?;
-            let ids: Vec<_> = page
-                .memories
-                .iter()
-                .map(|m| m.attributes.input_id)
-                .collect();
-            let forgotten = self.forgotten_inputs(&ids)?;
-            for memory in page.memories {
-                if !forgotten.contains(&memory.attributes.input_id) {
-                    visit(Message {
-                        input_id: memory.attributes.input_id,
-                        speaker: memory.attributes.speaker.unwrap_or_default(),
-                        text: memory.body,
-                        occurred_at: memory
-                            .attributes
-                            .occurred_at
-                            .ok_or(Error::Invalid("occurred_at"))?,
-                    });
-                }
-            }
-            position = page.next;
-            if position.is_none() {
-                break;
-            }
-        }
-        Ok(())
+        self.for_each_material(scope_id, cancel, |memory| {
+            visit(Message {
+                input_id: memory.attributes.input_id,
+                speaker: memory.attributes.speaker.unwrap_or_default(),
+                text: memory.body,
+                occurred_at: memory
+                    .attributes
+                    .occurred_at
+                    .ok_or(Error::Invalid("occurred_at"))?,
+            });
+            Ok(())
+        })
     }
 
     pub(super) fn recent_messages(
