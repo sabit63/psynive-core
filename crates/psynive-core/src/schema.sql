@@ -160,6 +160,23 @@ CREATE TABLE IF NOT EXISTS belief_read_input (
     PRIMARY KEY (belief_id, input_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS belief_read_input_by_input ON belief_read_input(input_id);
+CREATE TABLE IF NOT EXISTS learning_direction_override (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mode TEXT NOT NULL CHECK (mode IN ('seed', 'override', 'cleared')),
+    statement TEXT CHECK (
+        (mode = 'override' AND statement IS NOT NULL)
+        OR (mode IN ('seed', 'cleared') AND statement IS NULL)
+    ),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    updated_at INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS learning_direction_event (
+    state_version INTEGER PRIMARY KEY,
+    created_at INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('set', 'clear', 'reset')),
+    revision INTEGER NOT NULL CHECK (revision > 0)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS consolidation_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     considered_json TEXT NOT NULL

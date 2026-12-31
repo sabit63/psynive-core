@@ -218,7 +218,7 @@ fn renders_history_in_stable_version_order() {
         },
     ];
     assert_eq!(
-        render_history(&evolution, &consolidation, &admin),
+        render_history(&evolution, &consolidation, &admin, &[]),
         "Version 2 1970-01-01T00:00:00Z proposal partner=alice reviewed_traces=11,12\n  created belief 21 scope=partner replaces=20 links=11:support,12:counter\n  linked belief 22 links=11:support,12:counter\n  linked value care links=11:support,12:counter\n  archived belief 23\nVersion 2 1970-01-01T00:00:00Z consolidation\n  created belief 31 sources=1,2 exception_of=9\n  created belief 32 sources=none exception_of=none\n  recognized belief 33 exception_of=9\nVersion 2 1970-01-01T00:00:00Z admin delete-belief 41 deleted_beliefs=41,42 links=5 replacements=6 exceptions=3\nVersion 4 1970-01-01T00:00:00Z admin remove-support 43 44 deleted_beliefs=none links=0 replacements=0 exceptions=0\nVersion 5 1970-01-02T00:00:00Z forget partner=bob inputs=1 traces=2 beliefs=3 links=4\nVersion 6 1970-01-01T00:00:00Z admin remove-replacement 45 deleted_beliefs=none links=1 replacements=2 exceptions=0\nVersion 7 1970-01-01T00:00:00Z admin reset-value care deleted_beliefs=46 links=3 replacements=4 exceptions=0\nVersion 8 1970-01-01T00:00:00Z admin remove-exception 47 deleted_beliefs=none links=0 replacements=0 exceptions=1"
     );
 }
@@ -229,7 +229,7 @@ fn empty_renderings_are_exact() {
         render_calls(&[]),
         "Model calls (reflection and consolidation)\n  none\nTotals\n  none"
     );
-    assert_eq!(render_history(&[], &[], &[]), "No changes recorded.");
+    assert_eq!(render_history(&[], &[], &[], &[]), "No changes recorded.");
 }
 
 #[test]

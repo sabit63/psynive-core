@@ -401,3 +401,46 @@ fn a_model_call_write_failure_rolls_back_recognition() {
     assert_eq!(sdk.list_consolidation_events().unwrap().len(), 2);
     assert_eq!(status(&sdk, "visitor", rule), Hypothesis);
 }
+
+#[test]
+fn learning_direction_never_enters_or_reopens_exception_decisions() {
+    for recognition in [true, false] {
+        let (_dir, sdk) = setup();
+        if recognition {
+            pending(&sdk);
+        } else {
+            let (original, _) = exception::broad(&sdk);
+            exception::bundle(&sdk, original);
+        }
+        let before = prepare(&sdk).unwrap();
+        let version = before.base_version();
+        assert!(matches!(
+            sdk.set_learning_direction("Private guidance", version)
+                .unwrap(),
+            LearningDirectionOutcome::Accepted { changed: true, .. }
+        ));
+        let directed = prepare(&sdk).unwrap();
+        assert_eq!(directed.request(), before.request());
+        let decline = if recognition { NO } else { exception::DECLINE };
+        assert_eq!(
+            sdk.apply_consolidation_reply(&directed, decline).unwrap(),
+            NoProposal
+        );
+        assert!(matches!(
+            sdk.reset_learning_direction(version + 1).unwrap(),
+            LearningDirectionOutcome::Accepted { changed: true, .. }
+        ));
+        if recognition {
+            assert_eq!(cached(&sdk), 1);
+            assert!(prepare(&sdk).is_none());
+        } else {
+            assert!(
+                prepare(&sdk)
+                    .unwrap()
+                    .request()
+                    .input
+                    .contains("## candidates")
+            );
+        }
+    }
+}

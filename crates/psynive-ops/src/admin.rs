@@ -1,7 +1,7 @@
 use crate::{Result, USAGE, shell_arg, single_line};
 use psynive_core::{
     AdminChange, AdminOutcome, AdminRejection, BeliefId, BeliefScope, BeliefStatus, Cancel,
-    LevelLabel, Psynive, Stance, TraceId,
+    LearningDirectionOutcome, LevelLabel, Psynive, Stance, TraceId,
 };
 use std::collections::HashMap;
 
@@ -19,6 +19,9 @@ pub(super) fn command(args: impl Iterator<Item = String>) -> Result<String> {
 
 pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
     let (action, args) = matches.subcommand().ok_or(USAGE)?;
+    if action == "direction" {
+        return direction(args);
+    }
     if action == "ls" {
         let partner = crate::cli::required(args, "partner")?;
         let target = crate::Target::from_args(args)?;
@@ -114,6 +117,48 @@ pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
         Ok(format!(
             "Version after applying: {state_version}.\n{effects}"
         ))
+    }
+}
+
+fn direction(matches: &clap::ArgMatches) -> Result<String> {
+    let (action, args) = matches.subcommand().ok_or(USAGE)?;
+    let target = crate::Target::from_args(args)?;
+    if action == "show" {
+        return Ok(target
+            .open()?
+            .operate(crate::inspect::direction_state)?
+            .to_string());
+    }
+    let statement = match action {
+        "set" => Some(match args.get_one::<String>("file") {
+            Some(path) => crate::create::read_input(path, |bytes| Ok(String::from_utf8(bytes)?))?,
+            None => crate::cli::required(args, "text")?.to_owned(),
+        }),
+        "clear" | "reset" => None,
+        _ => return Err(USAGE.into()),
+    };
+    if let Some(text) = &statement {
+        Psynive::validate_learning_direction(text)?;
+    }
+    let outcome = target.open()?.operate(|sdk| {
+        let base = match args.get_one::<u64>("version") {
+            Some(&version) => version,
+            None => sdk.effective_learning_direction()?.state_version,
+        };
+        match statement {
+            Some(text) => sdk.set_learning_direction(&text, base),
+            None if action == "clear" => sdk.clear_learning_direction(base),
+            None => sdk.reset_learning_direction(base),
+        }
+    })?;
+    match outcome {
+        LearningDirectionOutcome::Accepted { state_version, revision, changed } => {
+            let status = if changed { "updated" } else { "unchanged" };
+            Ok(format!("Version after applying: {state_version}.\nLearning direction {status}. Revision: {revision}."))
+        }
+        LearningDirectionOutcome::StaleVersion { expected, actual } => Err(format!(
+            "Version mismatch. Requested version: {expected}. Current version: {actual}. Run admin direction show and retry."
+        ).into()),
     }
 }
 

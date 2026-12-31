@@ -64,6 +64,7 @@ mod http;
 mod json;
 mod knowledge;
 mod learning;
+mod learning_direction;
 mod lease;
 mod markdown;
 mod memories;
@@ -86,8 +87,8 @@ pub use belief::{
 };
 pub use candidates::{CandidateKind, ForgetCandidate, ForgetCandidateInput, ForgetCandidates};
 pub use consolidation::{
-    CONSOLIDATION_TRUNCATION_LIMIT, ConsolidationChange, ConsolidationEvent, ConsolidationMaterial,
-    ConsolidationResult, ConsolidationRun,
+    CONSOLIDATION_INSTRUCTIONS, CONSOLIDATION_TRUNCATION_LIMIT, ConsolidationChange,
+    ConsolidationEvent, ConsolidationMaterial, ConsolidationResult, ConsolidationRun,
 };
 pub use context::{
     Background, ContextBelief, EarlierSelection, Message, SearchBackgroundsInput,
@@ -104,6 +105,10 @@ pub use home::{Home, PersonaEntry};
 pub use http::HttpReflectionGenerator;
 pub use knowledge::{KnowledgeItem, KnowledgeReport, SearchKnowledgeInput};
 pub use learning::{LearnStep, Learner, Learning, ModelsJson};
+pub use learning_direction::{
+    EffectiveLearningDirection, LearningDirectionAction, LearningDirectionEvent,
+    LearningDirectionOutcome, LearningDirectionSource,
+};
 pub use lease::{
     AcquireConsolidation, AcquireReflection, ConsolidationAttempt, ConsolidationLease,
     ConsolidationStatus, GeneratedCall, LearningLeaseInfo, LearningLeaseToken, LeaseOutcome,
@@ -267,8 +272,8 @@ pub struct Psynive {
 }
 
 impl Psynive {
-    /// Measures the reflection and consolidation input sizes with only seed beliefs, no conversation,
-    /// no earlier context and no consolidation candidates. Later experience can only make them larger.
+    /// Measures the reflection and consolidation input sizes with the seed alone, no conversation,
+    /// no earlier context and no consolidation candidates. Runtime direction changes are excluded.
     ///
     /// # Errors
     /// Fails if the seed violates the import constraints.
@@ -276,8 +281,7 @@ impl Psynive {
         seed.validate()?;
         let reflection =
             ReflectionRequest::reflection(reflection::seed_reflection_input(seed), 0, 0);
-        let consolidation =
-            ReflectionRequest::consolidation(consolidation::seed_consolidation_input(seed), 0);
+        let consolidation = consolidation::seed_consolidation_request(seed);
         Ok(SeedFit {
             reflection_bytes: reflection.size(),
             consolidation_bytes: consolidation.size(),
@@ -352,6 +356,8 @@ impl Psynive {
         }
         if found != version
             || !db.table_exists(None, "reflection_input_rejected")?
+            || !db.table_exists(None, "learning_direction_override")?
+            || !db.table_exists(None, "learning_direction_event")?
             || !db.table_exists(None, "reflection_probe")?
             || !db.table_exists(None, "vector_lease")?
             || (shared && !db.table_exists(None, "shared_turn_directory")?)
@@ -443,12 +449,15 @@ impl Psynive {
     /// # Errors
     /// Fails if no seed has been imported or the stored seed cannot be read or decoded.
     pub fn seed(&self) -> Result<Seed> {
+        self.seed_ref().cloned()
+    }
+
+    fn seed_ref(&self) -> Result<&Seed> {
         if let Some(seed) = self.seed.get() {
-            return Ok(seed.clone());
+            return Ok(seed);
         }
         let seed = Self::read_seed(&self.db)?;
-        self.seed.get_or_init(|| seed.clone());
-        Ok(seed)
+        Ok(self.seed.get_or_init(|| seed))
     }
 
     fn read_seed(db: &Connection) -> Result<Seed> {

@@ -10,6 +10,11 @@ pub struct Seed {
     pub name: String,
     /// Description included in reply and learning context.
     pub profile: String,
+    /// Optional initial guidance for replies and ordinary consolidation.
+    /// May span lines, with at most 2,000 Unicode scalar values, no NUL and
+    /// at least one non-whitespace character.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_direction: Option<String>,
     /// Fixed beliefs always included in the response context.
     pub beliefs: Vec<String>,
     /// Initially established beliefs that counterevidence can withhold from context.
@@ -138,6 +143,9 @@ fn default_value_shift_steps() -> u8 {
 
 impl Seed {
     pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(direction) = &self.learning_direction {
+            crate::Psynive::validate_learning_direction(direction)?;
+        }
         if self.name.trim().is_empty()
             || crate::belief::contains_line_break(&self.name)
             || self.name.contains('\0')

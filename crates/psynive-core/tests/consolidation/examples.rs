@@ -11,7 +11,8 @@ impl ConsolidationMaterial {
 
 #[test]
 fn consolidation_example() {
-    let input = Input {
+    let mut input = Input {
+        learning_direction: None,
         candidates: vec![
             Candidate {
                 id: BeliefId(30),
@@ -38,8 +39,14 @@ fn consolidation_example() {
         seeds: vec!["Listen.".into()],
         units: vec![2, 1],
     };
+    let plain = MaterialInput::Merge(input.clone()).request();
     assert_eq!(
-        input.markdown(),
+        plain.instructions,
+        include_str!("../../prompts/consolidation_instructions.md")
+    );
+    assert!(!plain.instructions.contains("learning_direction"));
+    assert_eq!(
+        plain.input,
         "# Input data
 
 ## candidates
@@ -81,6 +88,25 @@ Listen.
 ```
 "
     );
+    let original = plain.input;
+    let considered = input.considered_json().unwrap();
+    assert_eq!(considered, "[[[30,2],[71,1]],[14],[2,1]]");
+    input.learning_direction = Some("Learn ```".into());
+    let directed = MaterialInput::Merge(input.clone()).request();
+    assert!(directed.instructions.starts_with(plain.instructions));
+    assert!(directed.instructions.contains("## learning_direction"));
+    assert_eq!(
+        directed
+            .instructions
+            .matches("When in doubt, do not consolidate.")
+            .count(),
+        1
+    );
+    assert_eq!(
+        directed.input,
+        format!("{original}\n## learning_direction\n\n````text\nLearn ```\n````\n")
+    );
+    assert_eq!(input.considered_json().unwrap(), considered);
     let items = input
         .validate(r#"{"create":[{"statement":"Compare options.","sources":["b2","b1"]}]}"#)
         .unwrap();

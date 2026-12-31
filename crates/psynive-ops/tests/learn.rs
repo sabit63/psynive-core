@@ -56,7 +56,7 @@ fn consolidation_input_too_large_names_the_limit_to_raise() {
     });
     assert_eq!(
         error.to_string(),
-        "Consolidation input needs 278430 bytes, above consolidation.input_limit_bytes 262144 in models.json. No model was called. Consolidation fails the same way until the limit is raised."
+        "Consolidation input needs 278430 bytes, above consolidation.input_limit_bytes 262144 in models.json. No model was called. Raise the limit or, for an ordinary merge, shorten or clear learning_direction if set."
     );
     assert_eq!(
         step_error(psynive_core::Error::SeedMissing).to_string(),

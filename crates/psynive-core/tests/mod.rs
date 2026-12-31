@@ -529,6 +529,7 @@ fn proposal_id(event: &EvolutionEvent) -> ProposalId {
 mod context;
 #[cfg(feature = "drift")]
 mod drift;
+mod learning_direction;
 mod lease;
 mod ledger;
 mod memories;
@@ -872,6 +873,8 @@ fn opening_current_schema_repairs_missing_tables() {
     let (dir, mut sdk) = setup();
     for table in [
         "reflection_input_rejected",
+        "learning_direction_override",
+        "learning_direction_event",
         "reflection_probe",
         "vector_lease",
     ] {

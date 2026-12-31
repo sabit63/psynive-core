@@ -76,6 +76,7 @@ struct Fake {
     systems: RefCell<Vec<String>>,
     messages: RefCell<Vec<Vec<Value>>>,
     inputs: RefCell<Vec<String>>,
+    instructions: RefCell<Vec<String>>,
     schemas: RefCell<Vec<Value>>,
 }
 
@@ -107,6 +108,7 @@ impl Fake {
             systems: RefCell::default(),
             messages: RefCell::default(),
             inputs: RefCell::default(),
+            instructions: RefCell::default(),
             schemas: RefCell::default(),
         }
     }
@@ -126,6 +128,7 @@ impl Llm for Fake {
             let schema: Value = serde_json::from_str(schema).unwrap();
             assert!(schema.is_object());
             self.schemas.borrow_mut().push(schema);
+            self.instructions.borrow_mut().push(system.to_owned());
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0]["role"], "user");
             self.inputs
@@ -805,6 +808,13 @@ fn validates_provider_for_run_and_generate() {
     let opts = parse("--provider codex --model chosen --consolidate").unwrap();
     assert_eq!(opts.reflection.id, "chosen");
     assert!(opts.consolidate);
+    assert!(!opts.no_merge_direction);
+    assert!(parse("--no-merge-direction").is_err());
+    assert!(
+        parse("--consolidate --no-merge-direction")
+            .unwrap()
+            .no_merge_direction
+    );
     assert!(run_llm(opts.provider, &Credentials::default(), false).is_ok());
     let opts = parse("--provider claude-code --model claude-haiku-5-5").unwrap();
     assert_eq!(opts.provider, Provider::ClaudeCode);

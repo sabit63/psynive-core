@@ -9,6 +9,8 @@ pub fn prompt_context() -> TurnContext {
         occurred_at: 1_767_254_400_000, // 2026-01-01 08:00 UTC
     };
     TurnContext {
+        learning_direction: None,
+        learning_direction_revision: 0,
         replaced: Vec::new(),
         withheld: Vec::new(),
         omitted: Vec::new(),

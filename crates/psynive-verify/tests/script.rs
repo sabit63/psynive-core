@@ -47,3 +47,26 @@ fn invalid_judges_fail_when_reading_script() {
         assert!(serde_json::from_value::<Script>(invalid).is_err(), "{path}");
     }
 }
+
+#[test]
+fn direction_actions() {
+    for (value, expected) in [
+        (json!("clear"), DirectionAction::Clear),
+        (json!("reset"), DirectionAction::Reset),
+        (json!({"set":"Learn"}), DirectionAction::Set("Learn".into())),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<DirectionAction>(value).unwrap(),
+            expected
+        );
+    }
+    for value in [
+        json!({"set":""}),
+        json!({"set":"  "}),
+        json!({"set":"a\0b"}),
+        json!({"set":"学".repeat(2001)}),
+        json!("unknown"),
+    ] {
+        assert!(serde_json::from_value::<DirectionAction>(value).is_err());
+    }
+}

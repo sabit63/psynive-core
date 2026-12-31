@@ -3,11 +3,12 @@ use crate::{
     extra::{self, Extra, Generation, RecordedBranch, RecordedTurn, Utterance},
     measure,
     prompt::{self, Variant},
-    script::{Partner, Persona, Script, Session, Speaker, timestamp},
+    script::{DirectionAction, Partner, Persona, Script, Session, Speaker, timestamp},
 };
 use psynive_core::{
-    ApiError, ApiErrorKind, Belief, BeliefId, Cancel, ConsolidationResult, ConsolidationRun,
-    ForgetPreview, ForgetReport, Home, Persona as CorePersona, ReflectionGenerator,
+    ApiError, ApiErrorKind, Belief, BeliefId, CONSOLIDATION_INSTRUCTIONS, Cancel,
+    ConsolidationResult, ConsolidationRun, ForgetPreview, ForgetReport, Home,
+    LearningDirectionOutcome, Persona as CorePersona, Psynive, ReflectionGenerator,
     ReflectionReply, ReflectionRequest, ReflectionResult, ReflectionRun, Seed, TraceId,
     TurnContext, TurnContextInput, TurnInput, UtteranceInput,
 };
@@ -47,12 +48,48 @@ pub trait Llm {
 
 type Capture = Cell<Option<(String, Option<String>)>>;
 
+// Prepare the control request before permission so rejected inputs never count
+// as provider calls. The same sanitized request goes to the sender and capture.
+struct UndirectedMerge {
+    suffix: Option<String>,
+    prepared: Cell<Option<ReflectionRequest>>,
+    failed: Cell<bool>,
+}
+
+impl UndirectedMerge {
+    fn new(direction: Option<String>) -> Self {
+        let suffix = direction.map(|text| {
+            let fence = psynive_core::fence(&text);
+            format!("\n## learning_direction\n\n{fence}text\n{text}\n{fence}\n")
+        });
+        Self {
+            suffix,
+            prepared: Cell::default(),
+            failed: Cell::new(false),
+        }
+    }
+
+    fn prepare(&self, mut request: ReflectionRequest) -> Option<ReflectionRequest> {
+        // Exception and recognition decisions have their own instructions.
+        if request.instructions.contains("## learning_direction") {
+            let input = request.input.strip_suffix(self.suffix.as_deref()?)?;
+            request.input.truncate(input.len());
+            request.instructions = CONSOLIDATION_INSTRUCTIONS;
+        }
+        if request.input.contains("\n## learning_direction\n") {
+            return None;
+        }
+        Some(request)
+    }
+}
+
 struct Generator<'a> {
     llm: &'a dyn Llm,
     model: &'a Model,
     // The SDK returns usage but has no field for a provider-selected fallback model.
     actual: Cell<Vec<Option<String>>>,
     capture: Option<&'a Capture>,
+    control: Option<&'a UndirectedMerge>,
 }
 
 impl ReflectionGenerator for Generator<'_> {
@@ -63,7 +100,21 @@ impl ReflectionGenerator for Generator<'_> {
         262_144
     }
     fn permit(&self, call: &psynive_core::CallRequest<'_>) -> bool {
-        self.llm.permit(call)
+        let Some(control) = self.control else {
+            return self.llm.permit(call);
+        };
+        let Some(request) = control.prepare(call.request.clone()) else {
+            control.failed.set(true);
+            return false;
+        };
+        let permitted = self.llm.permit(&psynive_core::CallRequest {
+            request: &request,
+            ..*call
+        });
+        if permitted {
+            control.prepared.set(Some(request));
+        }
+        permitted
     }
     fn generate(
         &self,
@@ -73,7 +124,18 @@ impl ReflectionGenerator for Generator<'_> {
         if cancel.is_cancelled() {
             return Err(ApiError::new(ApiErrorKind::Cancelled));
         }
-        let messages = [json!({"role":"user","content":request.input})];
+        let prepared;
+        let request = if let Some(control) = self.control {
+            prepared = control
+                .prepared
+                .take()
+                .ok_or_else(|| ApiError::new(ApiErrorKind::InvalidResponse))?;
+            &prepared
+        } else {
+            request
+        };
+        let input = &request.input;
+        let messages = [json!({"role":"user","content":input})];
         let call = self.llm.send(
             self.model,
             request.instructions,
@@ -82,7 +144,7 @@ impl ReflectionGenerator for Generator<'_> {
         );
         if let Some(capture) = self.capture {
             capture.set(Some((
-                request.input.clone(),
+                input.to_owned(),
                 call.result.as_ref().ok().map(|r| r.text.clone()),
             )));
         }
@@ -335,7 +397,14 @@ pub fn play(
         id: &script.name,
     };
     let dir = home.persona_dir(target.id)?;
-    Extra::start(&dir, options, script, seed_hash, &mut run)?;
+    Extra::start(
+        &dir,
+        options,
+        script,
+        seed_hash,
+        seed.learning_direction.is_some(),
+        &mut run,
+    )?;
     if options.base.is_none() {
         target.execute(
             &["create", "--seed", path_arg(&options.seed)?],
@@ -352,12 +421,29 @@ pub fn play(
     let result = replay(
         &target, &persona, script, llm, options, &seed.name, &mut run,
     );
-    if let Err(error) = result.and_then(|()| {
-        if options.consolidate {
-            consolidate(&target, llm, &options.reflection, &mut run.consolidations)?;
+    let result = if result.is_ok() && options.consolidate {
+        // Preserve the real choice, revision, audit history and truncation counts.
+        let control = if options.no_merge_direction {
+            let direction = persona.operate(Psynive::effective_learning_direction)?;
+            Some(UndirectedMerge::new(direction.statement))
+        } else {
+            None
+        };
+        let merged = consolidate(
+            &target,
+            llm,
+            &options.reflection,
+            &mut run.consolidations,
+            control.as_ref(),
+        );
+        if control.is_some_and(|control| control.failed.get()) {
+            return Err("--no-merge-direction could not safely remove learning_direction from consolidation input.".into());
         }
-        Ok(())
-    }) {
+        merged
+    } else {
+        result
+    };
+    if let Err(error) = result {
         run.stopped = Some(error.to_string());
     }
     if let Some(extra) = &mut run.extra {
@@ -382,6 +468,7 @@ pub fn play(
     let probe = &script.probe;
     let cancel = Cancel::new();
     let context = persona.operate(|sdk| {
+        apply_direction(sdk, probe.learning_direction.as_ref())?;
         sdk.record_utterance(
             &UtteranceInput {
                 partner_id: partner.to_owned(),
@@ -533,6 +620,22 @@ fn select_partner<'a>(
     Err(reason.into())
 }
 
+fn apply_direction(sdk: &Psynive, action: Option<&DirectionAction>) -> psynive_core::Result<()> {
+    let Some(action) = action else { return Ok(()) };
+    let base = sdk.effective_learning_direction()?.state_version;
+    let outcome = match action {
+        DirectionAction::Set(text) => sdk.set_learning_direction(text, base),
+        DirectionAction::Clear => sdk.clear_learning_direction(base),
+        DirectionAction::Reset => sdk.reset_learning_direction(base),
+    }?;
+    match outcome {
+        LearningDirectionOutcome::Accepted { .. } => Ok(()),
+        LearningDirectionOutcome::StaleVersion { .. } => Err(psynive_core::Error::Invalid(
+            "learning_direction.base_version",
+        )),
+    }
+}
+
 fn replay(
     target: &Target<'_>,
     persona: &CorePersona,
@@ -553,6 +656,7 @@ fn replay(
     for session in &script.sessions {
         let partner = script.session_partner(session);
         persona.operate(|sdk| {
+            apply_direction(sdk, session.learning_direction.as_ref())?;
             Ok(replay_session(
                 sdk, session, partner, &replay, run, &mut turns,
             ))
@@ -740,6 +844,7 @@ fn reflect(
         model,
         actual: Cell::default(),
         capture: None,
+        control: None,
     };
     let mut failures = 0;
     target.learn(
@@ -791,6 +896,7 @@ fn consolidate(
     llm: &dyn Llm,
     model: &Model,
     steps: &mut Vec<Consolidation>,
+    control: Option<&UndirectedMerge>,
 ) -> Result<()> {
     let capture = Cell::default();
     let generator = Generator {
@@ -798,6 +904,7 @@ fn consolidate(
         model,
         actual: Cell::default(),
         capture: Some(&capture),
+        control,
     };
     let mut failures = 0;
     target.learn(
@@ -827,3 +934,7 @@ fn consolidate(
         }),
     )
 }
+
+#[cfg(test)]
+#[path = "../tests/runner.rs"]
+mod tests;

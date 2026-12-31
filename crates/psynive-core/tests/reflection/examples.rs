@@ -248,7 +248,7 @@ fn output_examples_match_their_response_schemas() {
     }
     for request in [
         ReflectionRequest::reflection(String::new(), 1, 1),
-        ReflectionRequest::consolidation(String::new(), 2),
+        crate::consolidation::seed_consolidation_request(&crate::tests::detailed_seed()),
     ] {
         let schema = serde_json::from_str(request.response_schema).unwrap();
         let output = request.instructions.split_once("# Output").unwrap().1;

@@ -1,7 +1,7 @@
 use crate::{
     AdminEvent, Belief, BeliefId, BeliefTrace, Cancel, ConsolidationEvent, ContextDelivery, Error,
-    EvolutionEvent, InputId, MemoryItem, MemorySource, MemoryTargets, Psynive, Result,
-    SharedPersona, Stance, TraceId, ValueState,
+    EvolutionEvent, InputId, LearningDirectionEvent, MemoryItem, MemorySource, MemoryTargets,
+    Psynive, Result, SharedPersona, Stance, TraceId, ValueState,
 };
 use memnive_core::ScopeId;
 use rusqlite::params;
@@ -48,6 +48,8 @@ pub enum HistoryEvent {
     Consolidation(ConsolidationEvent),
     /// Persona-wide host correction.
     Admin(AdminEvent),
+    /// Persona-wide direction change without the statement.
+    LearningDirection(LearningDirectionEvent),
 }
 
 /// Up to twenty changes before a version boundary.
@@ -156,8 +158,8 @@ impl SharedPersona {
         self.ready(&Cancel::new())?.list_values()
     }
 
-    /// The partner's proposals and forgetting, plus persona-wide consolidation
-    /// and admin events. Returns at most 20 events in descending state version.
+    /// The partner's proposals and forgetting, plus persona-wide consolidation,
+    /// admin and direction events. Returns at most 20 events in descending state version.
     ///
     /// # Errors
     /// Fails for an invalid partner ID or an error recovering releases or decoding stored
@@ -170,14 +172,18 @@ impl SharedPersona {
         });
         let mut stmt = sdk.db.prepare_cached(
             "SELECT state_version, created_at, 'evolution' AS source, proposal_id, partner_id,
-                    reviewed_json, changes_json, forget_json, NULL AS change_json
+                    reviewed_json, changes_json, forget_json, NULL AS change_json,
+                    NULL AS action, NULL AS revision
              FROM evolution_event WHERE state_version <= ?1 AND partner_id = ?2
              UNION ALL
-             SELECT state_version, created_at, 'consolidation', NULL, NULL, NULL, changes_json, NULL, NULL
+             SELECT state_version, created_at, 'consolidation', NULL, NULL, NULL, changes_json, NULL, NULL, NULL, NULL
              FROM consolidation_event WHERE state_version <= ?1
              UNION ALL
-             SELECT state_version, created_at, 'admin', NULL, NULL, NULL, NULL, NULL, change_json
+             SELECT state_version, created_at, 'admin', NULL, NULL, NULL, NULL, NULL, change_json, NULL, NULL
              FROM admin_event WHERE state_version <= ?1
+             UNION ALL
+             SELECT state_version, created_at, 'direction', NULL, NULL, NULL, NULL, NULL, NULL, action, revision
+             FROM learning_direction_event WHERE state_version <= ?1
              ORDER BY state_version DESC LIMIT ?3",
         )?;
         let mut rows = stmt.query(params![upper, partner, PAGE_SIZE as i64 + 1])?;
@@ -187,6 +193,9 @@ impl SharedPersona {
                 "evolution" => HistoryEvent::Evolution(EvolutionEvent::from_row(row)?),
                 "consolidation" => HistoryEvent::Consolidation(ConsolidationEvent::from_row(row)?),
                 "admin" => HistoryEvent::Admin(AdminEvent::from_row(row)?),
+                "direction" => {
+                    HistoryEvent::LearningDirection(LearningDirectionEvent::from_row(row)?)
+                }
                 _ => return Err(Error::Invalid("source")),
             };
             page.events.push(event);

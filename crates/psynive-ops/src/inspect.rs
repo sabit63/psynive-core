@@ -2,8 +2,8 @@ use crate::{Result, USAGE};
 use chrono::{DateTime, SecondsFormat, Utc};
 use psynive_core::{
     AdminChange, AdminEvent, BeliefScope, BeliefStatus, Cancel, Change, ConsolidationEvent,
-    EventKind, EvolutionEvent, Link, Message, ModelCall, ProposedScope, Psynive, Rigidity, Stance,
-    TurnContextInput,
+    EventKind, EvolutionEvent, LearningDirectionEvent, Link, Message, ModelCall, ProposedScope,
+    Psynive, Rigidity, Stance, TurnContextInput,
 };
 use std::collections::BTreeMap;
 
@@ -34,14 +34,20 @@ pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
             Ok(target.open()?.operate(|sdk| traces(sdk, partner))?)
         }
         "history" => {
-            let (evolution, consolidation, admin) = target.open()?.operate(|sdk| {
+            let (evolution, consolidation, admin, directions) = target.open()?.operate(|sdk| {
                 Ok((
                     sdk.list_evolution_events()?,
                     sdk.list_consolidation_events()?,
                     sdk.list_admin_events()?,
+                    sdk.list_learning_direction_events()?,
                 ))
             })?;
-            Ok(render_history(&evolution, &consolidation, &admin))
+            Ok(render_history(
+                &evolution,
+                &consolidation,
+                &admin,
+                &directions,
+            ))
         }
         _ => Err(USAGE.into()),
     }
@@ -78,11 +84,23 @@ fn state(sdk: &Psynive, partner: &str) -> psynive_core::Result<String> {
             "links":links,
         }));
     }
-    Ok(
-        json!({"beliefs":beliefs, "state_version":sdk.state_version()?,
-        "event_count":sdk.evolution_event_count()?})
-        .to_string(),
-    )
+    let mut state = direction_state(sdk)?;
+    state["beliefs"] = json!(beliefs);
+    state["event_count"] = json!(sdk.evolution_event_count()?);
+    Ok(state.to_string())
+}
+
+pub(super) fn direction_state(sdk: &Psynive) -> psynive_core::Result<serde_json::Value> {
+    let direction = sdk.effective_learning_direction()?;
+    Ok(serde_json::json!({
+        "state_version": direction.state_version,
+        "learning_direction": {
+            "statement": direction.statement,
+            "source": direction.source.as_str(),
+            "revision": direction.revision,
+            "updated_at": direction.updated_at,
+        },
+    }))
 }
 
 fn context(sdk: &Psynive, partner_id: String, query: String) -> psynive_core::Result<String> {
@@ -118,6 +136,10 @@ fn context(sdk: &Psynive, partner_id: String, query: String) -> psynive_core::Re
     section(&mut lines, "Profile", view.profile.is_empty());
     if !view.profile.is_empty() {
         lines.push(format!("  {}", full(&view.profile)));
+    }
+    if let Some(direction) = view.learning_direction {
+        lines.push("Learning direction".into());
+        lines.push(format!("  {}", full(&direction)));
     }
     section(&mut lines, "Voice", view.voice.is_null());
     if !view.voice.is_null() {
@@ -353,12 +375,14 @@ enum Event<'a> {
     Evolution(&'a EvolutionEvent),
     Consolidation(&'a ConsolidationEvent),
     Admin(&'a AdminEvent),
+    Direction(&'a LearningDirectionEvent),
 }
 
 fn render_history(
     evolution: &[EvolutionEvent],
     consolidation: &[ConsolidationEvent],
     admin: &[AdminEvent],
+    directions: &[LearningDirectionEvent],
 ) -> String {
     let mut events: Vec<_> = evolution
         .iter()
@@ -369,6 +393,11 @@ fn render_history(
                 .map(|e| (e.state_version, Event::Consolidation(e))),
         )
         .chain(admin.iter().map(|e| (e.state_version, Event::Admin(e))))
+        .chain(
+            directions
+                .iter()
+                .map(|e| (e.state_version, Event::Direction(e))),
+        )
         .collect();
     events.sort_by_key(|(version, _)| *version);
     if events.is_empty() {
@@ -400,6 +429,10 @@ fn render_history(
                     ));
                 }
             }
+            Event::Direction(event) => lines.push(format!(
+                "Version {version} {} direction {} revision={}",
+                time(event.created_at), event.action.as_str(), event.revision,
+            )),
             Event::Admin(event) => lines.push(format!(
                 "Version {version} {} admin {} deleted_beliefs={} links={} replacements={} exceptions={}",
                 time(event.created_at),

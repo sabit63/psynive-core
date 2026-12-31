@@ -8,7 +8,7 @@ use crate::{
     ModelCallKind, Psynive, ReflectionGenerator, ReflectionRequest, Rejection, Result, TokenUsage,
     markdown,
 };
-pub(crate) use merge::seed_consolidation_input;
+pub(crate) use merge::seed_consolidation_request;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -24,6 +24,15 @@ pub(super) const SHARED_SUPPORT: &str = "
     CROSS JOIN experience_trace t ON t.trace_id = counter.trace_id
     CROSS JOIN belief_trace support ON support.trace_id = t.trace_id
     WHERE counter.stance = 'counter' AND support.stance = 'support'";
+
+/// Baseline instructions for ordinary consolidation without learning guidance.
+pub const CONSOLIDATION_INSTRUCTIONS: &str =
+    include_str!("../prompts/consolidation_instructions.md");
+const DIRECTED_INSTRUCTIONS: &str = concat!(
+    include_str!("../prompts/consolidation_instructions.md"),
+    "\n",
+    include_str!("../prompts/consolidation_direction.md"),
+);
 
 /// Number of truncated or billable empty responses that marks an input as considered.
 pub const CONSOLIDATION_TRUNCATION_LIMIT: u32 = 3;
@@ -120,6 +129,7 @@ struct Create<T = BeliefId> {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Input {
+    learning_direction: Option<String>,
     candidates: Vec<Candidate>,
     merged: Vec<Merged>,
     seeds: Vec<String>,
@@ -241,7 +251,7 @@ impl MaterialInput {
         };
         let open_beliefs = u32::try_from(count).unwrap_or(u32::MAX);
         match self {
-            Self::Merge(input) => ReflectionRequest::consolidation(input.markdown(), open_beliefs),
+            Self::Merge(input) => input.request(open_beliefs),
             Self::Recognition(input) => ReflectionRequest {
                 instructions: include_str!("../prompts/recognition_instructions.md"),
                 input: input.markdown(),
@@ -268,11 +278,15 @@ fn statements<'a>(out: &mut String, heading: &str, items: impl IntoIterator<Item
     }
 }
 
-impl ReflectionRequest {
-    pub(crate) fn consolidation(input: String, open_beliefs: u32) -> Self {
-        Self {
-            instructions: include_str!("../prompts/consolidation_instructions.md"),
-            input,
+impl Input {
+    fn request(&self, open_beliefs: u32) -> ReflectionRequest {
+        ReflectionRequest {
+            instructions: if self.learning_direction.is_some() {
+                DIRECTED_INSTRUCTIONS
+            } else {
+                CONSOLIDATION_INSTRUCTIONS
+            },
+            input: self.markdown(),
             response_schema: include_str!("../prompts/consolidation_schema.json"),
             target_utterances: 0,
             open_beliefs,

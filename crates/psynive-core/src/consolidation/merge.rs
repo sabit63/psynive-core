@@ -45,12 +45,17 @@ impl Input {
             self.merged.iter().map(|c| c.statement.as_str()),
         );
         statements(&mut out, "## seeds", self.seeds.iter().map(String::as_str));
+        if let Some(direction) = &self.learning_direction {
+            out.push_str("\n## learning_direction\n\n");
+            markdown::text(&mut out, direction);
+        }
         out
     }
 
     pub(super) fn considered_json(&self) -> Result<String> {
         let candidates: Vec<_> = self.candidates.iter().map(|c| (c.id, c.backing)).collect();
         let merged: Vec<_> = self.merged.iter().map(|m| m.id).collect();
+        // Changes in guidance alone must never reopen previously considered candidates.
         Ok(serde_json::to_string(&(candidates, merged, &self.units))?)
     }
 
@@ -106,8 +111,9 @@ impl Input {
 }
 
 /// Revisable seed beliefs are imported after the fixed ones and are sent as merged rules.
-pub(crate) fn seed_consolidation_input(seed: &crate::Seed) -> String {
+pub(crate) fn seed_consolidation_request(seed: &crate::Seed) -> crate::ReflectionRequest {
     Input {
+        learning_direction: seed.learning_direction.clone(),
         candidates: Vec::new(),
         merged: seed
             .revisable_beliefs
@@ -121,7 +127,7 @@ pub(crate) fn seed_consolidation_input(seed: &crate::Seed) -> String {
         seeds: seed.beliefs.clone(),
         units: Vec::new(),
     }
-    .markdown()
+    .request(0)
 }
 
 impl Psynive {
@@ -180,6 +186,7 @@ impl Psynive {
             c.partner = labels[&c.partner].clone();
         }
         Ok(Some(Input {
+            learning_direction: self.effective_learning_direction()?.statement,
             candidates,
             merged,
             seeds,

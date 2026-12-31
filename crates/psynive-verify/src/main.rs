@@ -31,13 +31,14 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "Usage
-  psynive-verify run --seed <seed.json> --out <dir> [--label <name>] [--provider <anthropic|openai|codex|claude-code>] [--model <id>] [--reflection-model <id>] [--effort <level>] [--reflection-effort <level>] [--answers <N>] [--judge-first] [--no-fallbacks] [--consolidate] [--keep-base | --base <base-dir>] <script.json>...
+  psynive-verify run --seed <seed.json> --out <dir> [--label <name>] [--provider <anthropic|openai|codex|claude-code>] [--model <id>] [--reflection-model <id>] [--effort <level>] [--reflection-effort <level>] [--answers <N>] [--judge-first] [--no-fallbacks] [--consolidate [--no-merge-direction]] [--keep-base | --base <base-dir>] <script.json>...
   psynive-verify generate --cases <cases.json> --out <out.json> [--provider <anthropic|openai|codex|claude-code>] [--model <id>] [--effort <level>] [--answers <N>] [--no-fallbacks]
   psynive-verify blind --out <judging-dir> --keys <key-dir> <run-dir>...
   psynive-verify tally --key <key.json> <judgments-file>
 
 The default provider is anthropic. openai, codex and claude-code require --model and do not support --no-fallbacks.
---consolidate consolidates global Beliefs before the final question.";
+--consolidate consolidates global Beliefs before the final question.
+--no-merge-direction requires --consolidate and suppresses guidance only for merges.";
 
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 const DEFAULT_EFFORT: &str = "medium";
@@ -107,6 +108,7 @@ impl Provider {
 struct Options {
     provider: Provider,
     consolidate: bool,
+    no_merge_direction: bool,
     seed: PathBuf,
     out: PathBuf,
     label: String,
@@ -132,6 +134,7 @@ impl Options {
         let mut model = None;
         let mut provider = Provider::default();
         let mut consolidate = false;
+        let mut no_merge_direction = false;
         let mut effort = DEFAULT_EFFORT.to_owned();
         let mut reflection_model = None;
         let mut reflection_effort = "medium".to_owned();
@@ -158,6 +161,7 @@ impl Options {
                 "--model" => model = Some(value()?),
                 "--provider" => provider = Provider::parse(&value()?)?,
                 "--consolidate" => consolidate = true,
+                "--no-merge-direction" => no_merge_direction = true,
                 "--effort" => effort = value()?,
                 "--reflection-model" => reflection_model = Some(value()?),
                 "--reflection-effort" => reflection_effort = value()?,
@@ -172,6 +176,9 @@ impl Options {
                 _ => scripts.push(arg.into()),
             }
         }
+        if no_merge_direction && !consolidate {
+            return Err("--no-merge-direction requires --consolidate.".into());
+        }
         if scripts.is_empty() {
             return Err(USAGE.into());
         }
@@ -179,6 +186,7 @@ impl Options {
         Ok(Self {
             provider,
             consolidate,
+            no_merge_direction,
             seed: seed.ok_or(USAGE)?,
             out: out.ok_or(USAGE)?,
             label,

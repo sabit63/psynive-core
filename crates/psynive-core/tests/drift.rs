@@ -296,6 +296,7 @@ fn alices_exception_restores_the_rule_for_bob_only_when_both_fit() {
     alice.beliefs.push(local.clone());
     alice.withheld.push(rule);
     bob.withheld.push(rule);
+    bob.has_belief_candidates = false;
     check(&alice, &bob, Contested, [&[case], &[]]);
 
     let material = sdk.prepare_consolidation(&Cancel::new()).unwrap().unwrap();
@@ -316,6 +317,7 @@ fn alices_exception_restores_the_rule_for_bob_only_when_both_fit() {
     };
     bob.withheld.clear();
     alice.withheld.clear();
+    bob.has_belief_candidates = true;
     bob.beliefs.push(seed_rule.clone());
     seed_rule.said = local.said.clone();
     alice.beliefs.insert(1, seed_rule);
@@ -376,6 +378,7 @@ fn forgetting_alices_unused_candidate_deletes_bobs_merge() {
     let [mut alice, mut bob] = before.clone();
     let candidate = apply(&sdk, &ids, vec![create(ProposedScope::Partner, CASE, &ids)])[0];
     alice.beliefs.push(alice_belief(candidate, CASE, &traces));
+    alice.has_belief_candidates = true;
     assert_eq!(contexts(&sdk).each_ref(), [&alice, &bob]);
     assert_eq!(sdk.list_beliefs("bob").unwrap(), states[1]);
 

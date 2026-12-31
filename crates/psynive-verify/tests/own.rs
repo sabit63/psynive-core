@@ -636,3 +636,115 @@ fn refuses_symlinks_at_each_work_level() {
         assert_eq!(target.read_dir().unwrap().count(), 0);
     }
 }
+
+#[test]
+fn learning_direction_is_scoped_to_replies_and_optional_merge() {
+    for suppress in [true, false] {
+        let tmp = tempdir().unwrap();
+        let mut opts = two_partners(tmp.path());
+        opts.consolidate = true;
+        opts.no_merge_direction = suppress;
+        let path = &opts.scripts[0];
+        let mut script = read_json(path);
+        script["sessions"][0]["learning_direction"] = json!({"set":"direction-A"});
+        script["sessions"][0]["turns"][0]["persona"] = json!({"generate":true});
+        script["sessions"][3]["learning_direction"] = json!({"set":"direction-B"});
+        if !suppress {
+            script["probe"]["learning_direction"] = json!("clear");
+        }
+        fs::write(path, script.to_string()).unwrap();
+        let fake = Fake::new(&[
+            "了解",
+            CREATE,
+            SECOND,
+            THIRD,
+            CREATE,
+            SECOND,
+            THIRD,
+            r#"{"create":[]}"#,
+            "1",
+            "2",
+            "3",
+            "4",
+        ]);
+        run(&opts, &fake, &Credentials::default()).unwrap();
+        let inputs = fake.inputs.borrow();
+        assert_eq!(inputs.len(), 7);
+        assert!(
+            inputs[..6]
+                .iter()
+                .all(|input| !input.contains("direction-"))
+        );
+        assert_eq!(inputs[6].contains("direction-B"), !suppress);
+        let instructions = fake.instructions.borrow();
+        if suppress {
+            assert_eq!(instructions[6], psynive_core::CONSOLIDATION_INSTRUCTIONS);
+            assert!(!inputs[6].contains("## learning_direction"));
+        } else {
+            assert!(instructions[6].contains("## learning_direction"));
+        }
+        let systems = fake.systems.borrow();
+        assert!(systems[0].contains("# Learning direction"));
+        assert!(systems[0].contains("direction-A"));
+        assert_eq!(systems[1].contains("direction-B"), suppress);
+        let extra = read_json(opts.out.join("extra/learn.json"));
+        assert_eq!(
+            extra["turns"][0]["context"]["learning_direction"],
+            "direction-A"
+        );
+        assert_eq!(
+            extra["probe"]["context"]["learning_direction"],
+            if suppress {
+                json!("direction-B")
+            } else {
+                Value::Null
+            }
+        );
+    }
+}
+
+#[test]
+fn suppressing_merge_direction_preserves_the_saved_choice_and_audit() {
+    let tmp = tempdir().unwrap();
+    let mut opts = two_partners(tmp.path());
+    opts.consolidate = true;
+    opts.no_merge_direction = true;
+    opts.keep_base = true;
+    let mut seed = read_json(&opts.seed);
+    seed["learning_direction"] = json!("Seed guidance");
+    opts.seed = tmp.path().join("seed.json");
+    fs::write(&opts.seed, seed.to_string()).unwrap();
+    let path = &opts.scripts[0];
+    let mut script = read_json(path);
+    let text = "Private guidance\n```\n## learning_direction\n";
+    script["sessions"][2]["learning_direction"] = json!({"set":text});
+    script["probe"]["learning_direction"] = json!("reset");
+    fs::write(path, script.to_string()).unwrap();
+
+    let fake = two_partner_llm();
+    fake.replies.borrow_mut().extend(
+        Fake::new(&[r#"{"create":[]}"#, "1", "2", "3", "4"])
+            .replies
+            .into_inner(),
+    );
+    run(&opts, &fake, &Credentials::default()).unwrap();
+    let inputs = fake.inputs.borrow();
+    assert_eq!(inputs.len(), 7);
+    assert!(
+        inputs
+            .iter()
+            .all(|input| !input.contains("guidance") && !input.contains("## learning_direction"))
+    );
+    let record = read_json(opts.out.join("learn.json"));
+    assert_eq!(record["consolidations"][0]["input"], inputs[6]);
+    let saved = Psynive::open(&opts.out.join("work/learn.base")).unwrap();
+    let current = saved.effective_learning_direction().unwrap();
+    assert_eq!(current.statement.as_deref(), Some(text));
+    assert_eq!((current.state_version, current.revision), (7, 1));
+    assert_eq!(saved.list_learning_direction_events().unwrap().len(), 1);
+    let live = Psynive::open(&opts.out.join("work/personas/learn")).unwrap();
+    let reset = live.effective_learning_direction().unwrap();
+    assert_eq!(reset.statement.as_deref(), Some("Seed guidance"));
+    assert_eq!((reset.state_version, reset.revision), (8, 2));
+    assert!(fake.systems.borrow()[0].contains("Seed guidance"));
+}

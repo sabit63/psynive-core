@@ -713,3 +713,111 @@ fn cancelled_admin_delete_preserves_version_and_history() {
     assert_eq!(sdk.0.state_version().unwrap(), base);
     assert_eq!(sdk.0.list_admin_events().unwrap(), events);
 }
+
+#[test]
+fn learning_direction_backfill_versioning_history_and_lease() {
+    use LearningDirectionOutcome::{Accepted, StaleVersion};
+    let (dir, sdk) = fixture();
+    let host = sdk.0.memory.clone();
+    sdk.0
+        .db
+        .execute_batch(
+            "DROP TABLE learning_direction_override; DROP TABLE learning_direction_event;",
+        )
+        .unwrap();
+    drop(sdk);
+    let sdk = open(dir.path(), host);
+    assert_eq!(
+        sdk.0
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))
+            .unwrap(),
+        SHARED_VERSION
+    );
+    let cancel = &Cancel::new();
+    let base = sdk.effective_learning_direction().unwrap().state_version;
+    assert_eq!(
+        sdk.set_learning_direction("shared", base, cancel).unwrap(),
+        Accepted {
+            state_version: base + 1,
+            revision: 1,
+            changed: true,
+        }
+    );
+    assert_eq!(
+        context(&sdk, &Cancel::new()).learning_direction.as_deref(),
+        Some("shared")
+    );
+    assert_eq!(
+        sdk.clear_learning_direction(base, cancel).unwrap(),
+        StaleVersion {
+            expected: base,
+            actual: base + 1
+        }
+    );
+    assert!(matches!(
+        sdk.set_learning_direction("shared", base + 1, cancel)
+            .unwrap(),
+        Accepted { changed: false, .. }
+    ));
+    assert!(matches!(
+        sdk.clear_learning_direction(base + 1, cancel).unwrap(),
+        Accepted { revision: 2, .. }
+    ));
+    assert_eq!(
+        sdk.effective_learning_direction().unwrap().source,
+        LearningDirectionSource::Cleared
+    );
+    assert!(matches!(
+        sdk.reset_learning_direction(base + 2, cancel).unwrap(),
+        Accepted { revision: 3, .. }
+    ));
+    let current = sdk.effective_learning_direction().unwrap();
+    assert_eq!(current.source, LearningDirectionSource::Seed);
+    let history = sdk.list_history("bob", None).unwrap();
+    let expected: Vec<_> = sdk
+        .0
+        .list_learning_direction_events()
+        .unwrap()
+        .into_iter()
+        .rev()
+        .map(HistoryEvent::LearningDirection)
+        .collect();
+    assert_eq!(expected.len(), 3);
+    assert_eq!(history.events, expected);
+    assert_eq!(
+        sdk.list_history("alice", Some(current.state_version))
+            .unwrap()
+            .events,
+        expected[1..]
+    );
+    let cancelled = &Cancel::new();
+    cancelled.cancel();
+    for result in [
+        sdk.set_learning_direction("new", current.state_version, cancelled),
+        sdk.clear_learning_direction(current.state_version, cancelled),
+        sdk.reset_learning_direction(current.state_version, cancelled),
+    ] {
+        assert!(result.unwrap_err().is_cancelled());
+    }
+    assert_eq!(sdk.effective_learning_direction().unwrap(), current);
+    assert_eq!(sdk.list_history("bob", None).unwrap(), history);
+    let attempt = pending_reply(&sdk, Duration::from_secs(90));
+    assert!(matches!(
+        sdk.set_learning_direction(" ", base, cancel),
+        Err(Error::Invalid("learning_direction"))
+    ));
+    assert!(matches!(
+        sdk.set_learning_direction("private", base, cancel),
+        Err(Error::Leased)
+    ));
+    assert!(matches!(
+        sdk.reset_learning_direction(current.state_version, cancel),
+        Err(Error::Leased)
+    ));
+    assert_eq!(sdk.effective_learning_direction().unwrap(), current);
+    assert_eq!(
+        sdk.commit_reflection_attempt(&attempt).unwrap().result,
+        ReflectionResult::NoProposal
+    );
+}

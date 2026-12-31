@@ -87,6 +87,8 @@ struct Settings {
     cli_version: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     consolidate: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_merge_direction: Option<bool>,
     script_hash: String,
     seed_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -145,6 +147,7 @@ pub fn write_record(
         provider: options.provider,
         cli_version: options.provider.uses_cli().then(|| json!(run.cli_version)),
         consolidate: options.consolidate.then_some(true),
+        no_merge_direction: options.no_merge_direction.then_some(true),
         script_hash,
         seed_hash: seed_hash.to_owned(),
         base_run_id: run

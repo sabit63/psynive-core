@@ -178,7 +178,52 @@ fn admin() -> Command {
             )
             .arg(Arg::new("trace_id").help("Required for support, counter and value evidence"))
     };
-    group("admin", "Review and apply changes to beliefs and values")
+    let direction_write = |name, about| {
+        persona(name, about).arg(
+            option(
+                "version",
+                "N",
+                "Require the state version from direction show",
+            )
+            .value_parser(clap::value_parser!(u64)),
+        )
+    };
+    let direction = group(
+        "direction",
+        "Manage guidance for replies and ordinary consolidation",
+    )
+    .subcommand(persona(
+        "show",
+        "Show the effective direction and state version as JSON",
+    ))
+    .subcommand(
+        direction_write("set", "Override the learning direction")
+            .arg(
+                Arg::new("text")
+                    .value_name("TEXT")
+                    .help("Up to 2,000 Unicode characters"),
+            )
+            .arg(option(
+                "file",
+                "PATH",
+                "Read the exact UTF-8 text from a file",
+            ))
+            .group(
+                ArgGroup::new("statement")
+                    .args(["text", "file"])
+                    .required(true),
+            ),
+    )
+    .subcommand(direction_write(
+        "clear",
+        "Disable guidance, including the seed direction",
+    ))
+    .subcommand(direction_write(
+        "reset",
+        "Resume following the seed direction",
+    ));
+    group("admin", "Manage beliefs, values and learning direction")
+        .subcommand(direction)
         .subcommand(persona("ls", "List beliefs and values").arg(partner()))
         .subcommand(change(
             "preview",
@@ -228,7 +273,7 @@ pub(super) fn root() -> Command {
             .subcommand(persona("status", "Show pending traces, failures and active lease").arg(json()))
             .subcommand(persona("clear", "Clear reflection failures for a partner").arg(partner())))
         .subcommand(group("inspect", "Inspect persona state and history")
-            .subcommand(persona("state", "Show beliefs, state version and event count").arg(partner()))
+            .subcommand(persona("state", "Show beliefs, state version and event count with learning direction").arg(partner()))
             .subcommand(persona("context", "Show context for a partner").arg(partner())
                 .arg(option("query", "TEXT", "Search query")))
             .subcommand(persona("calls", "List model calls"))
@@ -286,6 +331,14 @@ impl Diagnostics {
             }
             (ErrorKind::MissingRequiredArgument, Some(name)) => {
                 format!("Missing required argument: {name}.")
+            }
+            (ErrorKind::MissingRequiredArgument | ErrorKind::ArgumentConflict, label)
+                if topic
+                    .get_groups()
+                    .any(|group| group.get_id() == "statement")
+                    && !matches!(label.as_deref(), Some("--persona" | "--home" | "--version")) =>
+            {
+                "Specify either TEXT or --file.".into()
             }
             (ErrorKind::MissingRequiredArgument, None) if topic.get_name() == "create" => {
                 "Specify either --seed or --from.".into()

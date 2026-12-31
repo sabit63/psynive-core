@@ -14,11 +14,12 @@ pub use turn::{ContextDelivery, SharedTurnSelection, TurnMessage};
 
 use crate::{
     AcquireConsolidation, AcquireReflection, AdminChange, AdminOutcome, BeliefScope, Cancel,
-    ConsolidationAttempt, ConsolidationLease, ConsolidationRun, ConsolidationStatus, Embedding,
-    Error, FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LeaseOutcome,
-    MemoryItem, MemoryPage, NewBackground, Psynive, ReflectionAttempt, ReflectionRun,
-    ReflectionStatus, Result, SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput,
-    SearchMemoriesOutput, Seed, SeedTemplate, Trace,
+    ConsolidationAttempt, ConsolidationLease, ConsolidationRun, ConsolidationStatus,
+    EffectiveLearningDirection, Embedding, Error, FindMemoriesInput, ForgetCheck, ForgetPreview,
+    ForgetReport, InputId, LearningDirectionOutcome, LeaseOutcome, MemoryItem, MemoryPage,
+    NewBackground, Psynive, ReflectionAttempt, ReflectionRun, ReflectionStatus, Result,
+    SearchBackgroundsInput, SearchBackgroundsOutput, SearchMemoriesInput, SearchMemoriesOutput,
+    Seed, SeedTemplate, Trace,
 };
 use memnive_core::{Core, ScopeId};
 use rusqlite::Connection;
@@ -140,6 +141,62 @@ impl SharedPersona {
     fn ready(&self, cancel: &Cancel) -> Result<&Psynive> {
         self.0.finish_releases(cancel)?;
         Ok(&self.0)
+    }
+
+    fn ready_for_admin(&self, cancel: &Cancel) -> Result<&Psynive> {
+        let sdk = self.ready(cancel)?;
+        sdk.finish_all_forgetting(cancel)?;
+        cancel.check()?;
+        Ok(sdk)
+    }
+
+    /// Reads guidance and the version for a host update in one snapshot.
+    ///
+    /// # Errors
+    /// Fails on release recovery, a missing seed or a store error.
+    pub fn effective_learning_direction(&self) -> Result<EffectiveLearningDirection> {
+        self.ready(&Cancel::new())?.effective_learning_direction()
+    }
+
+    /// Applies [`Psynive::set_learning_direction`] for an authorized host.
+    ///
+    /// # Errors
+    /// Fails for invalid text, cancellation, recovery errors, an active learning lease or a store error.
+    pub fn set_learning_direction(
+        &self,
+        statement: &str,
+        base_version: u64,
+        cancel: &Cancel,
+    ) -> Result<LearningDirectionOutcome> {
+        Psynive::validate_learning_direction(statement)?;
+        self.ready_for_admin(cancel)?
+            .set_learning_direction(statement, base_version)
+    }
+
+    /// Applies [`Psynive::clear_learning_direction`] for an authorized host.
+    ///
+    /// # Errors
+    /// Fails on cancellation, recovery, an active learning lease or a store error.
+    pub fn clear_learning_direction(
+        &self,
+        base_version: u64,
+        cancel: &Cancel,
+    ) -> Result<LearningDirectionOutcome> {
+        self.ready_for_admin(cancel)?
+            .clear_learning_direction(base_version)
+    }
+
+    /// Applies [`Psynive::reset_learning_direction`] for an authorized host.
+    ///
+    /// # Errors
+    /// Fails on cancellation, recovery, an active learning lease or a store error.
+    pub fn reset_learning_direction(
+        &self,
+        base_version: u64,
+        cancel: &Cancel,
+    ) -> Result<LearningDirectionOutcome> {
+        self.ready_for_admin(cancel)?
+            .reset_learning_direction(base_version)
     }
 
     /// Imports the seed once, rejecting a different seed on retry.
@@ -427,10 +484,7 @@ impl SharedPersona {
         change: &AdminChange,
         cancel: &Cancel,
     ) -> Result<AdminOutcome> {
-        let sdk = self.ready(cancel)?;
-        sdk.finish_all_forgetting(cancel)?;
-        cancel.check()?;
-        sdk.preview_admin_change(change)
+        self.ready_for_admin(cancel)?.preview_admin_change(change)
     }
 
     /// Finishes pending releases and forgetting, then applies a correction at
@@ -447,10 +501,8 @@ impl SharedPersona {
         base_version: u64,
         cancel: &Cancel,
     ) -> Result<AdminOutcome> {
-        let sdk = self.ready(cancel)?;
-        sdk.finish_all_forgetting(cancel)?;
-        cancel.check()?;
-        sdk.apply_admin_change_inner(change, base_version, true)
+        self.ready_for_admin(cancel)?
+            .apply_admin_change_inner(change, base_version, true)
     }
 
     /// Computes the deletion plan for the selected partner originals without reserving them.

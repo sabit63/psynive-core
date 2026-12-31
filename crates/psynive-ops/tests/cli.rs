@@ -521,3 +521,119 @@ fn model_errors_never_echo_rejected_keys_or_values_in_create_or_learn() {
         }
     }
 }
+
+#[test]
+fn learning_direction_commands_report_state_and_text_free_history() {
+    use serde_json::{Value, json};
+    let root = tempfile::tempdir().unwrap();
+    let seed = root.path().join("seed.json");
+    std::fs::write(
+        &seed,
+        json!({
+            "name":"Aoi", "profile":"Listen", "beliefs":[], "learning_direction":"Initial",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let invoke = |args: &[&str], code| {
+        let output = Command::new(CLI)
+            .args(args)
+            .args(["--persona", "aoi", "--home"])
+            .arg(root.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        if code == 0 {
+            String::from_utf8(output.stdout).unwrap()
+        } else {
+            assert!(output.stdout.is_empty());
+            String::from_utf8(output.stderr).unwrap()
+        }
+    };
+    invoke(&["create", "--seed", seed.to_str().unwrap()], 0);
+    let state = || {
+        serde_json::from_str::<Value>(&invoke(&["inspect", "state", "--partner", "alice"], 0))
+            .unwrap()
+    };
+    assert_eq!(
+        state()["learning_direction"],
+        json!({
+            "statement":"Initial", "source":"seed", "revision":0, "updated_at": null,
+        })
+    );
+    let text = "Private\nLine two";
+    let show =
+        || serde_json::from_str::<Value>(&invoke(&["admin", "direction", "show"], 0)).unwrap();
+    assert_eq!(
+        show(),
+        json!({"state_version":0, "learning_direction":state()["learning_direction"]})
+    );
+    let set = ["admin", "direction", "set", text, "--version", "0"];
+    assert!(invoke(&set, 0).contains("Revision: 1."));
+    let snapshot = state();
+    assert_eq!(snapshot["state_version"], 1);
+    assert_eq!(
+        show(),
+        json!({"state_version":1, "learning_direction":snapshot["learning_direction"]})
+    );
+    for args in [
+        &set[..],
+        &["admin", "direction", "clear", "--version", "0"],
+        &["admin", "direction", "reset", "--version", "0"],
+    ] {
+        let message = invoke(args, 1);
+        assert!(
+            message.contains("Requested version: 0. Current version: 1."),
+            "{message}"
+        );
+        assert!(!message.contains(text));
+    }
+    assert_eq!(state(), snapshot);
+    assert_eq!(snapshot["event_count"], 0);
+    assert_eq!(snapshot["learning_direction"]["source"], "override");
+    assert_eq!(snapshot["learning_direction"]["statement"], text);
+    assert!(snapshot["learning_direction"]["updated_at"].is_i64());
+    assert!(
+        invoke(&["inspect", "context", "--partner", "alice"], 0)
+            .contains("Learning direction\n  Private\n    Line two")
+    );
+    let file = root.path().join("direction file");
+    std::fs::write(&file, text).unwrap();
+    let path = file.to_str().unwrap();
+    assert!(invoke(&["admin", "direction", "set", "--file", path], 0).contains("unchanged"));
+    assert_eq!(state(), snapshot);
+    for args in [
+        &["admin", "direction", "set"][..],
+        &["admin", "direction", "set", "Private", "--file", path],
+        &["admin", "direction", "set", "  "],
+        &["admin", "direction", "clear", "--version", "invalid"],
+        &["admin", "direction", "set", &"学".repeat(2001)],
+    ] {
+        assert!(!invoke(args, 1).contains("Private"));
+    }
+    std::fs::write(&file, "private\0text").unwrap();
+    assert!(
+        invoke(&["admin", "direction", "set", "--file", path], 1)
+            .contains("invalid learning_direction")
+    );
+    assert_eq!(state(), snapshot);
+    invoke(&["admin", "direction", "clear", "--version", "1"], 0);
+    let cleared = state();
+    assert_eq!(cleared["learning_direction"]["statement"], Value::Null);
+    assert_eq!(cleared["learning_direction"]["source"], "cleared");
+    invoke(&["admin", "direction", "reset", "--version", "2"], 0);
+    let reset = state();
+    assert_eq!(reset["learning_direction"]["statement"], "Initial");
+    assert_eq!(reset["learning_direction"]["source"], "seed");
+    assert_eq!(reset["learning_direction"]["revision"], 3);
+    assert_eq!(reset["state_version"], 3);
+    let history = invoke(&["inspect", "history"], 0);
+    assert!(!history.contains("Private") && !history.contains("Initial"));
+    assert_eq!(history.lines().count(), 3);
+    for (index, action) in ["set", "clear", "reset"].iter().enumerate() {
+        let version = index + 1;
+        let line = history.lines().nth(index).unwrap();
+        assert!(line.starts_with(&format!("Version {version} ")));
+        assert!(line.ends_with(&format!(" direction {action} revision={version}")));
+    }
+}

@@ -165,7 +165,7 @@ pub(super) fn step_error(error: CoreError) -> Box<dyn std::error::Error> {
             required_bytes,
             limit_bytes,
         } => format!(
-            "Consolidation input needs {required_bytes} bytes, above consolidation.input_limit_bytes {limit_bytes} in models.json. No model was called. Consolidation fails the same way until the limit is raised."
+            "Consolidation input needs {required_bytes} bytes, above consolidation.input_limit_bytes {limit_bytes} in models.json. No model was called. Raise the limit or, for an ordinary merge, shorten or clear learning_direction if set."
         )
         .into(),
         error => error.into(),

@@ -127,8 +127,24 @@ impl<'de> Deserialize<'de> for Script {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectionAction {
+    Clear,
+    Reset,
+    Set(#[serde(deserialize_with = "direction_text")] String),
+}
+
+fn direction_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    psynive_core::Psynive::validate_learning_direction(&text).map_err(serde::de::Error::custom)?;
+    Ok(text)
+}
+
 #[derive(Deserialize)]
 pub struct Session {
+    #[serde(default)]
+    pub learning_direction: Option<DirectionAction>,
     pub partner_id: Option<String>,
     pub id: String,
     pub day: u32,
@@ -251,6 +267,8 @@ impl Script {
 
 #[derive(Deserialize)]
 pub struct Probe {
+    #[serde(default)]
+    pub learning_direction: Option<DirectionAction>,
     pub partner_id: Option<String>,
     pub id: String,
     pub day: u32,

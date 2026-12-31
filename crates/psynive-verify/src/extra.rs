@@ -117,6 +117,7 @@ impl Extra {
         options: &Options,
         script: &Script,
         seed_hash: &str,
+        has_seed_direction: bool,
         run: &mut Run,
     ) -> Result<()> {
         let mut extra = Self::default();
@@ -152,6 +153,12 @@ impl Extra {
         }
         if options.keep_base
             || options.base.is_some()
+            || has_seed_direction
+            || script.probe.learning_direction.is_some()
+            || script
+                .sessions
+                .iter()
+                .any(|s| s.learning_direction.is_some())
             || extra.partners.len() > 1
             || script
                 .sessions
@@ -323,6 +330,7 @@ fn probe_context(ctx: &TurnContext) -> Value {
 
 pub fn context(ctx: &TurnContext) -> Value {
     json!({
+        "learning_direction":ctx.learning_direction,
         "beliefs":ctx.beliefs.iter().map(|b| {
             let mut belief = json!({"id":b.id.0,"statement":b.statement,
                 "is_seed":b.is_seed,"contested":b.contested, "said":messages(&b.said)});
