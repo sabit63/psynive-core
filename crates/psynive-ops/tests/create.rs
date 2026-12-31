@@ -551,7 +551,7 @@ fn create_from_imports_only_distinct_global_backgrounds_and_preserves_source() {
     assert_eq!(
         output,
         format!(
-            "Imported: 2 fixed beliefs, 0 revisable beliefs, 3 traits, 2 values, 3 global backgrounds, 0 partner backgrounds.\nReflection input before any experience: {} bytes.\nConsolidation input before any experience: {} bytes.\nPartner backgrounds and model settings were not copied from the source persona.",
+            "Imported: 2 fixed beliefs, 0 revisable beliefs, 3 traits, 2 values, 3 global backgrounds, 0 partner backgrounds.\nReflection input before any experience: {} bytes.\nConsolidation input before any experience: {} bytes.\nPartner backgrounds and model settings were not copied from the source persona.\nThe learning direction override is not carried over.",
             fit.reflection_bytes, fit.consolidation_bytes
         )
     );

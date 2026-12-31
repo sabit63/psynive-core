@@ -180,7 +180,7 @@ fn context(sdk: &Psynive, partner_id: String, query: String) -> psynive_core::Re
         lines.push(format!(
             "  ID {} ({scope}, {}{contested}{exception}) {}",
             b.id.0,
-            origins[&b.id],
+            origins.get(&b.id).copied().unwrap_or("unknown"),
             full(&b.statement)
         ));
         for said in b.said {

@@ -131,13 +131,15 @@ impl<'a> Anthropic<'a> {
             no_fallbacks,
         })
     }
+}
 
-    fn post(&self, body: &str, headers: &HeaderMap) -> Call {
-        let request = self
-            .client
-            .post(&self.url)
-            .headers(headers.clone())
-            .body(body.to_owned());
+impl HttpSettings {
+    pub(crate) fn post(
+        &self,
+        request: reqwest::blocking::RequestBuilder,
+        credentials: &Credentials,
+        parse: fn(u16, &[u8]) -> Call,
+    ) -> Call {
         let response = match request.send() {
             Ok(r) => r,
             Err(e) => return transport_error(&e),
@@ -148,12 +150,8 @@ impl<'a> Anthropic<'a> {
             Err(error) => return Call::failed(HttpSettings::read_error(&error)),
         };
         let call = parse(status, &bytes);
-        if call.result.is_err() {
-            eprintln!(
-                "{}",
-                self.settings
-                    .error_message(status, &bytes, self.credentials)
-            );
+        if call.result.is_err() && call.termination.is_none() {
+            eprintln!("{}", self.error_message(status, &bytes, credentials));
         }
         call
     }
@@ -180,7 +178,16 @@ impl Llm for Anthropic<'_> {
         let body = body.to_string();
         retry(
             self.settings.max_attempts,
-            || self.post(&body, &headers),
+            || {
+                self.settings.post(
+                    self.client
+                        .post(&self.url)
+                        .headers(headers.clone())
+                        .body(body.clone()),
+                    self.credentials,
+                    parse,
+                )
+            },
             thread::sleep,
         )
     }
@@ -192,7 +199,7 @@ pub(crate) fn retry(
     mut sleep: impl FnMut(Duration),
 ) -> Call {
     let mut call = post();
-    for seconds in [2, 5].into_iter().take(max_attempts - 1) {
+    for seconds in [2, 5].into_iter().take(max_attempts.saturating_sub(1)) {
         if !matches!(
             &call.result,
             Err(ApiError {
@@ -301,7 +308,7 @@ fn parse(status: u16, bytes: &[u8]) -> Call {
             usage,
         }),
     };
-    Call { model, result }
+    Call::new(model, result, crate::runner::incomplete(&envelope))
 }
 
 #[cfg(test)]

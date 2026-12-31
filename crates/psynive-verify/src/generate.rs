@@ -97,17 +97,37 @@ impl Options {
                 .map(|message| json!(message))
                 .collect::<Vec<_>>();
             for index in 1..=self.answers {
-                let call = llm.send(&self.model, &case.system, &messages, None);
+                let call = llm
+                    .send(&self.model, &case.system, &messages, None)
+                    .checked();
                 match call.result {
-                    Ok(reply) => case.answers.push(json!({
-                        "index": index,
-                        "model": redact(call.model.as_deref().unwrap_or("unknown")),
-                        "text": redact(&reply.text)
-                    })),
+                    Ok(reply) => {
+                        let mut answer = json!({
+                            "index": index,
+                            "model": redact(call.model.as_deref().unwrap_or("unknown")),
+                            "text": redact(&reply.text)
+                        });
+                        if self.provider.uses_cli() {
+                            if let Err(error) = crate::measure::validate_model(
+                                self.provider,
+                                &self.model.id,
+                                call.model.as_deref(),
+                            ) {
+                                stopped = Some(error.to_string());
+                                break;
+                            }
+                            if call.model.is_none() {
+                                answer["model"] = json!(redact(&self.model.id));
+                                answer["model_unverified"] = json!(true);
+                            }
+                        }
+                        case.answers.push(answer);
+                    }
                     Err(error) => {
                         stopped = Some(redact(&format!(
-                            "Response failed ({}, attempt {index}, {:?})",
-                            case.id, error.kind
+                            "Response failed ({}, attempt {index}, {})",
+                            case.id,
+                            call.failure(&error)
                         )));
                         break;
                     }

@@ -105,11 +105,14 @@ fn selects_reply_by_schema_and_counts_cached_tokens() {
     value["structured_output"] = json!({"answer":1});
     let bytes = serde_json::to_vec(&value).unwrap();
     let credentials = Credentials::default();
-    let reply = parse(&bytes, Some("schema"), &credentials).unwrap();
+    let reply = parse(&bytes, Some("schema"), &credentials).result.unwrap();
     assert_eq!(reply.text, r#"{"answer":1}"#);
     assert_eq!(reply.usage.input_tokens, Some(8));
     assert_eq!(reply.usage.cached_input_tokens, Some(5));
-    assert_eq!(parse(&bytes, None, &credentials).unwrap().text, "plain");
+    assert_eq!(
+        parse(&bytes, None, &credentials).result.unwrap().text,
+        "plain"
+    );
 }
 
 #[test]
@@ -127,6 +130,7 @@ fn rejects_errors_and_incomplete_results_preserving_usage() {
             schema,
             &Credentials::default(),
         )
+        .result
         .unwrap_err();
         assert_eq!(error.kind, ApiErrorKind::InvalidResponse);
         assert_eq!(error.usage.input_tokens, Some(8));
@@ -145,6 +149,7 @@ fn rejects_errors_and_incomplete_results_preserving_usage() {
                 schema,
                 &Credentials::default()
             )
+            .result
             .unwrap_err()
             .kind,
             ApiErrorKind::InvalidResponse
@@ -188,7 +193,7 @@ echo '{"subtype":"success","usage":{"input_tokens":1},"structured_output":{"answ
         &[json!({"role":"user","content":"question"})],
         Some(r#"{"type":"object"}"#),
     );
-    assert_eq!(call.model.as_deref(), Some("chosen"));
+    assert!(call.model.is_none());
     assert_eq!(call.result.unwrap().text, r#"{"answer":1}"#);
 }
 
@@ -231,5 +236,23 @@ fn non_utf8_arguments_and_environment_do_not_panic() {
     assert_eq!(
         child_env([home.clone(), (invalid, "blocked".into())]),
         [home]
+    );
+}
+
+#[test]
+fn reads_actual_model_and_rejects_max_tokens() {
+    let mut value = result();
+    value["modelUsage"] = json!({"actual":{}});
+    value["stop_reason"] = json!("max_tokens");
+    let call = parse(value.to_string().as_bytes(), None, &Credentials::default());
+    assert_eq!(call.model.as_deref(), Some("actual"));
+    assert_eq!(call.termination, Some("max_tokens"));
+    assert_eq!(
+        call.result.as_ref().unwrap().stop_reason.as_deref(),
+        call.termination
+    );
+    assert_eq!(
+        call.checked().result.unwrap_err().usage.output_tokens,
+        Some(2)
     );
 }

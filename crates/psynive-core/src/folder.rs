@@ -46,15 +46,10 @@ impl Psynive {
         let seed = self.seed()?;
         let mut memories = Vec::new();
         if let Some(scope_id) = self.named_scope("background", false, cancel)? {
-            let mut after = None;
-            loop {
-                let page = self.memory.export_memories(scope_id, 100, after, cancel)?;
-                memories.extend(page.memories);
-                after = page.next;
-                if after.is_none() {
-                    break;
-                }
-            }
+            self.for_each_material(scope_id, cancel, |item| {
+                memories.push(item);
+                Ok(())
+            })?;
         }
         memories.sort_by_key(|item| {
             item.attributes
@@ -108,8 +103,10 @@ impl Persona {
             Ok(())
         })?;
         // A reset briefly vacates this name between its two renames.
-        let _guard = exclusive_lock(&dir)?;
+        let _guard = target_lock(&dir, id, true)?;
+        cancel.check()?;
         ensure_absent(&dir)?;
+        cancel.check()?;
         fs::rename(staging.path(), &dir).map_err(Error::Io)?;
         let _ = staging.keep();
         Ok(Self { dir })
@@ -121,6 +118,7 @@ impl Persona {
     /// Fails for an invalid ID or an incomplete, inaccessible or incompatible persona.
     pub fn open(home: &Home, id: &str) -> Result<Self> {
         let dir = home.persona_dir(id)?;
+        let _guard = inspection_guard(&dir, id)?;
         read_seed(&dir)?;
         Ok(Self { dir })
     }
@@ -130,6 +128,19 @@ impl Persona {
         &self.dir
     }
 
+    // Pin the directory while reading both the model settings and their generation.
+    pub(crate) fn learner_settings(
+        &self,
+        job: crate::Learning<'_>,
+    ) -> Result<Option<(ModelsJson, uuid::Uuid)>> {
+        let _guard = shared_lock(&self.dir)?;
+        let Some(settings) = ModelsJson::read(self.dir())?.filter(|s| s.is_enabled(job)) else {
+            return Ok(None);
+        };
+        let db = self.lease_db()?;
+        Ok(Some((settings, crate::generation(&db)?)))
+    }
+
     // Lease maintenance must work while a conversation holds memory.db.
     pub(crate) fn with_lease_db<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let _guard = shared_lock(&self.dir)?;
@@ -137,9 +148,11 @@ impl Persona {
     }
 
     fn lease_db(&self) -> Result<Connection> {
-        let db =
+        let mut db =
             Connection::open_with_flags(database(&self.dir)?, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let found = crate::check_schema(&db, crate::SCHEMA_VERSION, false)?;
+        crate::ensure_schema(&mut db, crate::SCHEMA_VERSION, found)?;
         Ok(db)
     }
 
@@ -153,8 +166,7 @@ impl Persona {
             fs::TryLockError::WouldBlock => Error::from(MemoryError::InUse),
             fs::TryLockError::Error(error) => Error::Io(error),
         })?;
-        let db = self.lease_db()?;
-        match f(&db) {
+        match self.lease_db().and_then(|db| f(&db)) {
             Err(Error::Sqlite(error))
                 if matches!(
                     error.sqlite_error_code(),
@@ -202,6 +214,43 @@ fn stage(
     Ok(staging)
 }
 
+// Check the full suffix so a reset of "a-b" never blocks creation of "a".
+fn reset_backup(dir: &Path, id: &str) -> Result<Option<PathBuf>> {
+    let parent = dir.parent().ok_or(Error::Invalid("persona path"))?;
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let prefix = format!(".resetting-{id}-");
+    for entry in entries {
+        let entry = entry.map_err(Error::Io)?;
+        let name = entry.file_name();
+        if let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix(&prefix))
+            && suffix.len() == 36
+            && uuid::Uuid::parse_str(suffix).is_ok()
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+// Readers need no new lock file for a missing home or a legacy read-only persona.
+fn inspection_guard(dir: &Path, id: &str) -> Result<Option<fs::File>> {
+    match fs::File::open(dir.with_file_name(format!(".{id}.lock"))) {
+        Ok(file) => lock_and_check(file, dir, id, false).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Older folders may have no sibling lock until their first mutation.
+            if reset_backup(dir, id)?.is_none() {
+                return Ok(None);
+            }
+            target_lock(dir, id, false).map(Some)
+        }
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
 fn ensure_absent(dir: &Path) -> Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(_) => Err(Error::Io(io::ErrorKind::AlreadyExists.into())),
@@ -246,7 +295,9 @@ fn seed_from(db: &Connection) -> Result<Seed> {
 }
 
 pub(super) fn read_seed(dir: &Path) -> Result<Seed> {
-    let seed = seed_from(&open_database(dir)?)?;
+    let db = open_database(dir)?;
+    crate::check_schema(&db, crate::SCHEMA_VERSION, true)?;
+    let seed = seed_from(&db)?;
     require_memory(dir)?;
     Ok(seed)
 }
@@ -282,9 +333,51 @@ fn lock_file(dir: &Path) -> Result<fs::File> {
         .map_err(Error::Io)
 }
 
-fn exclusive_lock(dir: &Path) -> Result<fs::File> {
-    let file = lock_file(dir)?;
-    file.lock().map_err(Error::Io)?;
+fn target_lock(dir: &Path, id: &str, exclusive: bool) -> Result<fs::File> {
+    let file = lock_file(dir).map_err(|error| match error {
+        Error::Io(e) if e.kind() == io::ErrorKind::NotFound => Error::PersonaMissing,
+        other => other,
+    })?;
+    lock_and_check(file, dir, id, exclusive)
+}
+
+fn lock_and_check(file: fs::File, dir: &Path, id: &str, exclusive: bool) -> Result<fs::File> {
+    let acquired = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match acquired {
+        Ok(()) => {}
+        Err(fs::TryLockError::Error(error)) => return Err(Error::Io(error)),
+        Err(fs::TryLockError::WouldBlock) => {
+            if reset_backup(dir, id)?.is_some() {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("Reset of {id} in progress. Retry later."),
+                )));
+            }
+            if exclusive {
+                file.lock()
+            } else {
+                file.lock_shared()
+            }
+            .map_err(Error::Io)?;
+        }
+    }
+    // Only a missing target under the sibling lock requires manual recovery.
+    if let Err(error) = fs::symlink_metadata(dir) {
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(Error::Io(error));
+        }
+        if let Some(backup) = reset_backup(dir, id)? {
+            return Err(Error::Io(io::Error::other(format!(
+                "Incomplete reset of {id}. Stop all users and back up {}. Verify it before restoring it to {} if still missing.",
+                backup.display(),
+                dir.display()
+            ))));
+        }
+    }
     Ok(file)
 }
 

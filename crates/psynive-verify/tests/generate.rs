@@ -128,7 +128,12 @@ fn refuses_existing_output_before_sending() {
 #[test]
 fn uses_run_defaults_and_redacts_credentials() {
     let dir = tempdir().unwrap();
-    let opts = options(dir.path(), &[]);
+    let opts = Options::parse(
+        ["run", "--seed", SEED, "--out", "out", "test.json"]
+            .into_iter()
+            .map(str::to_owned),
+    )
+    .unwrap();
     let mut input = cases();
     input[0]["system"] = json!("secret");
     input[1]["messages"][0]["content"] = json!("secret");
@@ -148,15 +153,21 @@ fn uses_run_defaults_and_redacts_credentials() {
 fn records_unavailable_cli_version_as_null() {
     for (provider, model) in [("codex", "chosen"), ("claude-code", "claude-haiku-5-5")] {
         let dir = tempdir().unwrap();
+        let fake = Fake::new(&["a", "b"]);
+        fake.replies.borrow_mut()[0].model = None;
+        fake.replies.borrow_mut()[1].model = Some(model.into());
         generate(
             dir.path(),
             cases(),
             &format!("--provider {provider} --model {model}"),
-            &Fake::new(&["a", "b"]),
+            &fake,
         )
         .unwrap();
         let record = read_json(dir.path().join("out.json"));
         assert_eq!(record["settings"]["provider"], provider);
+        assert_eq!(record["cases"][0]["answers"][0]["model"], model);
+        assert_eq!(record["cases"][0]["answers"][0]["model_unverified"], true);
+        assert!(record["stopped"].is_null());
         assert_eq!(record["settings"].get("cli_version"), Some(&Value::Null));
     }
 }

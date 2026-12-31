@@ -48,39 +48,6 @@ impl<'a> OpenAi<'a> {
             credentials,
         })
     }
-
-    fn post(&self, body: &str) -> Call {
-        let response = match self.client.post(&self.url).body(body.to_owned()).send() {
-            Ok(r) => r,
-            Err(e) => return transport_error(&e),
-        };
-        let status = response.status().as_u16();
-        let bytes = match crate::read_response(response) {
-            Ok(bytes) => bytes,
-            Err(error) => return Call::failed(HttpSettings::read_error(&error)),
-        };
-        let call = parse(status, &bytes);
-        if call.result.is_err() {
-            eprintln!(
-                "{}",
-                self.settings
-                    .error_message(status, &bytes, self.credentials)
-            );
-        }
-        call
-    }
-}
-
-fn transport_error(error: &reqwest::Error) -> Call {
-    let kind = if error.is_timeout() {
-        ApiErrorKind::Timeout
-    } else if error.is_builder() || error.is_decode() {
-        ApiErrorKind::InvalidResponse
-    } else {
-        ApiErrorKind::Connection
-    };
-    eprintln!("HTTP request failed: {kind:?}");
-    Call::failed(kind)
 }
 
 impl Llm for OpenAi<'_> {
@@ -91,7 +58,13 @@ impl Llm for OpenAi<'_> {
         let body = body.to_string();
         retry(
             self.settings.max_attempts,
-            || self.post(&body),
+            || {
+                self.settings.post(
+                    self.client.post(&self.url).body(body.clone()),
+                    self.credentials,
+                    parse,
+                )
+            },
             thread::sleep,
         )
     }
@@ -166,7 +139,7 @@ fn parse(status: u16, bytes: &[u8]) -> Call {
             usage,
         }),
     };
-    Call { model, result }
+    Call::new(model, result, crate::runner::incomplete(choice))
 }
 
 #[cfg(test)]

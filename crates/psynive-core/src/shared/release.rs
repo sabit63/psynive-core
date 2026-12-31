@@ -63,9 +63,11 @@ impl SharedPersona {
         let sdk = self.ready(cancel)?;
         sdk.finish_all_forgetting(cancel)?;
         let tx = Transaction::new_unchecked(&sdk.db, TransactionBehavior::Immediate)?;
+        cancel.check()?;
         sdk.ensure_unleased()?;
         let expired = sdk.expired_hypotheses(partner, cancel)?;
         if !expired.is_empty() {
+            // Expiry also invalidates truncation keys, but never reopens merged sources.
             delete_beliefs(&tx, &expired, "[]")?;
             sdk.advance_version()?;
         }
@@ -166,6 +168,7 @@ impl Psynive {
             return Ok(());
         }
         self.finish_all_forgetting(cancel)?;
+        cancel.check()?;
         self.ensure_unleased()?;
         // The host serializes operations per persona. Core::forget skips
         // absent IDs, including a whole batch deleted before a crash.

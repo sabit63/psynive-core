@@ -129,6 +129,8 @@ struct RecordedInput {
 struct Answer {
     index: usize,
     model: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    model_unverified: bool,
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     judgment: Option<String>,
@@ -192,7 +194,8 @@ pub fn write_record(
                     let reply = call.result.as_ref().ok()?;
                     Some(Answer {
                         index: i + 1,
-                        model: redact(call.model.as_deref().unwrap_or("unknown")),
+                        model: redact(call.model.as_deref().unwrap_or(&options.answer.id)),
+                        model_unverified: call.model.is_none(),
                         text: redact(&reply.text),
                         judgment: attempt.judgment.as_ref().map(|j| redact(&j.text)),
                     })
@@ -263,6 +266,9 @@ struct Key {
 
 #[derive(Serialize, Deserialize)]
 struct KeyRun {
+    actual_model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    model_unverified: bool,
     run_id: String,
     label: String,
     settings: Settings,
@@ -319,6 +325,23 @@ fn validate_inputs<'a>(
     Ok(())
 }
 
+pub(super) fn validate_model(
+    provider: Provider,
+    requested: &str,
+    actual: Option<&str>,
+) -> Result<()> {
+    if requested.is_empty()
+        || requested == "unknown"
+        || actual.map_or(!provider.uses_cli(), |model| model != requested)
+    {
+        return Err(
+            "Missing or mismatched response model. Check the requested model and provider output."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_key(key: &Key) -> Result<()> {
     if key.kind != KEY_KIND || key.version != VERSION {
         return Err("Incorrect key kind or version.".into());
@@ -327,6 +350,19 @@ fn validate_key(key: &Key) -> Result<()> {
     let mut ids = HashSet::new();
     let mut inputs = HashMap::new();
     for run in &key.runs {
+        if run.inputs.iter().any(|input| input.success > 0) {
+            if run.actual_model.is_none() && !run.model_unverified {
+                return Err("Missing response model in old key. Regenerate only the blind key from the existing run records.".into());
+            }
+            if run.model_unverified && run.actual_model.is_some() {
+                return Err("Conflicting response model information in key.".into());
+            }
+            validate_model(
+                run.settings.provider,
+                &run.settings.answer_model,
+                run.actual_model.as_deref(),
+            )?;
+        }
         if !valid_run_id(&run.run_id) || !ids.insert(&run.run_id) {
             return Err("Invalid or duplicate run_id in key.".into());
         }

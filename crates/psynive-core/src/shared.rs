@@ -13,8 +13,8 @@ pub use read::{
 pub use turn::{ContextDelivery, SharedTurnSelection, TurnMessage};
 
 use crate::{
-    AcquireConsolidation, AcquireReflection, AdminChange, AdminOutcome, BeliefScope, Cancel,
-    ConsolidationAttempt, ConsolidationLease, ConsolidationRun, ConsolidationStatus,
+    AcquireConsolidation, AcquireReflection, AdminChange, AdminOutcome, AdminVersion, BeliefScope,
+    Cancel, ConsolidationAttempt, ConsolidationLease, ConsolidationRun, ConsolidationStatus,
     EffectiveLearningDirection, Embedding, Error, ExportedBackground, ExportedNote,
     FindMemoriesInput, ForgetCheck, ForgetPreview, ForgetReport, InputId, LearningDirectionOutcome,
     LeaseOutcome, MemoryItem, MemoryPage, NewBackground, NewNote, Psynive, ReflectionAttempt,
@@ -305,6 +305,9 @@ impl SharedPersona {
     /// # Errors
     /// Fails on cancellation, invalid call metadata or a store error during recovery or commit.
     pub fn commit_reflection_attempt(&self, attempt: &ReflectionAttempt) -> Result<ReflectionRun> {
+        if let Some(token) = &attempt.token {
+            token.check(&self.0.db)?;
+        }
         self.ready(&Cancel::new())?
             .commit_reflection_attempt(attempt)
     }
@@ -344,6 +347,7 @@ impl SharedPersona {
         &self,
         attempt: &ConsolidationAttempt,
     ) -> Result<ConsolidationRun> {
+        attempt.lease.token().check(&self.0.db)?;
         self.ready(&Cancel::new())?
             .commit_consolidation_attempt(attempt)
     }
@@ -358,6 +362,7 @@ impl SharedPersona {
         outcome: &LeaseOutcome,
         model_id: &str,
     ) -> Result<ConsolidationRun> {
+        lease.token().check(&self.0.db)?;
         self.ready(&Cancel::new())?
             .commit_consolidation_lease(lease, outcome, model_id)
     }
@@ -486,6 +491,21 @@ impl SharedPersona {
         self.ready(cancel)?.record_backgrounds(backgrounds, cancel)
     }
 
+    /// Deletes only the requested originals in this background scope.
+    ///
+    /// # Errors
+    /// Fails on cancellation, an invalid scope or a storage or recovery error.
+    /// Recovery can return [`Error::Leased`] if learning blocks a pending release.
+    pub fn forget_background(
+        &self,
+        scope: &BeliefScope,
+        input_ids: &[InputId],
+        cancel: &Cancel,
+    ) -> Result<Vec<InputId>> {
+        self.ready(cancel)?
+            .forget_background(scope, input_ids, cancel)
+    }
+
     /// Searches global and partner background without preparing a turn or registering a session.
     ///
     /// Only an embedding with `materials.background` enabled adds semantic matches.
@@ -573,7 +593,35 @@ impl SharedPersona {
         cancel: &Cancel,
     ) -> Result<AdminOutcome> {
         self.ready_for_admin(cancel)?
-            .apply_admin_change_inner(change, base_version, true)
+            .apply_admin_change(change, base_version)
+    }
+
+    /// Previews a correction with confirmation valid across opens of this generation.
+    ///
+    /// # Errors
+    /// Fails on cancellation or a recovery or preview error.
+    pub fn preview_admin_change_checked(
+        &self,
+        change: &AdminChange,
+        cancel: &Cancel,
+    ) -> Result<(AdminOutcome, AdminVersion)> {
+        self.ready_for_admin(cancel)?
+            .preview_admin_change_checked(change)
+    }
+
+    /// Checks the preview generation before recovery and again in the correction transaction.
+    ///
+    /// # Errors
+    /// Fails on generation mismatch, cancellation, active lease or storage error.
+    pub fn apply_admin_change_checked(
+        &self,
+        change: &AdminChange,
+        confirmation: AdminVersion,
+        cancel: &Cancel,
+    ) -> Result<AdminOutcome> {
+        confirmation.check(&self.0.db)?;
+        self.ready_for_admin(cancel)?
+            .apply_admin_change_checked(change, confirmation)
     }
 
     /// Computes the deletion plan for the selected partner originals without reserving them.
@@ -590,6 +638,8 @@ impl SharedPersona {
     }
 
     /// Deletes originals and dependent state only if the confirmed plan still matches.
+    /// If memory cleanup fails after the persona commit, resume with
+    /// [`Self::finish_forgetting`]. The original check may no longer match.
     ///
     /// # Errors
     /// Fails if the plan changed, the inputs are invalid, cancellation occurs or either store

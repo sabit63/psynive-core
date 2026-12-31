@@ -47,7 +47,9 @@ pub struct ReflectionMaterial {
     input_limit_bytes: u32,
     request: ReflectionRequest,
     read_inputs: Vec<InputId>,
-    linked: Vec<(BeliefId, TraceId, Stance)>,
+    // Detached pairs have no stance and cannot authorize a recalled link.
+    linked: Vec<(BeliefId, TraceId, Option<Stance>)>,
+    // Includes evidence detached by an administrator between pieces.
     linked_values: Vec<(String, TraceId)>,
     handles: Box<Handles>,
     piece: Option<Piece>,
@@ -486,7 +488,7 @@ pub enum ReflectionResult {
 /// short check. Bound to the material and lease used for generation.
 pub struct ReflectionAttempt {
     material: ReflectionMaterial,
-    token: Option<String>,
+    pub(crate) token: Option<crate::LearningLeaseToken>,
     pub(crate) primary: LeaseOutcome,
     probe: Option<ProbeAttempt>,
 }

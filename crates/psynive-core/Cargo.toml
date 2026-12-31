@@ -9,6 +9,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[test]]
+name = "shared_background"
+path = "tests/shared_background.rs"
+
 [lints]
 workspace = true
 

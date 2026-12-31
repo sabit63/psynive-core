@@ -15,7 +15,9 @@ pub(super) fn command(
     let target = Target::from_args(args)?;
     match action {
         "add" => {
-            let path = args.get_one::<String>("backgrounds").ok_or(USAGE)?;
+            let path = args
+                .get_one::<String>("backgrounds")
+                .ok_or("Specify --backgrounds <file>.")?;
             let persona = target.open()?;
             let docs = crate::create::backgrounds(path)?;
             persona.operate(|sdk| sdk.record_backgrounds(&docs, cancel))?;
@@ -45,7 +47,9 @@ pub(super) fn command(
             }
         }
         "delete" => {
-            let id = args.get_one::<String>("id").ok_or(USAGE)?;
+            let id = args
+                .get_one::<String>("id")
+                .ok_or("Specify the input_id from background ls.")?;
             let list_hint = || match target.args() {
                 Ok(args) => format!("Run psynive-ops background ls {args} to check the ID."),
                 Err(_) => "Check the ID with psynive-ops background ls.".into(),
@@ -53,47 +57,34 @@ pub(super) fn command(
             let key = id
                 .parse::<InputId>()
                 .map_err(|_| format!("Invalid background input_id. {}", list_hint()))?;
-            let confirm = ui::needs_confirmation(args, &prompt, id, true)?;
-            let terminal = confirm && matches!(prompt, ui::Prompt::Terminal);
+            let confirmation = ui::Confirmation::new(args, prompt, id, true)?;
             let persona = target.open()?;
             let row = persona
                 .operate(|sdk| backgrounds(sdk, None, Some(key), cancel))?
                 .pop()
                 .ok_or_else(|| format!("Background {key} not found. {}", list_hint()))?;
             let title = format!("Delete background from persona '{}'", target.id);
-            if args.get_flag("dry-run") {
-                if args.get_flag("json") {
-                    let plan = json!({"action":"delete", "persona":target.id, "dry_run":true,
-                        "input_id":id, "background":row.json()});
-                    writeln!(out, "{plan}")?;
-                } else {
-                    writeln!(out, "Dry run: {title}: {}", row.line())?;
-                }
-                return Ok(());
-            }
-            if confirm {
+            let preview = |terminal| {
                 let lines = if terminal {
                     vec![title, row.line()]
                 } else {
                     vec![format!("{title}: {}", row.line())]
                 };
-                if !prompt.confirm(out, "delete", "this background", id, &lines)? {
-                    return Ok(());
-                }
-            }
-            cancel.check()?;
-            let deleted =
-                persona.operate(|sdk| sdk.forget_background(&row.scope, &[key], cancel))?;
-            if !deleted.contains(&key) {
-                return Err(format!("Background {key} not found.").into());
-            }
-            let message = if args.get_flag("json") {
-                json!({"action":"delete","persona":target.id,"input_id":id,"dry_run":false})
-                    .to_string()
-            } else {
-                format!("Deleted background {key}.")
+                let plan = json!({"action":"delete", "persona":target.id, "dry_run":true,
+                    "input_id":id, "background":row.json()});
+                Ok((lines, plan))
             };
-            ui::finish(out, terminal, &message)?;
+            let execute = || {
+                let deleted =
+                    persona.operate(|sdk| sdk.forget_background(&row.scope, &[key], cancel))?;
+                if !deleted.contains(&key) {
+                    return Err(format!("Background {key} not found.").into());
+                }
+                let report =
+                    json!({"action":"delete","persona":target.id,"input_id":id,"dry_run":false});
+                Ok((format!("Deleted background {key}."), report))
+            };
+            confirmation.run(out, cancel, "delete", "this background", preview, execute)?;
         }
         _ => return Err(USAGE.into()),
     }

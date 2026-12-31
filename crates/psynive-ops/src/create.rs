@@ -199,7 +199,7 @@ pub(super) fn run(matches: &clap::ArgMatches, cancel: &Cancel) -> Result<String>
     let mut output = format!("{imported}\n{sizes}");
     if from.is_some() {
         output.push_str(
-            "\nPartner backgrounds and model settings were not copied from the source persona.",
+            "\nPartner backgrounds and model settings were not copied from the source persona.\nThe learning direction override is not carried over.",
         );
     }
     Ok(output)

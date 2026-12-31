@@ -695,6 +695,7 @@ fn knowledge_learner_with_options(
         cancel_on_return,
     };
     Learner {
+        generation: persona.with_lease_db(crate::generation).unwrap(),
         job: Job::Knowledge("alice".into(), Box::new(generator), None),
         persona: persona.clone(),
         test_generator: None,
@@ -1298,4 +1299,19 @@ fn unsent_steps_release_while_conversation_still_holds_memory() {
             assert!(sdk.active_lease().unwrap().is_none());
         }
     }
+}
+
+#[test]
+fn learner_rejects_reused_folder_before_generation() {
+    let (_root, home, sdk) = setup_persona();
+    drop(sdk);
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let (learner, calls) = learner_for(&persona, ModelCallKind::Reflection);
+    let c = &Cancel::new();
+    Persona::reset(&home, "aoi", crate::ResetOptions::default(), c).unwrap();
+    assert!(matches!(
+        learner.step(c),
+        Err(Error::Invalid("generation_id"))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

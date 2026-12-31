@@ -144,7 +144,15 @@ fn apply(
     let impact = format!(
         "Belief IDs to delete: {deleted}. Evidence links: {links}. Replacement links: {replacements}. Exception links: {exceptions}."
     );
-    let args = format!("--version {version} {op}");
+    let token = preview
+        .split_once("--version ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(token.starts_with(&format!("{version}@")));
+    let args = format!("--version {token} {op}");
     assert_eq!(
         preview,
         format!(
@@ -330,6 +338,10 @@ fn reports_rejections_without_changes() {
     let id = learn(&dir, "候補を示す", None);
     let before = list(&dir);
     let version = open(&dir).state_version().unwrap();
+    let token = open(&dir)
+        .preview_admin_change_checked(&psynive_core::AdminChange::DeleteBelief { belief_id: id })
+        .unwrap()
+        .1;
     for (op, reason) in [
         ("delete-belief 1", "Seed belief"),
         ("delete-belief 999", "Belief not found"),
@@ -346,7 +358,7 @@ fn reports_rejections_without_changes() {
     ] {
         for result in [
             run(&dir, "preview", op),
-            run(&dir, "apply", &format!("--version {version} {op}")),
+            run(&dir, "apply", &format!("--version {token} {op}")),
         ] {
             assert!(result.unwrap_err().to_string().contains(reason));
         }
@@ -425,8 +437,7 @@ fn invalid_arguments_return_usage() {
         "preview --persona x reset-value",
         "preview --persona x --version 1 delete-belief 1",
         "apply --persona x delete-belief 1",
-        "apply --persona x --version -1 delete-belief 1",
-        "apply --persona x --version 1 unknown 1",
+        "apply --persona x --version 1@00000000-0000-0000-0000-000000000000 unknown 1",
         "preview --persona x delete-belief 1 extra",
         "history --persona x",
     ] {

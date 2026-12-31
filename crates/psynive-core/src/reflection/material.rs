@@ -247,25 +247,28 @@ impl Psynive {
         &self,
         targets: &[TraceId],
         earlier: &[EarlierUtterance],
-    ) -> Result<Vec<(BeliefId, TraceId, Stance)>> {
+    ) -> Result<Vec<(BeliefId, TraceId, Option<Stance>)>> {
         let traces = targets
             .iter()
             .copied()
             .chain(earlier.iter().map(|item| item.trace_id));
-        let mut stmt = self
-            .db
-            .prepare("SELECT belief_id, stance FROM belief_trace WHERE trace_id = ?")?;
+        let mut stmt = self.db.prepare(
+            "SELECT belief_id, stance FROM belief_trace WHERE trace_id = ?1
+                UNION ALL SELECT belief_id, NULL FROM removed_piece_belief WHERE trace_id = ?1",
+        )?;
         let mut linked = Vec::new();
         for trace_id in traces {
             linked.extend(
                 stmt.query_map([trace_id.0], |row| {
                     Ok((
                         BeliefId(row.get(0)?),
-                        if row.get::<_, String>(1)? == "support" {
-                            Stance::Support
-                        } else {
-                            Stance::Counter
-                        },
+                        row.get::<_, Option<String>>(1)?.map(|stance| {
+                            if stance == "support" {
+                                Stance::Support
+                            } else {
+                                Stance::Counter
+                            }
+                        }),
                     ))
                 })?
                 .map(|row| row.map(|(belief_id, stance)| (belief_id, trace_id, stance)))
@@ -279,9 +282,10 @@ impl Psynive {
         &self,
         targets: &[TraceId],
     ) -> Result<Vec<(String, TraceId)>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT value_id FROM value_trace WHERE trace_id = ?")?;
+        let mut stmt = self.db.prepare(
+            "SELECT value_id FROM value_trace WHERE trace_id = ?1
+                UNION ALL SELECT value_id FROM removed_piece_value WHERE trace_id = ?1",
+        )?;
         let mut linked = Vec::new();
         for trace_id in targets {
             linked.extend(

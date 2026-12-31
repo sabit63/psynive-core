@@ -206,7 +206,7 @@ fn admin() -> Command {
             .arg(option(
                 "file",
                 "PATH",
-                "Read the exact UTF-8 text from a file",
+                "Read UTF-8 text, removing one final LF or CRLF",
             ))
             .group(
                 ArgGroup::new("statement")
@@ -230,8 +230,14 @@ fn admin() -> Command {
             "Preview a change and print the apply command",
         ))
         .subcommand(
-            change("apply", "Apply a previewed change")
-                .arg(option("version", "N", "State version from the preview").required(true)),
+            change("apply", "Apply a previewed change").arg(
+                option(
+                    "version",
+                    "N@UUID",
+                    "State version and generation from the preview",
+                )
+                .required(true),
+            ),
         )
 }
 

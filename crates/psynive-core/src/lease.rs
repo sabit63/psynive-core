@@ -34,7 +34,11 @@ pub struct LearningLeaseInfo {
 
 /// Identifies one acquisition even after its persona has been closed.
 #[derive(Clone, PartialEq, Eq)]
-pub struct LearningLeaseToken(String);
+pub struct LearningLeaseToken {
+    token: String,
+    generation: uuid::Uuid,
+    manual_call_id: uuid::Uuid,
+}
 
 impl std::fmt::Debug for LearningLeaseToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -43,8 +47,13 @@ impl std::fmt::Debug for LearningLeaseToken {
 }
 
 impl LearningLeaseToken {
+    pub(crate) fn check(&self, db: &Connection) -> Result<()> {
+        crate::check_generation(db, self.generation)
+    }
+
     pub(crate) fn abort(&self, db: &Connection) -> Result<bool> {
-        delete_learning_lease(db, &self.0)
+        self.check(db)?;
+        delete_learning_lease(db, &self.token)
     }
 }
 
@@ -85,6 +94,7 @@ impl<M> LearningLease<M> {
 }
 
 pub(crate) struct VectorLease {
+    generation: uuid::Uuid,
     token: String,
     ttl: Duration,
 }
@@ -92,6 +102,7 @@ pub(crate) struct VectorLease {
 impl VectorLease {
     pub(crate) fn renew(&self, persona: &Persona) -> Result<()> {
         persona.with_lease_db(|db| {
+            crate::check_generation(db, self.generation)?;
             let expires_at = lease_expiry(Psynive::lease_time(db)?, self.ttl);
             if db.execute(
                 "UPDATE vector_lease SET expires_at = ? WHERE token = ?",
@@ -122,6 +133,7 @@ impl VectorLease {
 
     pub(crate) fn release(&self, persona: &Persona) -> Result<()> {
         persona.try_with_lease_db(|db| {
+            crate::check_generation(db, self.generation)?;
             db.execute("DELETE FROM vector_lease WHERE token = ?", [&self.token])?;
             Ok(())
         })
@@ -229,6 +241,8 @@ pub enum LeaseOutcome {
     Generated(Box<GeneratedCall>),
     /// No request was sent. Commit releases the lease and returns [`Error::Invalid`].
     InvalidId(&'static str),
+    /// One manual send per lease. Retry commits with the same lease, and
+    /// acquire a new lease before sending another request.
     /// Manually supplied replies use the commit time, zero duration and provider `unknown`.
     Reply(ReflectionReply),
     /// Manually supplied errors use the same defaults as [`Self::Reply`].
@@ -250,7 +264,7 @@ impl ReflectionLease {
     ) -> ReflectionAttempt {
         ReflectionAttempt::generate(
             *self.material,
-            Some(self.token.0),
+            Some(self.token),
             generator,
             budget.get() >= 2,
             cancel,
@@ -260,7 +274,7 @@ impl ReflectionLease {
 
 /// A generated outcome bound to the material and token of one acquisition.
 pub struct ConsolidationAttempt {
-    lease: ConsolidationLease,
+    pub(crate) lease: ConsolidationLease,
     outcome: LeaseOutcome,
 }
 
@@ -355,7 +369,7 @@ impl LeaseOutcome {
         db: &Connection,
         stage: crate::LlmUsageStage,
         partner: Option<&str>,
-        manual_model: Option<&str>,
+        manual_call: Option<(&str, &LearningLeaseToken)>,
         outcome: &str,
     ) -> Result<Option<i64>> {
         let Some(response) = self.response() else {
@@ -366,10 +380,8 @@ impl LeaseOutcome {
         let measurement = match self {
             Self::Generated(call) => &call.measurement,
             _ => {
-                manual = CallMeasurement::start(
-                    "unknown",
-                    manual_model.ok_or(Error::Invalid("model_id"))?,
-                );
+                let (model, token) = manual_call.ok_or(Error::Invalid("model_id"))?;
+                manual = CallMeasurement::manual(model, token.manual_call_id);
                 &manual
             }
         };
@@ -431,7 +443,6 @@ impl Psynive {
     }
 
     // Psynive holds the exclusive memory.db lock throughout preparation and insertion.
-    // Reclaim before preparation so even idle and failed attempts retire stale tokens.
     fn reclaim_lease(&self) -> Result<Option<LearningLeaseInfo>> {
         self.reclaim_lease_at(Self::lease_time(&self.db)?)
     }
@@ -493,6 +504,7 @@ impl Psynive {
         ttl: Duration,
         cancel: &Cancel,
     ) -> Result<AcquireVector<'a>> {
+        cancel.check()?;
         if let Some(info) = self.reclaim_vector_lease()? {
             return Ok(AcquireVector::Leased(info));
         }
@@ -502,13 +514,19 @@ impl Psynive {
         let token = uuid::Uuid::new_v4().to_string();
         let now = Self::lease_time(&self.db)?;
         let expires_at = lease_expiry(now, ttl);
+        let generation = crate::generation(&self.db)?;
+        cancel.check()?;
         self.db.execute(
             "INSERT INTO vector_lease(id, token, partner_id, acquired_at, expires_at)
              VALUES (1, ?, ?, ?, ?)",
             params![token, partner, now, expires_at],
         )?;
         Ok(AcquireVector::Acquired {
-            lease: VectorLease { token, ttl },
+            lease: VectorLease {
+                generation,
+                token,
+                ttl,
+            },
             work,
         })
     }
@@ -519,16 +537,26 @@ impl Psynive {
         partner: Option<&str>,
         session: Option<&str>,
         ttl: Duration,
+        cancel: &Cancel,
     ) -> Result<(LearningLeaseToken, i64)> {
         let token = uuid::Uuid::new_v4().to_string();
         let now = Self::lease_time(&self.db)?;
         let expires_at = lease_expiry(now, ttl);
+        let generation = crate::generation(&self.db)?;
+        cancel.check()?;
         self.db.execute(
             "INSERT INTO learning_lease(id, kind, token, partner_id, session_id, acquired_at, expires_at)
              VALUES (1, ?, ?, ?, ?, ?, ?)",
             params![kind.as_str(), token, partner, session, now, expires_at],
         )?;
-        Ok((LearningLeaseToken(token), expires_at))
+        Ok((
+            LearningLeaseToken {
+                token,
+                generation,
+                manual_call_id: uuid::Uuid::new_v4(),
+            },
+            expires_at,
+        ))
     }
 
     /// Reserves a prepared reflection until another worker reclaims its token.
@@ -552,39 +580,55 @@ impl Psynive {
         cancel: &Cancel,
         excluded_partners: &[&str],
     ) -> Result<AcquireReflection> {
+        cancel.check()?;
+        if let Some(info) = self.active_lease()? {
+            return Ok(AcquireReflection::Leased {
+                kind: info.kind,
+                expires_at: info.expires_at,
+            });
+        }
+        // Preparation can run recovery transactions. Retire the old token only
+        // after preparation, in the same transaction as the new reservation.
+        let prepared =
+            self.prepare_reflection_step(|| input_limit_bytes, cancel, excluded_partners)?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         if let Some(info) = self.reclaim_lease()? {
             return Ok(AcquireReflection::Leased {
                 kind: info.kind,
                 expires_at: info.expires_at,
             });
         }
-        match self.prepare_reflection_step(|| input_limit_bytes, cancel, excluded_partners)? {
-            None => Ok(AcquireReflection::Idle),
+        let outcome = match prepared {
+            None => AcquireReflection::Idle,
             Some(PreparedReflection::InputTooLarge {
                 partner_id,
                 session_id,
                 targets,
                 required_bytes,
-            }) => Ok(AcquireReflection::InputTooLarge {
+            }) => AcquireReflection::InputTooLarge {
                 partner_id,
                 session_id,
                 targets,
                 required_bytes,
-            }),
+            },
             Some(PreparedReflection::Ready(material)) => {
                 let (token, expires_at) = self.insert_lease(
                     ModelCallKind::Reflection,
                     Some(material.partner_id()),
                     Some(material.session_id()),
                     ttl,
+                    cancel,
                 )?;
-                Ok(AcquireReflection::Acquired(ReflectionLease {
+                AcquireReflection::Acquired(ReflectionLease {
                     token,
                     material: Box::new(material),
                     expires_at,
-                }))
+                })
             }
-        }
+        };
+        cancel.check()?;
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// Checks readiness without writing, reclaiming expired leases or calling a model.
@@ -633,22 +677,34 @@ impl Psynive {
         ttl: Duration,
         cancel: &Cancel,
     ) -> Result<AcquireConsolidation> {
+        cancel.check()?;
+        if let Some(info) = self.active_lease()? {
+            return Ok(AcquireConsolidation::Leased {
+                kind: info.kind,
+                expires_at: info.expires_at,
+            });
+        }
+        let prepared = Self::check_consolidation_step(
+            self.prepare_consolidation(cancel)?,
+            || input_limit_bytes,
+            cancel,
+        )?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         if let Some(info) = self.reclaim_lease()? {
             return Ok(AcquireConsolidation::Leased {
                 kind: info.kind,
                 expires_at: info.expires_at,
             });
         }
-        let Some(material) = Self::check_consolidation_step(
-            self.prepare_consolidation(cancel)?,
-            || input_limit_bytes,
-            cancel,
-        )?
-        else {
+        let Some(material) = prepared else {
+            cancel.check()?;
+            tx.commit()?;
             return Ok(AcquireConsolidation::Idle);
         };
         let (token, expires_at) =
-            self.insert_lease(ModelCallKind::Consolidation, None, None, ttl)?;
+            self.insert_lease(ModelCallKind::Consolidation, None, None, ttl, cancel)?;
+        cancel.check()?;
+        tx.commit()?;
         Ok(AcquireConsolidation::Acquired(ConsolidationLease {
             token,
             material: Box::new(material),
@@ -671,7 +727,7 @@ impl Psynive {
     ) -> Result<ReflectionRun> {
         self.finish_reflection(
             lease.material(),
-            Some(&lease.token.0),
+            Some(&lease.token),
             outcome,
             Some(model_id),
             None,
@@ -693,7 +749,7 @@ impl Psynive {
     ) -> Result<ConsolidationRun> {
         self.finish_consolidation(
             lease.material(),
-            Some(&lease.token.0),
+            Some(&lease.token),
             outcome,
             Some(model_id),
         )
@@ -712,7 +768,7 @@ impl Psynive {
     ) -> Result<ConsolidationRun> {
         let run = self.finish_consolidation(
             attempt.material(),
-            Some(&attempt.lease.token.0),
+            Some(&attempt.lease.token),
             attempt.outcome(),
             None,
         )?;
@@ -726,10 +782,14 @@ impl Psynive {
     // Synchronous run_*_step callers hold memory.db continuously and need no token.
     pub(crate) fn begin_learning_commit(
         &self,
-        token: Option<&str>,
+        token: Option<&LearningLeaseToken>,
         outcome: &LeaseOutcome,
         manual_model: Option<&str>,
     ) -> Result<(Transaction<'_>, bool)> {
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        if let Some(token) = token {
+            token.check(&tx)?;
+        }
         match outcome {
             // Generated calls can only be committed with their original attempt.
             LeaseOutcome::Generated(_) if manual_model.is_some() => {
@@ -738,7 +798,8 @@ impl Psynive {
             // Generation was skipped. Release only this worker's reservation.
             LeaseOutcome::InvalidId(field) => {
                 if let Some(token) = token {
-                    delete_learning_lease(&self.db, token)?;
+                    delete_learning_lease(&tx, &token.token)?;
+                    tx.commit()?;
                 }
                 return Err(Error::Invalid(field));
             }
@@ -750,9 +811,8 @@ impl Psynive {
             }
             _ => {}
         }
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let owned = match token {
-            Some(token) => delete_learning_lease(&tx, token)?,
+            Some(token) => delete_learning_lease(&tx, &token.token)?,
             None => true,
         };
         Ok((tx, owned))

@@ -101,3 +101,20 @@ fn openai_authentication_is_required_and_redacted() {
         "leak [REDACTED] here"
     );
 }
+
+#[test]
+fn refuses_partial_or_filtered_content() {
+    for reason in ["length", "content_filter"] {
+        let body = json!({"choices":[{"finish_reason":reason,"message":{"content":"partial"}}],"usage":{"completion_tokens":9}});
+        let call = parse(200, body.to_string().as_bytes());
+        assert_eq!(call.termination, Some(reason));
+        assert_eq!(
+            call.result.as_ref().unwrap().stop_reason.as_deref(),
+            call.termination
+        );
+        assert_eq!(
+            call.checked().result.unwrap_err().usage.output_tokens,
+            Some(9)
+        );
+    }
+}

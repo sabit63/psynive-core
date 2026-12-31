@@ -196,3 +196,27 @@ fn run_reports_response_body_on_stderr() {
         format!("HTTP 200 {}", "会話".repeat(250))
     );
 }
+
+#[test]
+fn incomplete_reply_is_not_retried_or_accepted() {
+    let body=br#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}],"usage":{"output_tokens":7}}"#;
+    let mut calls = 0;
+    let call = retry(
+        3,
+        || {
+            calls += 1;
+            parse(200, body)
+        },
+        |_| panic!("unexpected retry"),
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(call.termination, Some("max_tokens"));
+    assert_eq!(
+        call.result.as_ref().unwrap().stop_reason.as_deref(),
+        call.termination
+    );
+    assert_eq!(
+        call.checked().result.unwrap_err().usage.output_tokens,
+        Some(7)
+    );
+}

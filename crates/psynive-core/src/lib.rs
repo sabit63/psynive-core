@@ -80,7 +80,7 @@ mod tests;
 mod usage;
 mod value;
 
-pub use admin::{AdminChange, AdminEvent, AdminImpact, AdminOutcome, AdminRejection};
+pub use admin::{AdminChange, AdminEvent, AdminImpact, AdminOutcome, AdminRejection, AdminVersion};
 pub use backgrounds::BackgroundsJson;
 pub use belief::{
     Belief, BeliefEvidence, BeliefId, BeliefScope, BeliefStatus, BeliefTrace, EvidenceTotals,
@@ -242,26 +242,133 @@ impl Default for Policy {
     }
 }
 
-const STANDALONE_VERSION: i32 = 2;
+// Standalone stores already use version 2. Version 1 is incompatible.
+const SCHEMA_VERSION: i32 = 2;
 const SHARED_VERSION: i32 = 0x5053_0005;
 
 fn check_schema(db: &Connection, version: i32, allow_empty: bool) -> Result<i32> {
     let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let fresh = allow_empty
-        && found == 0
-        && !db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
-                 WHERE type = 'table' AND name NOT GLOB 'sqlite_*')",
-            [],
-            |row| row.get::<_, bool>(0),
-        )?;
-    if !fresh && found != version {
-        return Err(Error::UnsupportedSchema {
-            found,
-            expected: version,
-        });
+    if found == version {
+        return Ok(found);
     }
-    Ok(found)
+    if found == 0 {
+        if allow_empty
+            && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                 WHERE type = 'table' AND name NOT GLOB 'sqlite_*')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(found);
+        }
+        // Never attach a standalone memory.db to an unversioned shared store.
+        if version == SCHEMA_VERSION
+            && db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'persona')
+                    AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name GLOB 'shared_*')
+                    AND (SELECT count(*) FROM pragma_table_info('persona')
+                         WHERE name IN ('id', 'seed_json', 'state_version')) = 3",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(found);
+        }
+    }
+    Err(Error::UnsupportedSchema {
+        found,
+        expected: version,
+    })
+}
+
+// Version 2 and the shared format shipped with different sets of additive changes.
+// Check the repairable objects and the single persona row in one read on normal opens.
+fn schema_ready(db: &Connection, shared: bool) -> Result<bool> {
+    let statement = db.prepare(
+        "WITH required(kind, name) AS (VALUES
+             ('table', 'removed_piece_value'), ('table', 'removed_piece_belief'),
+             ('table', 'reflection_input_rejected'), ('table', 'learning_direction_override'),
+             ('table', 'learning_direction_event'), ('table', 'reflection_probe'),
+             ('table', 'vector_lease'),
+             ('index', 'forgotten_input_uncleaned'), ('index', 'trace_by_partner'),
+             ('index', 'trace_by_session'), ('index', 'trace_unreviewed'),
+             ('index', 'trace_unreviewed_by_partner'), ('index', 'belief_replacement_by_replaces'),
+             ('index', 'belief_trace_by_trace'), ('index', 'belief_trace_read_input_by_input'),
+             ('index', 'value_trace_by_trace'), ('index', 'value_read_input_by_input'),
+             ('index', 'belief_source_by_belief'), ('index', 'belief_exception_by_rule'),
+             ('index', 'belief_read_by_read'), ('index', 'belief_read_input_by_input'),
+             ('index', 'consolidation_recognition_by_belief'), ('index', 'llm_usage_by_started_at')
+             UNION ALL SELECT 'table', 'shared_turn_directory' WHERE ?1
+         )
+         SELECT NOT EXISTS (SELECT 1 FROM persona WHERE generation_id = '')
+            AND NOT EXISTS (
+                SELECT kind, name FROM required EXCEPT SELECT type, name FROM sqlite_schema
+            )",
+    );
+    match statement {
+        Ok(mut stmt) => Ok(stmt.query_row([shared], |row| row.get(0))?),
+        // Older stores cannot prepare the query until the column exists.
+        Err(_) if !has_generation_column(db)? => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn ensure_schema(db: &mut Connection, version: i32, found: i32) -> Result<()> {
+    let shared = version == SHARED_VERSION;
+    if found == version && schema_ready(db, shared)? {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // A concurrent opener may have migrated the store while we waited for the lock.
+    let found = check_schema(&tx, version, true)?;
+    tx.execute_batch(include_str!("schema.sql"))?;
+    migrate_generation(&tx)?;
+    if shared {
+        tx.execute_batch(include_str!("shared.sql"))?;
+    }
+    if found != version {
+        tx.pragma_update(None, "user_version", version)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn has_generation_column(db: &Connection) -> Result<bool> {
+    Ok(db
+        .prepare("SELECT 1 FROM pragma_table_info('persona') WHERE name = 'generation_id'")?
+        .exists([])?)
+}
+
+// Upgrade existing standalone and shared stores under the same immediate transaction.
+fn migrate_generation(db: &Connection) -> Result<()> {
+    if !has_generation_column(db)? {
+        db.execute_batch("ALTER TABLE persona ADD COLUMN generation_id TEXT NOT NULL DEFAULT ''")?;
+    }
+    db.execute(
+        "UPDATE persona SET generation_id = ? WHERE generation_id = ''",
+        [Uuid::new_v4().to_string()],
+    )?;
+    Ok(())
+}
+
+fn generation(db: &Connection) -> Result<Uuid> {
+    let id: String = db
+        .query_row(
+            "SELECT generation_id FROM persona WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(Error::SeedMissing)?;
+    Uuid::parse_str(&id).map_err(|_| Error::Invalid("generation_id"))
+}
+
+fn check_generation(db: &Connection, expected: Uuid) -> Result<()> {
+    if generation(db)? != expected {
+        return Err(Error::Invalid("generation_id"));
+    }
+    Ok(())
 }
 
 /// One persona and its partners' memories.
@@ -314,28 +421,8 @@ impl Psynive {
         let version = if shared {
             SHARED_VERSION
         } else {
-            STANDALONE_VERSION
+            SCHEMA_VERSION
         };
-        fn has_required_indexes(db: &Connection) -> rusqlite::Result<bool> {
-            db.query_row(
-                "WITH required(name) AS (VALUES
-                     ('forgotten_input_uncleaned'), ('trace_by_partner'), ('trace_by_session'),
-                     ('trace_unreviewed'), ('trace_unreviewed_by_partner'),
-                     ('belief_replacement_by_replaces'), ('belief_trace_by_trace'),
-                     ('belief_trace_read_input_by_input'), ('value_trace_by_trace'),
-                     ('value_read_input_by_input'), ('belief_source_by_belief'),
-                     ('belief_exception_by_rule'), ('belief_read_by_read'),
-                     ('belief_read_input_by_input'), ('consolidation_recognition_by_belief'),
-                     ('llm_usage_by_started_at')
-                 )
-                 SELECT NOT EXISTS (
-                     SELECT name FROM required
-                     EXCEPT SELECT name FROM sqlite_schema WHERE type = 'index'
-                 )",
-                [],
-                |row| row.get(0),
-            )
-        }
 
         db.busy_timeout(Duration::from_secs(5))?;
         // Keep STAT4 from re-preparing range queries for each bound value.
@@ -356,26 +443,7 @@ impl Psynive {
                 return Err(Error::Invalid("persona.db journal_mode"));
             }
         }
-        if found != version
-            || !db.table_exists(None, "reflection_input_rejected")?
-            || !db.table_exists(None, "learning_direction_override")?
-            || !db.table_exists(None, "learning_direction_event")?
-            || !db.table_exists(None, "reflection_probe")?
-            || !db.table_exists(None, "vector_lease")?
-            || (shared && !db.table_exists(None, "shared_turn_directory")?)
-            || !has_required_indexes(&db)?
-        {
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let found = check_schema(&tx, version, true)?;
-            tx.execute_batch(include_str!("schema.sql"))?;
-            if shared {
-                tx.execute_batch(include_str!("shared.sql"))?;
-            }
-            if found != version {
-                tx.pragma_update(None, "user_version", version)?;
-            }
-            tx.commit()?;
-        }
+        ensure_schema(&mut db, version, found)?;
 
         let sdk = Self {
             memory,
@@ -422,8 +490,8 @@ impl Psynive {
         seed.validate()?;
         let tx = self.db.unchecked_transaction()?;
         let inserted = tx.execute(
-            "INSERT INTO persona(id, seed_json) VALUES (1, ?) ON CONFLICT(id) DO NOTHING",
-            [serde_json::to_string(seed)?],
+            "INSERT INTO persona(id, seed_json, generation_id) VALUES (1, ?, ?) ON CONFLICT(id) DO NOTHING",
+            [serde_json::to_string(seed)?, Uuid::new_v4().to_string()],
         )?;
         if inserted == 0 {
             if self.seed()? != *seed {

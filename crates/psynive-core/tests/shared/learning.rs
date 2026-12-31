@@ -1083,3 +1083,120 @@ fn consolidation_usage_survives_reopening_and_retry_without_a_second_charge() {
             .unwrap()
     );
 }
+
+#[test]
+fn detached_value_stays_detached_through_final_piece() {
+    for reset in [false, true] {
+        let dir = tempdir().unwrap();
+        let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+        let sdk = SharedPersona::open(dir.path(), core).unwrap();
+        sdk.import_seed(&Seed {
+            values: vec![SeedValue {
+                id: "care".into(),
+                statement: "Care for people.".into(),
+                rigidity: Rigidity::Preference,
+                priority: 0.5,
+            }],
+            ..seed()
+        })
+        .unwrap();
+        save(&sdk, "chat", 1, &"x".repeat(4300), "ok");
+        let link = r#"{"beliefs":[],"links":[],"archive":[],"values":[{"value":"v1","message":"m1","stance":"support"}]}"#;
+        let lease = acquire(&sdk, required(&sdk));
+        let trace_id = lease.material().targets()[0];
+        assert!(matches!(
+            commit(&sdk, lease, link),
+            ReflectionResult::Applied { .. }
+        ));
+        let change = if reset {
+            AdminChange::ResetValue {
+                value_id: "care".into(),
+            }
+        } else {
+            AdminChange::RemoveValueEvidence {
+                value_id: "care".into(),
+                trace_id,
+            }
+        };
+        let c = &Cancel::new();
+        let (_, version) = sdk.preview_admin_change_checked(&change, c).unwrap();
+        assert!(matches!(
+            sdk.apply_admin_change_checked(&change, version, c).unwrap(),
+            AdminOutcome::Accepted { .. }
+        ));
+        let count = || {
+            sdk.0
+                .db
+                .query_row("SELECT count(*) FROM removed_piece_value", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 1);
+        assert_eq!(
+            commit(&sdk, acquire(&sdk, u32::MAX), link),
+            ReflectionResult::NoProposal
+        );
+        assert!(sdk.0.list_value_traces("care").unwrap().unwrap().is_empty());
+        assert_eq!(count(), 0);
+    }
+}
+
+#[test]
+fn detached_belief_evidence_stays_detached_through_final_piece() {
+    for (stance, forget) in [("support", false), ("counter", false), ("support", true)] {
+        let (_dir, _core, sdk) = setup();
+        let pair = save(&sdk, "chat", 1, &"x".repeat(4300), "ok");
+        let link = json!({"beliefs":[],"links":[{"belief":"b1","message":"m1","stance":stance}],"archive":[],"values":[]}).to_string();
+        let lease = acquire(&sdk, required(&sdk));
+        let trace_id = lease.material().targets()[0];
+        assert!(matches!(
+            commit(&sdk, lease, &link),
+            ReflectionResult::Applied { .. }
+        ));
+        let belief_id = BeliefId(1);
+        let change = if stance == "support" {
+            AdminChange::RemoveSupport {
+                belief_id,
+                trace_id,
+            }
+        } else {
+            AdminChange::RemoveCounter {
+                belief_id,
+                trace_id,
+            }
+        };
+        let c = &Cancel::new();
+        let (_, version) = sdk.preview_admin_change_checked(&change, c).unwrap();
+        assert!(matches!(
+            sdk.apply_admin_change_checked(&change, version, c).unwrap(),
+            AdminOutcome::Accepted { .. }
+        ));
+        if forget {
+            let preview = sdk.forget_preview("alice", &[pair.0], c).unwrap();
+            sdk.forget_execute_checked("alice", &[pair.0], &preview.check, c)
+                .unwrap();
+        } else {
+            let lease = acquire(&sdk, u32::MAX);
+            let opposite = if stance == "support" {
+                "counter"
+            } else {
+                "support"
+            };
+            let proposal = lease
+                .material()
+                .proposal(&link.replace(stance, opposite))
+                .unwrap();
+            assert!(proposal.operations.is_empty());
+            assert_eq!(commit(&sdk, lease, &link), ReflectionResult::NoProposal);
+        }
+        assert!(
+            !sdk.0
+                .db
+                .prepare("SELECT 1 FROM belief_trace UNION ALL SELECT 1 FROM removed_piece_belief")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+}

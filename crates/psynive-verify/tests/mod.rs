@@ -47,6 +47,7 @@ fn options(dir: &Path, files: &[&str]) -> Options {
             .map(str::to_owned),
     )
     .unwrap();
+    options.answer.id = "actual-model".into();
     options.out = dir.to_owned();
     options.scripts = files.iter().map(|f| Path::new("scripts").join(f)).collect();
     options
@@ -92,6 +93,7 @@ impl Fake {
                         let text = t.to_string();
                         Call {
                             model: Some("actual-model".into()),
+                            termination: None,
                             result: Ok(ReflectionReply {
                                 text,
                                 stop_reason: None,
@@ -199,7 +201,8 @@ fn reads_seed_and_runs_all_ten_scripts_offline() {
         fn send(&self, _: &Model, _: &str, _: &[Value], schema: Option<&str>) -> Call {
             let text = if schema.is_some() { EMPTY } else { "返事" };
             Call {
-                model: Some("fake".into()),
+                model: Some("actual-model".into()),
+                termination: None,
                 result: Ok(ReflectionReply {
                     text: text.into(),
                     usage: TokenUsage::default(),
@@ -558,6 +561,7 @@ fn repeated_answers_share_inputs_and_report_failures_without_stopping() {
         .map(str::to_owned),
     )
     .unwrap();
+    opts.answer.id = "actual-model".into();
     opts.out = dir.path().to_owned();
     opts.scripts = vec![with_later_sessions(dir.path(), FILES[4])];
     let fake = Fake::new(&[
@@ -574,7 +578,6 @@ fn repeated_answers_share_inputs_and_report_failures_without_stopping() {
         "六",
     ]);
     fake.replies.borrow_mut()[6] = Call::failed(psynive_core::ApiErrorKind::Timeout);
-    fake.replies.borrow_mut()[7].model = Some("fallback".into());
     run(&opts, &fake, &Credentials::default()).unwrap();
     assert_eq!(fake.inputs.borrow().len(), 5);
     let systems = fake.systems.borrow();
@@ -599,7 +602,7 @@ fn repeated_answers_share_inputs_and_report_failures_without_stopping() {
         inputs[0]["answers"],
         json!([
             {"index": 1, "model": "actual-model", "text": "短い|行\n続き"},
-            {"index": 3, "model": "fallback", "text": "三"}
+            {"index": 3, "model": "actual-model", "text": "三"}
         ])
     );
     assert_eq!(inputs[1]["answers"].as_array().unwrap().len(), 3);
@@ -607,7 +610,7 @@ fn repeated_answers_share_inputs_and_report_failures_without_stopping() {
     assert_eq!(report.matches("### system").count(), 2);
     assert_eq!(report.matches("### Reply (attempt ").count(), 6);
     assert!(report.contains("| Responses | 6 | 75 (5/6, rest unknown)"));
-    assert!(report.contains("actual-model, unknown, fallback"));
+    assert!(report.contains("actual-model, unknown"));
     assert!(report.contains("短い|行\n続き"));
     assert!(summary.contains("| Script | Input | Attempt | Characters | First line |"));
     for doc in [report, summary] {
@@ -858,6 +861,7 @@ fn judge_first_pairs_each_answer_with_its_own_judgment() {
         .map(str::to_owned),
     )
     .unwrap();
+    opts.answer.id = "actual-model".into();
     opts.out = dir.path().to_owned();
     opts.scripts = vec![with_later_sessions(dir.path(), FILES[4])];
     let fake = Fake::new(&[

@@ -1,4 +1,4 @@
-use crate::{BeliefId, Psynive, Result, TraceId, forget::delete_beliefs, history::version};
+use crate::{BeliefId, Psynive, Result, Stance, TraceId, forget::delete_beliefs, history::version};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,37 @@ pub enum AdminChange {
         /// Identifier from the original seed.
         value_id: String,
     },
+}
+
+/// Confirmation for an administrative operation across database opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdminVersion {
+    generation_id: uuid::Uuid,
+    state_version: u64,
+}
+
+impl AdminVersion {
+    pub(crate) fn check(self, db: &rusqlite::Connection) -> Result<()> {
+        crate::check_generation(db, self.generation_id)
+    }
+}
+
+impl std::fmt::Display for AdminVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}", self.state_version, self.generation_id)
+    }
+}
+
+impl std::str::FromStr for AdminVersion {
+    type Err = crate::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        let invalid = || crate::Error::Invalid("admin version");
+        let (version, generation) = value.split_once('@').ok_or_else(invalid)?;
+        Ok(Self {
+            generation_id: generation.parse().map_err(|_| invalid())?,
+            state_version: version.parse().map_err(|_| invalid())?,
+        })
+    }
 }
 
 /// Reason a requested correction cannot be applied to the current state.
@@ -124,42 +155,93 @@ pub struct AdminEvent {
     pub impact: AdminImpact,
 }
 
+fn remove_evidence(
+    shared: bool,
+    tx: &Transaction<'_>,
+    belief: BeliefId,
+    trace: TraceId,
+    stance: Stance,
+) -> Result<()> {
+    if shared {
+        tx.execute(
+            "INSERT INTO removed_piece_belief(trace_id, belief_id)
+             SELECT t.trace_id, ?1 FROM experience_trace t
+             JOIN shared_turn s ON s.utterance_id = t.input_id
+             WHERE t.trace_id = ?2 AND t.reviewed_at IS NULL
+               AND s.read_bytes > 0 AND s.text_state = 'present'",
+            params![belief.0, trace.0],
+        )?;
+    }
+    let deleted = tx.execute(
+        "DELETE FROM belief_trace
+         WHERE belief_id = ? AND trace_id = ? AND stance = ? AND origin = 0",
+        params![belief.0, trace.0, stance.as_str()],
+    )?;
+    debug_assert_eq!(deleted, 1);
+    Ok(())
+}
+
 impl Psynive {
     /// Computes the effect at one snapshot without reserving the records.
     ///
     /// # Errors
     /// Fails if the current version, targets or dependencies cannot be read.
     pub fn preview_admin_change(&self, change: &AdminChange) -> Result<AdminOutcome> {
-        let tx = self.db.unchecked_transaction()?;
-        let outcome = self.admin_plan(change, self.state_version()?)?;
-        tx.commit()?;
-        Ok(outcome)
+        self.preview_admin_change_checked(change)
+            .map(|(outcome, _)| outcome)
     }
 
-    /// Applies a host-selected change only at the version returned by the preview.
+    /// Returns the plan and its generation-bound confirmation in one snapshot.
     ///
     /// # Errors
-    /// Fails if the correction or audit entry cannot be persisted or the state cannot be read.
-    /// Version conflicts are returned as rejections.
+    /// Fails if the generation, version or plan cannot be read.
+    pub fn preview_admin_change_checked(
+        &self,
+        change: &AdminChange,
+    ) -> Result<(AdminOutcome, AdminVersion)> {
+        let tx = self.db.unchecked_transaction()?;
+        let version = AdminVersion {
+            generation_id: crate::generation(&tx)?,
+            state_version: self.state_version()?,
+        };
+        let outcome = self.admin_plan(change, version.state_version)?;
+        tx.commit()?;
+        Ok((outcome, version))
+    }
+
+    /// Applies a correction on this open persona. Across opens use
+    /// [`Self::apply_admin_change_checked`] to detect resets and ID reuse.
+    ///
+    /// # Errors
+    /// Fails on an active learning lease or storage error.
     pub fn apply_admin_change(
         &self,
         change: &AdminChange,
         base_version: u64,
     ) -> Result<AdminOutcome> {
-        self.apply_admin_change_inner(change, base_version, false)
+        self.apply_admin_change_checked(
+            change,
+            AdminVersion {
+                generation_id: crate::generation(&self.db)?,
+                state_version: base_version,
+            },
+        )
     }
 
-    pub(crate) fn apply_admin_change_inner(
+    /// Applies only to the generation and version returned by the checked preview.
+    ///
+    /// # Errors
+    /// Fails for another generation, an active learning lease or a storage error.
+    pub fn apply_admin_change_checked(
         &self,
         change: &AdminChange,
-        base_version: u64,
-        check_lease: bool,
+        confirmation: AdminVersion,
     ) -> Result<AdminOutcome> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        if check_lease {
-            // Reclaim expired leases only if the correction commits.
-            self.ensure_unleased()?;
-        }
+        confirmation.check(&tx)?;
+        let base_version = confirmation.state_version;
+        // Reclaim expired leases only if the correction commits.
+        self.ensure_unleased()?;
         let actual = self.state_version()?;
         if actual != base_version {
             return Ok(AdminOutcome::Rejected(AdminRejection::StaleVersion {
@@ -182,23 +264,13 @@ impl Psynive {
                 belief_id,
                 trace_id,
             } => {
-                let deleted = tx.execute(
-                    "DELETE FROM belief_trace
-                     WHERE belief_id = ? AND trace_id = ? AND stance = 'support' AND origin = 0",
-                    params![belief_id.0, trace_id.0],
-                )?;
-                debug_assert_eq!(deleted, 1);
+                remove_evidence(self.shared, &tx, *belief_id, *trace_id, Stance::Support)?;
             }
             AdminChange::RemoveCounter {
                 belief_id,
                 trace_id,
             } => {
-                let deleted = tx.execute(
-                    "DELETE FROM belief_trace
-                     WHERE belief_id = ? AND trace_id = ? AND stance = 'counter' AND origin = 0",
-                    params![belief_id.0, trace_id.0],
-                )?;
-                debug_assert_eq!(deleted, 1);
+                remove_evidence(self.shared, &tx, *belief_id, *trace_id, Stance::Counter)?;
             }
             AdminChange::RemoveReplacement { belief_id } => {
                 tx.execute(
@@ -219,15 +291,9 @@ impl Psynive {
                 )?;
             }
             AdminChange::RemoveValueEvidence { value_id, trace_id } => {
-                let deleted = tx.execute(
-                    "DELETE FROM value_trace WHERE value_id = ? AND trace_id = ?",
-                    params![value_id, trace_id.0],
-                )?;
-                debug_assert_eq!(deleted, 1);
+                self.detach_value(&tx, value_id, Some(*trace_id))?
             }
-            AdminChange::ResetValue { value_id } => {
-                tx.execute("DELETE FROM value_trace WHERE value_id = ?", [value_id])?;
-            }
+            AdminChange::ResetValue { value_id } => self.detach_value(&tx, value_id, None)?,
         }
         let raw_version = self.advance_version()?;
         let state_version = version(raw_version)?;
@@ -241,6 +307,56 @@ impl Psynive {
         Ok(AdminOutcome::Accepted {
             state_version,
             impact,
+        })
+    }
+
+    fn detach_value(
+        &self,
+        tx: &Transaction<'_>,
+        value: &str,
+        trace: Option<TraceId>,
+    ) -> Result<()> {
+        let id = trace.map(|t| t.0);
+        if self.shared {
+            tx.execute(
+                "INSERT INTO removed_piece_value(trace_id, value_id)
+                SELECT v.trace_id, v.value_id FROM value_trace v
+                JOIN experience_trace t USING(trace_id)
+                JOIN shared_turn s ON s.utterance_id = t.input_id
+                WHERE v.value_id = ?1 AND (?2 IS NULL OR v.trace_id = ?2)
+                  AND t.reviewed_at IS NULL AND s.read_bytes > 0 AND s.text_state = 'present'",
+                params![value, id],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM value_trace WHERE value_id = ?1 AND (?2 IS NULL OR trace_id = ?2)",
+            params![value, id],
+        )?;
+        Ok(())
+    }
+
+    fn check_evidence(
+        &self,
+        belief_id: BeliefId,
+        trace_id: TraceId,
+        stance: Stance,
+    ) -> Result<Option<AdminRejection>> {
+        use AdminRejection::*;
+        let origin = self
+            .db
+            .query_row(
+                "SELECT origin FROM belief_trace
+             WHERE belief_id = ? AND trace_id = ? AND stance = ?",
+                params![belief_id.0, trace_id.0, stance.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match (origin, stance) {
+            (None, Stance::Support) => Some(NoSupport),
+            (None, Stance::Counter) => Some(NoCounter),
+            (Some(true), Stance::Support) => Some(OriginSupport),
+            (Some(true), Stance::Counter) => Some(OriginCounter),
+            (Some(false), _) => None,
         })
     }
 
@@ -288,40 +404,20 @@ impl Psynive {
             AdminChange::RemoveSupport {
                 belief_id,
                 trace_id,
-            } => {
-                let origin = self
-                    .db
-                    .query_row(
-                        "SELECT origin FROM belief_trace
-                         WHERE belief_id = ? AND trace_id = ? AND stance = 'support'",
-                        params![belief_id.0, trace_id.0],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                match origin {
-                    None => return Ok(Rejected(NoSupport)),
-                    Some(true) => return Ok(Rejected(OriginSupport)),
-                    Some(false) => impact.links = 1,
-                }
             }
-            AdminChange::RemoveCounter {
+            | AdminChange::RemoveCounter {
                 belief_id,
                 trace_id,
             } => {
-                let origin = self
-                    .db
-                    .query_row(
-                        "SELECT origin FROM belief_trace
-                         WHERE belief_id = ? AND trace_id = ? AND stance = 'counter'",
-                        params![belief_id.0, trace_id.0],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                match origin {
-                    None => return Ok(Rejected(NoCounter)),
-                    Some(true) => return Ok(Rejected(OriginCounter)),
-                    Some(false) => impact.links = 1,
+                let stance = if matches!(change, AdminChange::RemoveSupport { .. }) {
+                    Stance::Support
+                } else {
+                    Stance::Counter
+                };
+                if let Some(reason) = self.check_evidence(*belief_id, *trace_id, stance)? {
+                    return Ok(Rejected(reason));
                 }
+                impact.links = 1;
             }
             AdminChange::RemoveReplacement { belief_id } => {
                 impact.replacements = self.db.query_row(

@@ -74,12 +74,40 @@ fn prompt(messages: &[Value]) -> Option<String> {
     cli::transcript("The following <messages> contains the conversation so far. Write only the assistant's reply to the last message in <messages>.\n\n<messages>\n".into(), messages)
 }
 
-fn parse(
-    stdout: &[u8],
+fn parse(stdout: &[u8], schema: Option<&str>, credentials: &Credentials) -> Call {
+    let value: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+    let mut models = value["model"]
+        .as_str()
+        .into_iter()
+        .chain(
+            value["modelUsage"]
+                .as_object()
+                .into_iter()
+                .flat_map(|usage| usage.keys().map(String::as_str)),
+        )
+        .filter(|id| !id.is_empty());
+    let model = models.next();
+    let mut result = reply(&value, schema, credentials);
+    if models.any(|id| Some(id) != model) {
+        result = result.and_then(|reply| {
+            Err(ApiError {
+                kind: ApiErrorKind::InvalidResponse,
+                usage: reply.usage,
+            })
+        });
+    }
+    Call::new(
+        model.map(str::to_owned),
+        result,
+        crate::runner::incomplete(&value),
+    )
+}
+
+fn reply(
+    value: &Value,
     schema: Option<&str>,
     credentials: &Credentials,
 ) -> Result<ReflectionReply, ApiError> {
-    let value: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
     let usage = anthropic::usage(&value["usage"]);
     let invalid = || ApiError {
         kind: ApiErrorKind::InvalidResponse,
@@ -106,7 +134,7 @@ fn parse(
     Ok(ReflectionReply {
         text,
         usage,
-        stop_reason: None,
+        stop_reason: crate::runner::incomplete(value).map(str::to_owned),
     })
 }
 
@@ -128,15 +156,15 @@ impl ClaudeCode<'_> {
         system: &str,
         input: &str,
         schema: Option<&str>,
-    ) -> Result<ReflectionReply, ApiError> {
+    ) -> Result<Call, ApiError> {
         let transport = |error| cli::transport_error(PROGRAM, error);
         let temp = TempDir::new("claude-code").map_err(transport)?;
         let mut command = self.command(&temp).map_err(transport)?;
         command.args(arguments(model, system, schema));
         let result = cli::execute(command, &temp.0, input, cli::TIMEOUT)
             .map_err(transport)
-            .and_then(|bytes| parse(&bytes, schema, self.credentials));
-        if result.is_err() {
+            .map(|bytes| parse(&bytes, schema, self.credentials));
+        if !matches!(&result,Ok(call) if call.result.is_ok()) {
             cli::print_stderr(PROGRAM, &temp.0, self.credentials);
         }
         // A failed login exits non-zero and explains itself only in the result on stdout.
@@ -168,10 +196,7 @@ impl Llm for ClaudeCode<'_> {
             None => Err(ApiError::new(ApiErrorKind::InvalidResponse)),
             Some(input) => self.invoke(model, system, &input, schema),
         };
-        Call {
-            model: Some(model.id.clone()),
-            result,
-        }
+        result.unwrap_or_else(|error| Call::new(None, Err(error), None))
     }
 }
 

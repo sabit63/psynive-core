@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 #[derive(Deserialize)]
 #[serde(remote = "Self")]
+#[serde(deny_unknown_fields)]
 pub struct Script {
     pub name: String,
     pub about: String,
@@ -15,6 +16,7 @@ pub struct Script {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Judge {
     pub id: String,
     pub question: String,
@@ -22,6 +24,7 @@ pub struct Judge {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JudgeOption {
     pub mark: String,
     pub text: String,
@@ -84,6 +87,7 @@ fn validate_choices<'a>(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Forget {
     pub session: String,
     pub turn: usize,
@@ -142,6 +146,7 @@ fn direction_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<S
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Session {
     #[serde(default)]
     pub learning_direction: Option<DirectionAction>,
@@ -153,6 +158,7 @@ pub struct Session {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Turn {
     pub partner: Partner,
     pub persona: Persona,
@@ -161,6 +167,7 @@ pub struct Turn {
 #[derive(Deserialize)]
 #[serde(
     untagged,
+    deny_unknown_fields,
     expecting = "partner must be a string or a branch with after, question, and options. after requires session and a positive integer turn. Each option requires mark, text, and partner."
 )]
 pub enum Partner {
@@ -173,12 +180,14 @@ pub enum Partner {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct After {
     pub session: String,
     pub turn: usize,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BranchOption {
     pub mark: String,
     pub text: String,
@@ -266,6 +275,7 @@ impl Script {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Probe {
     #[serde(default)]
     pub learning_direction: Option<DirectionAction>,

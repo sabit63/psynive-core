@@ -144,6 +144,7 @@ psynive-ops inspect context --persona <人格の ID> [--home <家>] --partner <i
 | Seed（変わりうる初期の考えの文を含む） | 写す |
 | 共通の背景 | 実行した時点で残っているものを、文と時刻のまま写す。時刻のない背景は、時刻のないまま写す |
 | 相手ごとの背景 | 写さない |
+| 学びの方針の上書き・無効化と改訂履歴 | 引き継がない。Seed の `learning_direction` から始める |
 | 会話、覚え書き、痕跡、学んだ考え、証拠、価値観の変化、履歴、モデル呼出し記録 | 写さない |
 | Vector、知識グラフ | 写さない。モデルを設定すれば、写した背景から作り直せる |
 | `models.json` | 写さない。要るなら `--models` で渡す |
@@ -152,7 +153,7 @@ psynive-ops inspect context --persona <人格の ID> [--home <家>] --partner <i
 - Seed の `voice`、入力のバイト数、`--models` の検査はファイルから作るときと同じである（2.1.2、2.1.3）。
 - 元の人格がない、Seed や `memory.db` が欠けている、使用中であるなどの理由で開けないときや、Seed や共通の背景を読めないときは、新しい人格を作らずに失敗する。使用中なら時間をおいて再実行するよう案内する。元の人格全体の整合性は調べない。
 - 元の人格の Seed、背景、経験、設定は変えない。開くときに、SDK が DB の復旧やスキーマの補完を書き込むことはある。
-- 成功時は 2.1.3 の件数と入力のバイト数に加え、元の人格の相手ごとの背景とモデル設定を写していないことを示す。相手ごとの背景の取り込みは 0 件で、元に何件あるかは調べない。
+- 成功時は 2.1.3 の件数と入力のバイト数に加え、元の人格の相手ごとの背景、モデル設定、学びの方針の上書きを写していないことを示す。相手ごとの背景の取り込みは 0 件で、元に何件あるかは調べない。
 - 作ったあとの確かめ（2.1.4）は、ファイルから作ったときと同じである。新しい人格では、元と同じ相手の ID を使える。
 
 **限界。** 写すのは、作者が共通として登録した資料である。作者が会話をもとに書いた文が Seed や共通の背景にあれば、それも写る。由来の記録がないため、見分けられない（[運用の設計判断](decisions.md)の 2）。
@@ -248,12 +249,13 @@ psynive-ops admin preview --persona <人格の ID> [--home <家>] <操作>
 適用時は下見で得た版を指定する。
 
 ```
-psynive-ops admin apply --persona <人格の ID> [--home <家>] --version <N> <操作>
+psynive-ops admin apply --persona <人格の ID> [--home <家>] --version <N@UUID> <操作>
 ```
 
 <操作> は、`delete-belief <belief_id>`、`remove-support <belief_id> <trace_id>`、`remove-counter <belief_id> <trace_id>`、`remove-replacement <belief_id>`、`remove-exception <belief_id>`、`remove-value-evidence <value_id> <trace_id>`、`reset-value <value_id>` のどれかである。
 
-- `belief_id` と `trace_id` は正の 64 ビット符号付き整数、`--version` は 0 を含む 64 ビット符号なし整数である。
+- `belief_id` と `trace_id` は正の 64 ビット符号付き整数である。
+- `admin apply` の `--version` には、下見時の人格の `state_version`（0 以上の 64 ビット符号なし整数）と `generation_id` を `@` で結んだ値を指定する。数値だけの古い下見は取り直す。リセット・同じ ID の再作成後は版が同じでも失敗する。有効な内省・まとめのリースがある間も適用できない。
 - `ls` は、価値観と、共通の考えと、指定した相手の考えを読む。考えには、固定の Seed か、変わりうる初期の考えか、それ以外かを示す。考えごとに、指定した相手の痕跡を発言順に並べ、痕跡の ID、支持か反証か、生成元かどうか、会話の ID、本文の抜粋を示す。ほかの相手の結びつきは件数だけを示す。まとめには、元の考えの ID も示す。例外の経験則には、元の経験則の ID を示す。
 - 価値観にも、指定した相手の痕跡を発言順に並べ、痕跡の ID、支持か反証か、会話の ID、本文の抜粋を示す。ほかの相手の結びつきは件数だけを示す。
 - `admin ls` と `inspect traces` の抜粋は先頭 80 字までで、続きがあれば `…` を付ける。
@@ -276,14 +278,30 @@ psynive-ops admin preview --persona aoi reset-value respect_autonomy
 以下は実際に状態を変更する例である。対象の ID と版は、その操作の直前に `preview` で確認する。
 
 ```sh
-psynive-ops admin apply --persona aoi --version 35 delete-belief 12
+psynive-ops admin apply --persona aoi --version 35@e845578f-0157-422f-8e1d-1bbb14306d82 delete-belief 12
 ```
 
 支持を 1 件だけ取り消す場合も、その操作の下見で表示された版を使う。
 
 ```sh
-psynive-ops admin apply --persona aoi --version 36 remove-support 18 42
+psynive-ops admin apply --persona aoi --version 36@e845578f-0157-422f-8e1d-1bbb14306d82 remove-support 18 42
 ```
+
+#### 学びの方針
+
+```sh
+psynive-ops admin direction show --persona aoi
+psynive-ops admin direction set --persona aoi "選択の理由を確かめる" --version 35
+psynive-ops admin direction set --persona aoi --file direction.txt
+psynive-ops admin direction clear --persona aoi
+psynive-ops admin direction reset --persona aoi
+```
+
+- `show` は人格の `state_version` と、実効の方針の文、出所、改訂番号 `revision`、更新時刻を JSON で返す。`inspect state` でも確認できる。
+- `set` は引数の文または `--file` で指定した UTF-8 ファイルを使う。ファイルの末尾の改行（LF または CRLF）を 1 つだけ除き、ほかの改行や空白は保つ。NUL、空白だけの文、2,000 Unicode スカラ値を超える文は拒む。
+- `clear` は Seed の指定も含めて方針を無効にし、`reset` は Seed の指定に戻す。どちらもこれまでの経験は残す。
+- 変更時の任意の `--version <N>` は `show` が返す数値の `state_version` を照合する。`revision` は方針だけの改訂番号である。省略すると実行時の版を使う。人格を作り直したら `show` で再確認する。内省・まとめのリースが有効なら更新できない。選択と文が同じなら両方の番号を保ち、変わればどちらも 1 進める。
+- 変更は以後の応答と通常のまとめに反映する。`inspect history` には操作と改訂番号を記し、文は残さない。
 
 ### 2.4 内省の運用
 
@@ -322,7 +340,7 @@ psynive-ops inspect traces --persona <人格の ID> [--home <家>] --partner <id
 
 - `calls` は、内省とまとめる手順でモデルを呼んだ回を 1 回 1 行で示し、最後に処理とモデルごとの合計を出す（`list_model_calls`）。確認の行には `probe_of`（初回の呼出し ID）と `original_status` が付く。確認の `rejected` は返答を受け取って捨てたことを表す。`clear` 後も呼出しは残る。表示するのは適用結果の `outcome` で、`persona.db` に記録した API 障害の分類 `failure_reason` は表示しない。各回と合計の `model_id` は、`admin ls` と同じく制御文字などをエスケープして 1 行で示す。`vector` と `knowledge` の呼出しは `persona.db` には記録せず、`inspect calls` と `--max-calls-24h` の対象外である。`knowledge` の生成・確認の呼出しは `memory.db` 側に記録する。
 - 使用量の分からない欄は `?` と出す。合計は分かる値を足し、一部の回に値がなければ `+?` を付ける。
-- `history` は、提案の適用、忘却、まとめる手順、人の手での取り消しを、版の順に示す（`list_evolution_events`、`list_consolidation_events`、`list_admin_events`）。考えと痕跡は ID で示す。いまある考えの文と証拠の原文は、`admin ls` で読む。
+- `history` は、提案の適用、忘却、まとめる手順、人の手での取り消し、方針の変更を、版の順に示す（`list_evolution_events`、`list_consolidation_events`、`list_admin_events`、`list_learning_direction_events`）。考えと痕跡は ID で示す。いまある考えの文と証拠の原文は、`admin ls` で読む。
 - `traces` は、指定した相手の痕跡を、発言時刻、同時刻なら痕跡の ID の順に、1 件 1 行で示す（`list_traces`）。行には、会話の ID、内省した時刻（まだなら `no`）、いま結ばれている考えの ID と支持か反証か、発言の抜粋を出す。考えに結ばれていない痕跡も出る。
 - `traces` が示すのは、考えへの結びつきだけである。価値観への結びつきは `admin ls` で読む。内省したのに考えへの結びつきがない痕跡には、内省が結ばなかったものと、あとで人の取り消しや忘却で結びつきが外れたものがある。忘れた発言の痕跡は出ない。
 - `calls` と `history` は、記録を全部出す。相手や期間では絞らない。
@@ -337,7 +355,7 @@ psynive-ops finish-forgetting --persona <人格の ID> [--home <家>]
 - 忘却は、人格の側を確定してから原文を消す。その間で止まると、原文が記憶の側に残る。このコマンドは、すべての相手について、未処理の控えに対応する原文を消し、消した件数を出す（`finish_all_forgetting`）。残りがなければ 0 である。
 - 相手は指定しない。覚え書きしかない相手にも届く。
 - 残った原文は、止まった時点から、応答の材料、内省、記憶を引く入口のどれにも読まれない（[Core の仕様](../core/spec.md)の 5.10）。このコマンドは、原文を消し、人格側の忘却の控えに後片付け済みの印を付ける。
-- 版は進まず、操作の記録も残さない。何度回しても、同じ状態になる。
+- 版は進まず、操作の記録も残さない。記憶側の削除で失敗した場合や、後片付け中に中断した場合も `finish-forgetting` を再実行できる。処理済みの原文は重ねて数えない。
 - `learn vector` でも、埋め込みの前に指定した相手の忘却の後片付けをする。
 - `persona.db` のないフォルダは、開かない。
 
@@ -370,7 +388,7 @@ psynive-ops reset --persona <人格の ID> [--home <家>] [--dry-run] [--confirm
 ```
 
 - `delete` は、`<home>/personas/<id>/` の人格データを丸ごと消す（`Persona::delete`）。消したあとは、同じ ID で `create` し直せる。`persona.db` や `memory.db` が欠けた・壊れた不完全なフォルダも消せる。
-- `reset` は、会話・覚え書き・痕跡・学んだ考え・価値観の証拠・履歴・モデル呼出し記録・リース・Vector・知識グラフをすべて消し、`state_version = 0` の初期状態に戻す（`Persona::reset`）。`Seed`、`models.json`（あれば）、既定では背景（共通・相手ごと）を残す。`--drop-backgrounds` を付けると背景も消す。
+- `reset` は、会話・覚え書き・痕跡・学んだ考え・価値観の証拠・履歴・モデル呼出し記録・リース・Vector・知識グラフをすべて消し、`state_version = 0` の初期状態に戻す（`Persona::reset`）。`Seed`、`models.json`（あれば）、既定では背景（共通・相手ごと）を残す。`--drop-backgrounds` を付けると背景も消す。世代の UUID を新しくし、学びの方針の上書きや無効化は引き継がない。下見にもその旨を示す。
 - **共有 DB の保護。** `persona.db` の `user_version` が共有用の `0x5053xxxx` なら、[reject_shared](../../crates/psynive-core/src/folder/manage.rs) が下見と実行の両方で `Error::UnsupportedSchema` を返す。`--force` でも削除・リセットできない。ホスト側の原文だけを残し、Scope の対応や忘却の控えを失うのを防ぐ。
 - **下見と確認。**
   - `--dry-run` は、対象（人格 ID、パス、Seed 名または異常理由、シンボリックリンクか、有効なリースを読めた場合は種別と期限、`reset` で残す・消すもの）を読み取り専用で下見表示し、何も変更しない（`Persona::preview`）。
@@ -388,6 +406,13 @@ psynive-ops delete --persona aoi-trial-1 --dry-run
 psynive-ops reset --persona aoi --dry-run
 psynive-ops reset --persona aoi --drop-backgrounds --dry-run
 ```
+
+**リセットの中断から復旧する。** `<home>/personas/.resetting-<id>-<uuid>` があり、リセット進行中と表示されたら、完了を待って再試行する。ロック取得後も本体がない場合は退避先を示して停止する。本体があれば利用を続けられる。残った退避先は自動では削除しない。
+
+1. 対象を使う全プロセスを停止し、退避先と、存在すれば `<home>/personas/<id>` を別々にバックアップする。DB の付随ファイルを含めフォルダ単位で扱う。
+2. 元のパスが空いていて、退避先が完全な旧人格と確認できた場合に限り、退避フォルダを元の名前 `<id>` に戻す。複数の候補がある場合や欠損がある場合は、確認済みのバックアップから復元する。
+3. すでに `<id>` があれば上書きしない。公開済みの新しい人格を使う場合は、退避先を `personas` の外へ移して保管する。旧人格を選ぶ場合も先に新しい人格を別に保管する。両方の DB を混ぜない。
+4. `inspect state` と `background ls` で Seed・版・背景を確認し、必要なら再度 `reset --dry-run` から始める。
 
 下見で対象と残すデータを確認し、必要な操作だけを実行する。次の例は人格を削除する。
 

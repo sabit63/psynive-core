@@ -43,7 +43,7 @@ fn from_shared_input_to_blind_sheet_and_tally() {
             "5",
             "--no-fallbacks",
             "--model",
-            "answer-model",
+            "actual-model",
             "--effort",
             "low",
             "--reflection-model",
@@ -90,7 +90,7 @@ fn from_shared_input_to_blind_sheet_and_tally() {
             "provider":"anthropic",
             "script_hash": measure::fingerprint(&fs::read(&opts.scripts[0]).unwrap()),
             "seed_hash": measure::fingerprint(&fs::read(&opts.seed).unwrap()),
-            "answer_model": "answer-model", "answer_effort": "low",
+            "answer_model": "actual-model", "answer_effort": "low",
             "reflection_model": "reflection-model", "reflection_effort": "high",
             "answers": 5, "no_fallbacks": true
         })
@@ -150,6 +150,7 @@ fn from_shared_input_to_blind_sheet_and_tally() {
     let key = read_json(&path);
     assert_eq!(key["judge"], script["judge"][0]);
     assert_eq!(key["runs"][0]["settings"], record["settings"]);
+    assert_eq!(key["runs"][0]["actual_model"], "actual-model");
     assert_eq!(key["runs"][0]["inputs"][0]["success"], 5);
     assert_eq!(key["numbers"].as_array().unwrap().len(), 5);
     assert!(!key.to_string().contains("末尾"));
@@ -192,7 +193,7 @@ fn input(conditions: &[(&str, bool)], texts: &[&str]) -> Value {
         .enumerate()
         .map(|(i, text)| {
             json!({
-                "index": i + 1, "model": "actual", "text": text
+                "index": i + 1, "model": "answer", "text": text
             })
         })
         .collect();
@@ -240,6 +241,11 @@ fn counts_each_success_once_across_labels_shared_partial_and_stopped_runs() {
         input(&[("sdk", true)], &["雨", "風"]),
         input(&[("none", true)], &["雪", "月"])
     ]);
+    for input in other["inputs"].as_array_mut().unwrap() {
+        for answer in input["answers"].as_array_mut().unwrap() {
+            answer["model"] = json!("another");
+        }
+    }
     let complete = record("1111111111111111");
     let mut partial = record("2222222222222222");
     partial["stopped"] = json!("応答失敗");
@@ -393,6 +399,16 @@ fn blind_rejects_duplicate_runs_mixed_settings_or_inconsistent_judges() {
     save(&runs, "one.json", &record("1111111111111111"));
     for (field, value, expected) in [
         ("/run_id", json!("1111111111111111"), "run_id"),
+        (
+            "/inputs/0/answers/0/model",
+            json!("fallback"),
+            "response model",
+        ),
+        (
+            "/inputs/0/answers/1/model",
+            json!("unknown"),
+            "response model",
+        ),
         ("/settings/seed_hash", json!("0123456789abcdee"), "settings"),
         ("/settings/no_fallbacks", json!(false), "settings"),
         ("/settings/reflection_effort", json!("low"), "settings"),
@@ -495,6 +511,8 @@ fn tally_checks_the_key_before_counting_and_reports_the_judgment_line() {
     .unwrap();
     let key = read_json(&path);
     for (field, value) in [
+        ("/runs/0/actual_model", json!("fallback")),
+        ("/runs/0/actual_model", Value::Null),
         ("/runs/0/inputs/0/success", json!(1)),
         ("/numbers/0/input", json!(5)),
         ("/numbers/0/index", json!(0)),
@@ -518,6 +536,7 @@ fn blind_and_tally_accept_judge_first_without_showing_judgment() {
     let root = dir.path();
     let mut opts = options(root, &FILES[1..2]);
     opts.judge_first = true;
+    opts.answer.id = "actual-model".into();
     let fake = Fake::new(&[EMPTY, EMPTY, "非公開の判断", "返事だけ"]);
     run(&opts, &fake, &Credentials::default()).unwrap();
     let out = root.join("sheets");
@@ -647,4 +666,74 @@ fn report_replaces_the_file_and_cleans_up_after_rename_failure() {
     fs::create_dir(&path).unwrap();
     assert!(write_report(&path, "new").is_err());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn cli_without_reported_model_is_unverified_through_blind_and_tally() {
+    for provider in [Provider::Codex, Provider::ClaudeCode] {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut opts = options(root, &FILES[1..2]);
+        opts.provider = provider;
+        opts.answers = 2;
+        let fake = Fake::new(&[EMPTY, EMPTY, "one", "two"]);
+        fake.replies.borrow_mut()[3].model = None;
+        run(&opts, &fake, &Credentials::default()).unwrap();
+        let record = read_json(root.join("style-lasting.json"));
+        let answer = &record["inputs"][0]["answers"][1];
+        assert_eq!(answer["model"], opts.answer.id);
+        assert_eq!(answer["model_unverified"], true);
+        let keys = root.join("keys");
+        let summary = blind(&root.join("sheets"), &keys, &[root]).unwrap();
+        let id = summary.split_whitespace().next().unwrap();
+        let path = keys.join(format!("{id}.json"));
+        let key = read_json(&path);
+        assert!(key["runs"][0]["actual_model"].is_null());
+        assert_eq!(key["runs"][0]["model_unverified"], true);
+        let marks = root.join("marks.txt");
+        fs::write(&marks, format!("id: {id}\n1 A\n2 B\n")).unwrap();
+        assert!(
+            tally(&path, &marks)
+                .unwrap()
+                .contains("Responses actually generated: 2.")
+        );
+    }
+}
+
+#[test]
+fn mismatched_model_stops_before_another_answer_or_judgment() {
+    for judge_first in [true, false] {
+        let dir = tempdir().unwrap();
+        let mut opts = options(dir.path(), &FILES[1..2]);
+        opts.provider = Provider::Codex;
+        opts.judge_first = judge_first;
+        opts.answers = 2;
+        let fake = Fake::new(&[EMPTY, EMPTY, "wrong model"]);
+        fake.replies.borrow_mut()[2].model = Some("fallback".into());
+        let error = run(&opts, &fake, &Credentials::default()).unwrap_err();
+        assert!(error.to_string().contains("mismatched response model"));
+        assert_eq!(fake.systems.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn old_key_requires_only_blind_key_regeneration() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let runs = root.join("runs");
+    let keys = root.join("keys");
+    save(&runs, "run.json", &record("0123456789abcdef"));
+    let summary = blind(&root.join("out"), &keys, &[&runs]).unwrap();
+    let id = summary.split_whitespace().next().unwrap();
+    let path = keys.join(format!("{id}.json"));
+    let mut key = read_json(&path);
+    key["runs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("actual_model");
+    save(&keys, &format!("{id}.json"), &key);
+    let marks = root.join("marks.txt");
+    fs::write(&marks, format!("id: {id}\n")).unwrap();
+    let error = tally(&path, &marks).unwrap_err().to_string();
+    assert!(error.contains("Regenerate only the blind key"), "{error}");
 }

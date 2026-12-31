@@ -23,14 +23,72 @@ pub struct Model {
 }
 
 pub struct Call {
+    pub termination: Option<&'static str>,
     pub model: Option<String>,
     pub result: std::result::Result<ReflectionReply, ApiError>,
 }
 
+// Only retain known reasons. Other provider output may include private text.
+pub fn incomplete(value: &Value) -> Option<&'static str> {
+    [
+        "max_tokens",
+        "length",
+        "content_filter",
+        "max_output_tokens",
+    ]
+    .into_iter()
+    .find(|reason| {
+        ["stop_reason", "finish_reason"]
+            .iter()
+            .any(|field| value[*field] == *reason)
+            || value["incomplete_details"]["reason"] == *reason
+    })
+}
+
 impl Call {
+    pub fn new(
+        model: Option<String>,
+        result: std::result::Result<ReflectionReply, ApiError>,
+        termination: Option<&'static str>,
+    ) -> Self {
+        Self {
+            model,
+            result,
+            termination,
+        }
+    }
+
+    // Learning passes the original reply and stop reason to Core.
+    pub fn checked(mut self) -> Self {
+        if let Some(reason) = self.termination {
+            eprintln!("Incomplete response ({reason})");
+            self.result = self.result.and_then(|reply| {
+                Err(ApiError {
+                    kind: ApiErrorKind::InvalidResponse,
+                    usage: reply.usage,
+                })
+            });
+        }
+        self
+    }
+
+    fn checked_answer(self, options: &Options) -> Result<Self> {
+        let call = self.checked();
+        if call.result.is_ok() {
+            measure::validate_model(options.provider, &options.answer.id, call.model.as_deref())?;
+        }
+        Ok(call)
+    }
+
+    pub fn failure(&self, error: &ApiError) -> String {
+        self.termination
+            .map_or_else(|| format!("{:?}", error.kind), str::to_owned)
+    }
+
     pub fn failed(kind: ApiErrorKind) -> Self {
         Self {
             model: None,
+            termination: None,
             result: Err(ApiError::new(kind)),
         }
     }
@@ -188,32 +246,36 @@ pub struct Attempt {
 impl Attempt {
     fn send(
         llm: &dyn Llm,
-        model: &Model,
+        options: &Options,
         system: &str,
         messages: &[Value],
         judge: Option<(&str, &[Value])>,
-    ) -> Self {
-        let Some((instructions, transcript)) = judge else {
-            return Self {
-                judgment: None,
-                call: llm.send(model, system, messages, None),
-            };
+    ) -> Result<Self> {
+        let send = |system: &str, messages: &[Value]| {
+            llm.send(&options.answer, system, messages, None)
+                .checked_answer(options)
         };
-        let call = llm.send(model, instructions, transcript, None);
+        let Some((instructions, transcript)) = judge else {
+            return Ok(Self {
+                judgment: None,
+                call: send(system, messages)?,
+            });
+        };
+        let call = send(instructions, transcript)?;
         let Ok(judgment) = call.result else {
-            return Self {
+            return Ok(Self {
                 judgment: None,
                 call,
-            };
+            });
         };
         let system = format!(
             "{system}\n\n# Your own judgment before replying\n{}",
             judgment.text
         );
-        Self {
+        Ok(Self {
             judgment: Some(judgment),
-            call: llm.send(model, &system, messages, None),
-        }
+            call: send(&system, messages)?,
+        })
     }
 }
 
@@ -507,12 +569,12 @@ pub fn play(
             .as_deref()
             .zip(transcript.as_ref().map(AsRef::as_ref));
         for n in 1..=options.answers {
-            let attempt = Attempt::send(llm, &options.answer, &input.system, &messages, judge);
+            let attempt = Attempt::send(llm, options, &input.system, &messages, judge)?;
             if let Err(error) = &attempt.call.result {
                 failures.push(format!(
-                    "Response failed ({}, attempt {n}, {:?})",
+                    "Response failed ({}, attempt {n}, {})",
                     input.label(),
-                    error.kind
+                    attempt.call.failure(error)
                 ));
             }
             input.attempts.push(attempt);
@@ -528,7 +590,7 @@ pub fn play(
 fn select_partner<'a>(
     partner: &'a Partner,
     llm: &dyn Llm,
-    model: &Model,
+    settings: &Options,
     run: &mut Run,
 ) -> Result<(&'a str, Option<RecordedBranch>)> {
     let (after, question, options) = match partner {
@@ -575,25 +637,25 @@ fn select_partner<'a>(
         "Both attempts returned an invalid response or a mark outside the options.".to_owned();
     for retried in [false, true] {
         let call = llm.send(
-            model,
+            &settings.answer,
             "Given the question, choose the one option that best fits the response and put its symbol in the `mark` field.",
             &messages,
             Some(&schema),
-        );
+        ).checked_answer(settings)?;
         let (raw, usage) = match &call.result {
             Ok(reply) => (Some(&reply.text), reply.usage),
             Err(error) => (None, error.usage),
         };
         run.branch_usage.push(usage);
         attempts.push(json!({
-            "model":call.model.as_deref().unwrap_or(&model.id), "reply":raw,
+            "model":call.model, "reply":raw,
             "usage":{"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens,
                 "cached_input_tokens":usage.cached_input_tokens,"reasoning_output_tokens":usage.reasoning_output_tokens}
         }));
         let reply = match call.result {
             Ok(reply) => reply,
             Err(error) => {
-                reason = format!("Request failed ({:?}).", error.kind);
+                reason = format!("Request failed ({}).", call.failure(&error));
                 break;
             }
         };
@@ -726,8 +788,8 @@ fn replay_session<'a>(
         cancel,
     } = *replay;
     for (i, turn) in session.turns.iter().enumerate() {
-        let (utterance, branch) = select_partner(&turn.partner, llm, &options.answer, run)
-            .map_err(|error| {
+        let (utterance, branch) =
+            select_partner(&turn.partner, llm, options, run).map_err(|error| {
                 format!(
                     "Branch scoring failed in {}, turn {}. {error}",
                     session.id,
@@ -780,12 +842,14 @@ fn replay_session<'a>(
                         memories: true,
                     },
                 );
-                let call = llm.send(
-                    &options.answer,
-                    &system,
-                    &prompt::messages(name, &context),
-                    None,
-                );
+                let call = llm
+                    .send(
+                        &options.answer,
+                        &system,
+                        &prompt::messages(name, &context),
+                        None,
+                    )
+                    .checked_answer(options)?;
                 let generation = Generation {
                     model: call.model,
                     system,

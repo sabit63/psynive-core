@@ -489,6 +489,7 @@ impl Psynive {
         generator: &dyn ReflectionGenerator,
         cancel: &Cancel,
     ) -> Result<Option<ConsolidationRun>> {
+        cancel.check()?;
         self.ensure_unleased()?;
         let Some(material) = Self::check_consolidation_step(
             self.prepare_consolidation(cancel)?,
@@ -517,7 +518,7 @@ impl Psynive {
     pub(crate) fn finish_consolidation(
         &self,
         material: &ConsolidationMaterial,
-        token: Option<&str>,
+        token: Option<&crate::LearningLeaseToken>,
         outcome: &LeaseOutcome,
         model_id: Option<&str>,
     ) -> Result<ConsolidationRun> {
@@ -565,7 +566,7 @@ impl Psynive {
                 &self.db,
                 crate::LlmUsageStage::Consolidation,
                 None,
-                model_id,
+                model_id.zip(token),
                 label,
             )?;
         }

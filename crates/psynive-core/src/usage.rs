@@ -88,8 +88,16 @@ pub(crate) struct CallMeasurement {
 
 impl CallMeasurement {
     pub(crate) fn start(provider: &str, model: &str) -> Self {
+        Self::with_id(provider, model, Uuid::new_v4())
+    }
+
+    pub(crate) fn manual(model: &str, id: Uuid) -> Self {
+        Self::with_id("unknown", model, id)
+    }
+
+    fn with_id(provider: &str, model: &str, id: Uuid) -> Self {
         Self {
-            id: Uuid::new_v4(),
+            id,
             provider_id: provider.into(),
             model_id: model.into(),
             started_at: i64::try_from(

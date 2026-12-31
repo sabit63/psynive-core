@@ -265,7 +265,10 @@ pub fn answer_rows(
                         first.replace('|', "｜").replace('\r', " "),
                     )
                 }
-                Err(error) => (format!("Response failed ({:?})", error.kind), String::new()),
+                Err(error) => (
+                    format!("Response failed ({})", call.failure(error)),
+                    String::new(),
+                ),
             };
             writeln!(out, "|{prefix} {label} | {} | {length} | {first} |", i + 1).unwrap();
         }
@@ -433,7 +436,7 @@ pub fn render(
                     reply.usage
                 }
                 Err(error) => {
-                    writeln!(out, "Response failed ({:?})", error.kind).unwrap();
+                    writeln!(out, "Response failed ({})", call.failure(error)).unwrap();
                     error.usage
                 }
             };

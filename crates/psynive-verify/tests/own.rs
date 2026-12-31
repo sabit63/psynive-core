@@ -81,6 +81,7 @@ fn generation_uses_state_earlier_conversations_and_previous_reply() {
     let tmp = tempdir().unwrap();
     let mut opts = parent(tmp.path());
     opts.keep_base = false;
+    opts.answer.id = "actual-model".into();
     let llm = learning_llm();
     run(
         &opts,
@@ -747,4 +748,26 @@ fn suppressing_merge_direction_preserves_the_saved_choice_and_audit() {
     assert_eq!(reset.statement.as_deref(), Some("Seed guidance"));
     assert_eq!((reset.state_version, reset.revision), (8, 2));
     assert!(fake.systems.borrow()[0].contains("Seed guidance"));
+}
+
+#[test]
+fn consolidation_receives_partial_replies_for_core_truncation_accounting() {
+    let tmp = tempdir().unwrap();
+    let mut opts = two_partners(tmp.path());
+    opts.consolidate = true;
+    let fake = two_partner_llm();
+    let mut partials = Fake::new(&["partial"; 3]).replies.into_inner();
+    for call in &mut partials {
+        call.termination = Some("max_tokens");
+        call.result.as_mut().unwrap().stop_reason = Some("max_tokens".into());
+    }
+    fake.replies.borrow_mut().extend(partials);
+    run(&opts, &fake, &Credentials::default()).unwrap();
+    let record = read_json(opts.out.join("learn.json"));
+    let steps = record["consolidations"].as_array().unwrap();
+    assert_eq!(steps.len(), 3);
+    for step in steps {
+        assert_eq!(step["reply"], "partial");
+        assert_eq!(step["result"], "failed");
+    }
 }

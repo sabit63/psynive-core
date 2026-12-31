@@ -112,6 +112,16 @@ fn third_billable_empty_response_marks_merge_considered() {
     }
 }
 
+fn reserve(sdk: &Psynive) -> ConsolidationLease {
+    let AcquireConsolidation::Acquired(lease) = sdk
+        .acquire_consolidation_lease(u32::MAX, Duration::ZERO, &Cancel::new())
+        .unwrap()
+    else {
+        panic!("no lease")
+    };
+    lease
+}
+
 #[test]
 fn nonbillable_or_unowned_empty_responses_leave_truncation_count_unchanged() {
     let (_dir, sdk) = setup();
@@ -119,10 +129,14 @@ fn nonbillable_or_unowned_empty_responses_leave_truncation_count_unchanged() {
     let prepare = || sdk.prepare_consolidation(&Cancel::new()).unwrap().unwrap();
     let material = prepare();
     let outcome = LeaseOutcome::Reply(truncated("length", NONE));
-    sdk.finish_consolidation(&material, None, &outcome, Some("test"))
+    sdk.commit_consolidation_lease(&reserve(&sdk), &outcome, "test")
         .unwrap();
     assert_eq!(truncations(&sdk), 1);
-    for (token, output_tokens) in [(None, None), (Some("lost"), Some(128_000))] {
+    for output_tokens in [None, Some(128_000)] {
+        let lease = reserve(&sdk);
+        if output_tokens.is_some() {
+            lease.token().abort(&sdk.db).unwrap();
+        }
         let usage = TokenUsage {
             output_tokens,
             ..USAGE
@@ -132,7 +146,7 @@ fn nonbillable_or_unowned_empty_responses_leave_truncation_count_unchanged() {
             usage,
         });
         let run = sdk
-            .finish_consolidation(&material, token, &outcome, Some("test"))
+            .commit_consolidation_lease(&lease, &outcome, "test")
             .unwrap();
         assert_eq!(run.result, Failed(ApiErrorKind::InvalidResponse));
         assert_eq!(run.usage, usage);
@@ -214,27 +228,35 @@ fn stale_or_unowned_truncations_are_rejected_without_counting() {
     let prepare = || sdk.prepare_consolidation(&Cancel::new()).unwrap().unwrap();
     let material = prepare();
     let outcome = LeaseOutcome::Reply(truncated("length", NONE));
-    let finish = |token| {
+    let lost = reserve(&sdk);
+    let stale = reserve(&sdk);
+    let finish = |lease: &ConsolidationLease| {
         let run = sdk
-            .finish_consolidation(&material, token, &outcome, Some("test"))
+            .commit_consolidation_lease(lease, &outcome, "test")
             .unwrap();
         assert_eq!(run.usage, USAGE);
         assert_eq!(truncations(&sdk), 0);
         run.result
     };
-    assert_eq!(finish(Some("lost")), Rejected(Rejection::LeaseLost));
+    assert_eq!(finish(&lost), Rejected(Rejection::LeaseLost));
     assert_eq!(prepare(), material);
     assert_eq!(
         sdk.apply_consolidation_reply(&material, NONE).unwrap(),
         NoProposal
     );
-    assert_eq!(finish(None), Rejected(Rejection::StaleMaterial));
-    apply(&sdk, &traces(&sdk, "bob"), vec![]);
+    assert_eq!(finish(&stale), Rejected(Rejection::StaleMaterial));
+    let (_dir, other) = setup();
+    pair(&other);
+    let old = reserve(&other);
+    apply(&other, &traces(&other, "bob"), vec![]);
     assert!(matches!(
-        finish(None),
+        other
+            .commit_consolidation_lease(&old, &outcome, "test")
+            .unwrap()
+            .result,
         Rejected(Rejection::StaleVersion { .. })
     ));
-    assert_eq!(finish(Some("lost")), Rejected(Rejection::LeaseLost));
+    assert_eq!(finish(&lost), Rejected(Rejection::LeaseLost));
 }
 
 #[test]
@@ -1542,4 +1564,36 @@ fn forgetting_a_withheld_merge_preserves_the_next_merge_and_its_direct_evidence(
     assert!(sdk.list_belief_traces(first).unwrap().is_none());
     assert_eq!(sdk.belief_sources(second).unwrap(), sources);
     assert_eq!(sdk.list_belief_traces(second).unwrap().unwrap(), evidence);
+}
+
+#[test]
+fn deletion_preserves_unrelated_truncations() {
+    let (_dir, sdk) = setup();
+    let [a, b] = pair(&sdk);
+    let c = &Cancel::new();
+    let note = sdk.record_note("alice", "note", 1, None, c).unwrap();
+    let a = a.0;
+    let b = b.0;
+    for (kind, key) in [
+        ("merge", format!("[[[{a},1]],[],[]]")),
+        ("merge", format!("[[[{b},{a}]],[],[{a}]]")),
+        ("recognition", format!("{a}:{b}")),
+        ("recognition", format!("{b}:999")),
+        ("exception", format!("[{b},\"bob\",[{a}]]")),
+        ("exception", format!("[{b},\"{a}\",[999]]")),
+    ] {
+        sdk.db
+            .execute(
+                "INSERT INTO consolidation_truncation VALUES (?,?,1)",
+                [kind, &key],
+            )
+            .unwrap();
+    }
+    for _ in 0..2 {
+        sdk.forget_execute("alice", &[note], c).unwrap();
+        assert_eq!(truncations(&sdk), 6);
+    }
+    let id = sdk.list_traces("alice").unwrap()[0].input_id;
+    sdk.forget_execute("alice", &[id], c).unwrap();
+    assert_eq!(truncations(&sdk), 3);
 }

@@ -65,7 +65,7 @@ fn recalled_alongside(links: &[Link], targets: &[TraceId]) -> std::result::Resul
 pub(super) fn parse_proposal(
     text: &str,
     targets: &[TraceId],
-    linked: &[(BeliefId, TraceId, Stance)],
+    linked: &[(BeliefId, TraceId, Option<Stance>)],
     linked_values: &[(String, TraceId)],
     handles: &Handles,
     base_version: u64,
@@ -125,7 +125,7 @@ pub(super) fn parse_proposal(
             .iter()
             .find(|(belief_id, trace_id, _)| *belief_id == id && *trace_id == link.trace_id)
         {
-            if targets.contains(&link.trace_id) && *saved_stance == link.stance {
+            if targets.contains(&link.trace_id) && *saved_stance == Some(link.stance) {
                 let index = *positions.entry(id).or_insert_with(|| {
                     groups.push((id, Vec::new(), Vec::new()));
                     groups.len() - 1

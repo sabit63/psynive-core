@@ -126,6 +126,28 @@ const REPLACEMENTS: &str = "belief_id IN (SELECT value FROM json_each(?1))
 const EXCEPTIONS: &str = "belief_id IN (SELECT value FROM json_each(?1))
                       OR rule_id IN (SELECT value FROM json_each(?1))";
 
+// All three deletion paths (forgetting, administrative deletion and expiry)
+// invalidate only keys referencing removed beliefs. Backing counts, value
+// units and partner IDs are not belief IDs, even if they look like one.
+fn invalidate_truncations(tx: &Transaction<'_>, beliefs: &str) -> Result<()> {
+    tx.execute(
+        "WITH removed(id) AS (SELECT value FROM json_each(?1))
+        DELETE FROM consolidation_truncation WHERE CASE kind
+          WHEN 'merge' THEN
+            EXISTS (SELECT 1 FROM json_each(material_key, '$[0]') WHERE json_extract(value, '$[0]') IN removed)
+            OR EXISTS (SELECT 1 FROM json_each(material_key, '$[1]') WHERE value IN removed)
+          WHEN 'exception' THEN
+            json_extract(material_key, '$[0]') IN removed
+            OR EXISTS (SELECT 1 FROM json_each(material_key, '$[2]') WHERE value IN removed)
+          WHEN 'recognition' THEN
+            CAST(substr(material_key, 1, instr(material_key, ':') - 1) AS INTEGER) IN removed
+            OR CAST(substr(material_key, instr(material_key, ':') + 1) AS INTEGER) IN removed
+        END",
+        [beliefs],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn delete_beliefs(
     tx: &Transaction<'_>,
     ids: &[BeliefId],
@@ -163,8 +185,9 @@ pub(crate) fn delete_beliefs(
         "DELETE FROM belief_read_input WHERE belief_id IN (SELECT value FROM json_each(?))",
         [&beliefs],
     )?;
-    // Exception material keys can retain partner IDs after their beliefs are gone.
-    tx.execute("DELETE FROM consolidation_truncation", [])?;
+    if !ids.is_empty() {
+        invalidate_truncations(tx, &beliefs)?;
+    }
     let beliefs = tx.execute(
         "DELETE FROM belief WHERE belief_id IN (SELECT value FROM json_each(?))",
         [beliefs],
@@ -252,6 +275,8 @@ impl Psynive {
     }
 
     /// Forgets only when the current plan equals the previewed one.
+    /// If memory cleanup fails after the persona commit, resume with
+    /// [`Self::finish_forgetting`]. The original check may no longer match.
     ///
     /// # Errors
     /// Returns [`Error::ForgetChanged`] if the plan differs. Invalid inputs, cancellation and

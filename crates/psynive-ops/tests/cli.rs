@@ -280,7 +280,7 @@ fn grouped_help_topics_and_version_are_stdout_only() {
     let topic = invoke(&["help", "models", "set"]);
     assert!(topic.contains("--dry-run") && topic.contains("--json"));
     assert_eq!(topic, invoke(&["models", "set", "--help"]));
-    assert!(invoke(&["admin", "apply", "-h"]).contains("--version <N>"));
+    assert!(invoke(&["admin", "apply", "-h"]).contains("--version <N@UUID>"));
     for flag in ["--version", "-V"] {
         assert_eq!(
             invoke(&[flag]),
@@ -598,7 +598,7 @@ fn learning_direction_commands_report_state_and_text_free_history() {
             .contains("Learning direction\n  Private\n    Line two")
     );
     let file = root.path().join("direction file");
-    std::fs::write(&file, text).unwrap();
+    std::fs::write(&file, format!("{text}\r\n")).unwrap();
     let path = file.to_str().unwrap();
     assert!(invoke(&["admin", "direction", "set", "--file", path], 0).contains("unchanged"));
     assert_eq!(state(), snapshot);

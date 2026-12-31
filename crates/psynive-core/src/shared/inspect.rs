@@ -141,7 +141,8 @@ impl SharedPersona {
     /// Returns `false` if the lease has already ended or been replaced.
     ///
     /// # Errors
-    /// Fails if `persona.db` cannot be updated or its schema is unsupported.
+    /// Returns `Error::Invalid("generation_id")` for a token from a different generation.
+    /// Fails if `persona.db` cannot be read or updated or its schema is unsupported.
     pub fn abort_learning_lease(dir: &Path, token: &LearningLeaseToken) -> Result<bool> {
         with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_WRITE, |db, _| {
             token.abort(db)

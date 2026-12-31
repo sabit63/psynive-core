@@ -66,7 +66,7 @@ bad json
 {{"type":"item.completed","item":{{"type":"other","text":"別"}}}}
 {USAGE}"#
     );
-    let reply = parse(events.as_bytes()).unwrap();
+    let reply = parse(events.as_bytes()).result.unwrap();
     assert_eq!(reply.text, "最後");
     assert_eq!(reply.stop_reason, None);
     assert_eq!(
@@ -84,7 +84,7 @@ bad json
 fn rejects_missing_message_or_usage() {
     for event in [MESSAGE, USAGE] {
         assert_eq!(
-            parse(event.as_bytes()).unwrap_err().kind,
+            parse(event.as_bytes()).result.unwrap_err().kind,
             ApiErrorKind::InvalidResponse
         );
     }
@@ -127,7 +127,7 @@ echo '{USAGE}'"#
     assert_eq!(cli.version().as_deref(), Some("fake-v1"));
     let messages = [json!({"role":"user","content":"問い"})];
     let call = cli.send(&model(), "指示", &messages, Some("schema"));
-    assert_eq!(call.model.as_deref(), Some("chosen"));
+    assert!(call.model.is_none());
     assert_eq!(call.result.unwrap().text, "最後");
     assert_eq!(
         fs::read_to_string(tmp.path().join("fake.input")).unwrap(),
@@ -159,4 +159,22 @@ fn terminates_timed_out_child() {
     let command = Command::new(script(tmp.path(), "exec sleep 10"));
     let error = execute(command, tmp.path(), "", Duration::ZERO).unwrap_err();
     assert_eq!(transport_error(error).kind, ApiErrorKind::Timeout);
+}
+
+#[test]
+fn checks_termination_and_actual_model_across_events() {
+    let call = parse(
+        format!("{MESSAGE}\n{{\"model\":\"actual\",\"finish_reason\":\"length\"}}\n{USAGE}")
+            .as_bytes(),
+    );
+    assert_eq!(call.model.as_deref(), Some("actual"));
+    assert_eq!(call.termination, Some("length"));
+    assert_eq!(
+        call.result.as_ref().unwrap().stop_reason.as_deref(),
+        call.termination
+    );
+    assert_eq!(
+        call.checked().result.unwrap_err().usage.output_tokens,
+        Some(9)
+    );
 }

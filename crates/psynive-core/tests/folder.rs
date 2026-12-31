@@ -1270,3 +1270,207 @@ fn seed_template_sorts_all_global_pages_stably_and_keeps_duplicates() {
     assert_eq!(sdk.seed_template(c).unwrap(), expected);
     assert_eq!(shared.seed_template(c).unwrap(), expected);
 }
+
+#[test]
+fn interrupted_reset_blocks_id_reuse_and_preserves_original() {
+    let (_root, home, sdk) = setup_persona();
+    drop(sdk);
+    let dir = home.persona_dir("aoi").unwrap();
+    let backup = dir.with_file_name(format!(".resetting-aoi-{}", uuid::Uuid::new_v4()));
+    fs::rename(&dir, &backup).unwrap();
+    let c = &Cancel::new();
+    let error = Persona::create(&home, "aoi", &seed(), &[], None, c).unwrap_err();
+    assert!(error.to_string().contains("Incomplete reset"));
+    assert!(
+        Persona::preview(&home, "aoi")
+            .unwrap_err()
+            .to_string()
+            .contains(".resetting-aoi-")
+    );
+    assert!(!dir.exists());
+    assert!(backup.join("persona.db").is_file());
+    Persona::create(&home, "ao", &seed(), &[], None, c).unwrap();
+}
+
+#[test]
+fn standalone_schema_migrates_unversioned_personas_atomically() {
+    let (dir, sdk) = setup();
+    let belief_id = super::consolidation::source(&sdk, "alice");
+    let state = sdk.state_version().unwrap();
+    assert_eq!(user_version(&sdk.db), SCHEMA_VERSION);
+    sdk.db
+        .execute_batch(
+            "PRAGMA user_version = 0;
+             DROP TABLE removed_piece_belief;
+             DROP TABLE removed_piece_value;
+             ALTER TABLE persona DROP COLUMN generation_id;
+             CREATE TRIGGER fail BEFORE UPDATE ON persona BEGIN SELECT RAISE(ABORT, 'fail'); END;",
+        )
+        .unwrap();
+    drop(sdk);
+
+    assert!(matches!(Psynive::open(dir.path()), Err(Error::Sqlite(_))));
+    let db = Connection::open(dir.path().join("persona.db")).unwrap();
+    assert_eq!(user_version(&db), 0);
+    assert!(!has_generation_column(&db).unwrap());
+    for table in ["removed_piece_belief", "removed_piece_value"] {
+        assert!(!db.table_exists(None, table).unwrap());
+    }
+    db.execute_batch("DROP TRIGGER fail").unwrap();
+    drop(db);
+
+    let sdk = Psynive::open(dir.path()).unwrap();
+    assert_eq!(user_version(&sdk.db), SCHEMA_VERSION);
+    assert_eq!(sdk.seed().unwrap(), seed());
+    assert_eq!(sdk.state_version().unwrap(), state);
+    assert_eq!(sdk.list_traces("alice").unwrap().len(), 3);
+    let id = generation(&sdk.db).unwrap();
+    assert_eq!(id.get_version_num(), 4);
+    for table in ["removed_piece_belief", "removed_piece_value"] {
+        assert!(sdk.db.table_exists(None, table).unwrap());
+    }
+    super::admin::commit(&sdk, AdminChange::DeleteBelief { belief_id });
+    drop(sdk);
+    let reopened = Psynive::open(dir.path()).unwrap();
+    assert_eq!(generation(&reopened.db).unwrap(), id);
+    assert_eq!(reopened.state_version().unwrap(), state + 1);
+}
+
+fn user_version(db: &Connection) -> i32 {
+    db.pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn learner_migrates_partial_schema_without_opening_memory() {
+    let (_root, home, sdk) = setup_persona();
+    sdk.db
+        .execute_batch(
+            "PRAGMA user_version = 0;
+             UPDATE persona SET generation_id = '';
+             DROP TABLE removed_piece_belief;",
+        )
+        .unwrap();
+    let persona = Persona::open(&home, "aoi").unwrap();
+    assert_eq!(user_version(&sdk.db), 0);
+    fs::write(
+        persona.dir().join("models.json"),
+        r#"{"reflection":{"enabled":true,"provider":"anthropic","model":"one","api_key_env":"REFLECT","input_limit_bytes":64000,"timeout_secs":90}}"#,
+    )
+    .unwrap();
+    let learner = persona
+        .learner(Learning::Reflection, &|_| Some("fake".into()))
+        .unwrap()
+        .unwrap();
+    let db = Connection::open(persona.dir().join("persona.db")).unwrap();
+    assert_eq!(user_version(&db), SCHEMA_VERSION);
+    assert!(db.table_exists(None, "removed_piece_belief").unwrap());
+    assert_eq!(generation(&db).unwrap().get_version_num(), 4);
+    drop(sdk);
+    assert!(matches!(
+        learner.step(&Cancel::new()).unwrap(),
+        LearnStep::Idle
+    ));
+}
+
+#[test]
+fn unversioned_shared_schema_is_not_a_standalone_persona() {
+    let dir = tempdir().unwrap();
+    let host = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let shared = SharedPersona::open(dir.path(), host).unwrap();
+    shared.import_seed(&seed()).unwrap();
+    shared.0.db.pragma_update(None, "user_version", 0).unwrap();
+    drop(shared);
+    assert!(matches!(
+        Psynive::open(dir.path()),
+        Err(Error::UnsupportedSchema { found: 0, .. })
+    ));
+    assert!(!dir.path().join("memory.db").exists());
+}
+
+#[test]
+fn newer_schema_leaves_existing_persona_and_memory_untouched() {
+    let (_root, home, sdk) = setup_persona();
+    let persona = Persona::open(&home, "aoi").unwrap();
+    let path = persona.dir().join("persona.db");
+    let memory = persona.dir().join("memory.db");
+    sdk.db
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(sdk);
+    let before = fs::read(&path).unwrap();
+    let original = fs::read(&memory).unwrap();
+    for error in [
+        Psynive::open(persona.dir()).err().unwrap(),
+        Persona::open(&home, "aoi").unwrap_err(),
+        persona.operate(Psynive::seed).unwrap_err(),
+        persona.with_lease_db(generation).unwrap_err(),
+        Persona::delete(&home, "aoi", true).unwrap_err(),
+    ] {
+        assert!(matches!(
+            error,
+            Error::UnsupportedSchema { found, expected: SCHEMA_VERSION } if found == SCHEMA_VERSION + 1
+        ));
+    }
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(fs::read(memory).unwrap(), original);
+}
+
+#[test]
+fn existing_persona_receives_a_stable_generation_on_upgrade() {
+    let (dir, sdk) = setup();
+    sdk.db
+        .execute_batch(
+            "DROP TABLE removed_piece_value; ALTER TABLE persona DROP COLUMN generation_id;",
+        )
+        .unwrap();
+    drop(sdk);
+    let sdk = Psynive::open(dir.path()).unwrap();
+    let id = generation(&sdk.db).unwrap();
+    assert_eq!(id.get_version_num(), 4);
+    assert_eq!(sdk.seed().unwrap(), seed());
+    assert_eq!(sdk.state_version().unwrap(), 0);
+    drop(sdk);
+    assert_eq!(
+        generation(&Psynive::open(dir.path()).unwrap().db).unwrap(),
+        id
+    );
+}
+
+#[test]
+fn reset_in_progress_is_retryable_and_a_published_persona_survives_cleanup_failure() {
+    let (_root, home, sdk) = setup_persona();
+    drop(sdk);
+    let dir = home.persona_dir("aoi").unwrap();
+    let backup = dir.with_file_name(format!(".resetting-aoi-{}", uuid::Uuid::new_v4()));
+    let guard = fs::File::open(dir.with_file_name(".aoi.lock")).unwrap();
+    guard.lock().unwrap();
+    fs::rename(&dir, &backup).unwrap();
+    for error in [
+        Persona::open(&home, "aoi").unwrap_err(),
+        Persona::preview(&home, "aoi").unwrap_err(),
+        Persona::delete(&home, "aoi", true).unwrap_err(),
+        Persona::create(&home, "aoi", &seed(), &[], None, &Cancel::new()).unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::Io(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        assert!(error.to_string().contains("Retry"));
+    }
+    fs::rename(&backup, &dir).unwrap();
+    fs::create_dir(&backup).unwrap();
+    drop(guard);
+    Persona::open(&home, "aoi").unwrap();
+    Persona::preview(&home, "aoi").unwrap();
+    Persona::reset(&home, "aoi", ResetOptions::default(), &Cancel::new()).unwrap();
+    assert!(backup.exists());
+}
+
+#[test]
+fn opening_repairs_an_empty_generation_even_with_current_schema() {
+    let (dir, sdk) = setup();
+    sdk.db
+        .execute("UPDATE persona SET generation_id = ''", [])
+        .unwrap();
+    drop(sdk);
+    let sdk = Psynive::open(dir.path()).unwrap();
+    assert_eq!(generation(&sdk.db).unwrap().get_version_num(), 4);
+}

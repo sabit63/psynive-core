@@ -302,6 +302,10 @@ fn lexical_filter_keeps_direct_semantic_matches_before_the_background_limit() {
             .unwrap();
     }
     vectorize(&sdk.0, "alice", &fake);
+    // Keep 引っ越し in-vocabulary (df >= 1) without adding a semantic hit so
+    // the partial match `weak` covers 3/4 known query terms instead of 3/3.
+    sdk.record_background(&BeliefScope::Global, "引っ越し", None, None, c)
+        .unwrap();
     let mut request = SearchBackgroundsInput {
         partner_id: "alice",
         query: "Beacon orchard compass 引っ越し",

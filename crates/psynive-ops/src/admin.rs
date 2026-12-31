@@ -33,8 +33,8 @@ pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
     let version = if action == "apply" {
         Some(
             crate::cli::required(args, "version")?
-                .parse::<u64>()
-                .map_err(|_| USAGE)?,
+                .parse::<psynive_core::AdminVersion>()
+                .map_err(|_| "Use --version N@UUID from admin preview.")?,
         )
     } else {
         None
@@ -84,9 +84,9 @@ pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
     };
     let target = crate::Target::from_args(args)?;
     let preview_args = version.is_none().then(|| target.args()).transpose()?;
-    let outcome = target.open()?.operate(|sdk| match version {
-        Some(v) => sdk.apply_admin_change(&change, v),
-        None => sdk.preview_admin_change(&change),
+    let (outcome, confirmation) = target.open()?.operate(|sdk| match version {
+        Some(v) => Ok((sdk.apply_admin_change_checked(&change, v)?, v)),
+        None => sdk.preview_admin_change_checked(&change),
     })?;
     let (state_version, impact) = match outcome {
         AdminOutcome::Accepted {
@@ -111,7 +111,7 @@ pub(super) fn run(matches: &clap::ArgMatches) -> Result<String> {
     );
     if let Some(args) = preview_args {
         Ok(format!(
-            "Current version: {state_version}.\n{effects}\npsynive-ops admin apply {args} --version {state_version} {operation}"
+            "Current version: {state_version}.\n{effects}\npsynive-ops admin apply {args} --version {confirmation} {operation}"
         ))
     } else {
         Ok(format!(
@@ -131,7 +131,16 @@ fn direction(matches: &clap::ArgMatches) -> Result<String> {
     }
     let statement = match action {
         "set" => Some(match args.get_one::<String>("file") {
-            Some(path) => crate::create::read_input(path, |bytes| Ok(String::from_utf8(bytes)?))?,
+            Some(path) => crate::create::read_input(path, |bytes| {
+                let mut text = String::from_utf8(bytes)?;
+                if text.ends_with('\n') {
+                    text.pop();
+                    if text.ends_with('\r') {
+                        text.pop();
+                    }
+                }
+                Ok(text)
+            })?,
             None => crate::cli::required(args, "text")?.to_owned(),
         }),
         "clear" | "reset" => None,

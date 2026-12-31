@@ -217,6 +217,14 @@ fn merge_checks_live_material_but_never_reopens_considered_candidates() {
         panic!("expected a merge lease")
     };
     assert_eq!(lease.material(), &current);
+    let change = AdminChange::DeleteBelief {
+        belief_id: BeliefId(1),
+    };
+    let (_, confirmation) = sdk.preview_admin_change_checked(&change).unwrap();
+    assert!(matches!(
+        sdk.apply_admin_change_checked(&change, confirmation),
+        Err(Error::Leased)
+    ));
     assert!(matches!(
         sdk.clear_learning_direction(version + 1),
         Err(Error::Leased)

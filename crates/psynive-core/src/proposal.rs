@@ -442,7 +442,10 @@ impl Psynive {
                         return Ok(Rejected(Rejection::EmptyLinks));
                     }
                     let mut insert = tx.prepare_cached(
-                        "INSERT INTO value_trace(value_id, trace_id, stance) VALUES (?, ?, ?)
+                        "INSERT INTO value_trace(value_id, trace_id, stance)
+                         SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                           SELECT 1 FROM removed_piece_value WHERE value_id = ?1 AND trace_id = ?2
+                         )
                          ON CONFLICT(value_id, trace_id) DO NOTHING",
                     )?;
                     for link in links {
@@ -572,6 +575,12 @@ impl Psynive {
             tx.prepare("UPDATE experience_trace SET reviewed_at = ? WHERE trace_id = ?")?;
         for id in &proposal.reviewed_trace_ids {
             mark.execute([now, id.0])?;
+            if self.shared {
+                tx.prepare_cached("DELETE FROM removed_piece_belief WHERE trace_id = ?")?
+                    .execute([id.0])?;
+                tx.prepare_cached("DELETE FROM removed_piece_value WHERE trace_id = ?")?
+                    .execute([id.0])?;
+            }
         }
         self.clear_reflection_records(&partner)?;
         let version = self.advance_version()?;
@@ -626,7 +635,9 @@ fn insert_links(
     )?;
     let mut insert = tx.prepare(
         "INSERT INTO belief_trace(belief_id, trace_id, origin, stance, recalled)
-         VALUES (?, ?, ?, ?, ?)
+         SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
+           SELECT 1 FROM removed_piece_belief WHERE belief_id = ?1 AND trace_id = ?2
+         )
          ON CONFLICT(belief_id, trace_id) DO NOTHING",
     )?;
     for link in links {

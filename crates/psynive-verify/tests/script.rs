@@ -70,3 +70,42 @@ fn direction_actions() {
         assert!(serde_json::from_value::<DirectionAction>(value).is_err());
     }
 }
+
+#[test]
+fn unknown_fields_including_untagged_branches_are_rejected() {
+    let mut script = json!({
+        "name":"test","about":"","partner_id":"alice",
+        "sessions":[{"id":"s","day":1,"hour":2,"turns":[{"partner":"p","persona":"a"}]}],
+        "probe":{"id":"probe","day":2,"hour":2,"partner":"p"},
+        "forget":[{"session":"s","turn":1,"speaker":"both"}],
+        "judge":[{"id":"tone","question":"?","options":[{"mark":"a","text":"A"},{"mark":"b","text":"B"}]}]
+    });
+    serde_json::from_value::<Script>(script.clone()).unwrap();
+    for field in [
+        "",
+        "/sessions/0",
+        "/sessions/0/turns/0",
+        "/probe",
+        "/forget/0",
+        "/judge/0",
+        "/judge/0/options/0",
+    ] {
+        let mut invalid = script.clone();
+        invalid.pointer_mut(field).unwrap()["unexpected"] = json!(true);
+        assert!(
+            serde_json::from_value::<Script>(invalid).is_err(),
+            "{field}"
+        );
+    }
+    let branch = json!({"after":{"session":"s","turn":1},"question":"?",
+        "options":[{"mark":"a","text":"A","partner":"p"}]});
+    serde_json::from_value::<Partner>(branch.clone()).unwrap();
+    for field in ["", "/after", "/options/0"] {
+        script = branch.clone();
+        script.pointer_mut(field).unwrap()["unexpected"] = json!(true);
+        assert!(
+            serde_json::from_value::<Partner>(script.clone()).is_err(),
+            "{field}"
+        );
+    }
+}

@@ -45,7 +45,7 @@ impl ReflectionAttempt {
 
     pub(crate) fn generate(
         material: ReflectionMaterial,
-        token: Option<String>,
+        token: Option<crate::LearningLeaseToken>,
         generator: &dyn ReflectionGenerator,
         allow_probe: bool,
         cancel: &Cancel,
@@ -238,6 +238,7 @@ impl Psynive {
         generator: &dyn ReflectionGenerator,
         cancel: &Cancel,
     ) -> Result<Option<ReflectionRun>> {
+        cancel.check()?;
         self.ensure_unleased()?;
         let Some(prepared) =
             self.prepare_reflection_step(|| generator.input_limit_bytes(), cancel, &[])?
@@ -275,7 +276,7 @@ impl Psynive {
     pub fn commit_reflection_attempt(&self, attempt: &ReflectionAttempt) -> Result<ReflectionRun> {
         let run = self.finish_reflection(
             &attempt.material,
-            attempt.token.as_deref(),
+            attempt.token.as_ref(),
             &attempt.primary,
             None,
             attempt.probe.as_ref(),
@@ -415,7 +416,7 @@ impl Psynive {
     pub(crate) fn finish_reflection(
         &self,
         material: &ReflectionMaterial,
-        token: Option<&str>,
+        token: Option<&crate::LearningLeaseToken>,
         outcome: &LeaseOutcome,
         manual_model: Option<&str>,
         probe: Option<&ProbeAttempt>,
@@ -470,7 +471,7 @@ impl Psynive {
                 &self.db,
                 crate::LlmUsageStage::Reflection,
                 Some(material.partner_id()),
-                manual_model,
+                manual_model.zip(token),
                 label,
             )?;
             if let (

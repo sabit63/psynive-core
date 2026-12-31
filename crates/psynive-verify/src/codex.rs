@@ -75,13 +75,23 @@ fn arguments(model: &Model, cwd: &Path, schema: Option<&Path>) -> Vec<OsString> 
     args
 }
 
-fn parse(stdout: &[u8]) -> Result<ReflectionReply, ApiError> {
+fn parse(stdout: &[u8]) -> Call {
+    let mut model = None;
+    let mut termination = None;
+    let mut mixed = false;
     let mut text = None;
     let mut usage = None;
     for line in stdout.split(|b| *b == b'\n') {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
+        for part in [&event, &event["item"], &event["response"]] {
+            termination = termination.or_else(|| crate::runner::incomplete(part));
+            if let Some(actual) = part["model"].as_str().filter(|id| !id.is_empty()) {
+                mixed |= model.as_deref().is_some_and(|old| old != actual);
+                model = Some(actual.to_owned());
+            }
+        }
         match event["type"].as_str() {
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
                 text = event["item"]["text"].as_str().map(str::to_owned);
@@ -99,17 +109,18 @@ fn parse(stdout: &[u8]) -> Result<ReflectionReply, ApiError> {
             _ => {}
         }
     }
-    match (text, usage) {
-        (Some(text), Some(usage)) => Ok(ReflectionReply {
+    let result = match (text, usage) {
+        (Some(text), Some(usage)) if !mixed => Ok(ReflectionReply {
             text,
             usage,
-            stop_reason: None,
+            stop_reason: termination.map(str::to_owned),
         }),
         _ => Err(ApiError {
             kind: ApiErrorKind::InvalidResponse,
             usage: usage.unwrap_or_default(),
         }),
-    }
+    };
+    Call::new(if mixed { None } else { model }, result, termination)
 }
 
 fn transport_error(error: io::Error) -> ApiError {
@@ -117,12 +128,7 @@ fn transport_error(error: io::Error) -> ApiError {
 }
 
 impl Codex<'_> {
-    fn invoke(
-        &self,
-        model: &Model,
-        input: &str,
-        schema: Option<&str>,
-    ) -> Result<ReflectionReply, ApiError> {
+    fn invoke(&self, model: &Model, input: &str, schema: Option<&str>) -> Result<Call, ApiError> {
         let temp = TempDir::new("codex").map_err(transport_error)?;
         let root = &temp.0;
         let cwd = root.join("work");
@@ -137,8 +143,8 @@ impl Codex<'_> {
             .args(arguments(model, &cwd, schema.map(|_| path.as_path())));
         let result = execute(command, root, input, cli::TIMEOUT)
             .map_err(transport_error)
-            .and_then(|bytes| parse(&bytes));
-        if result.is_err() {
+            .map(|bytes| parse(&bytes));
+        if !matches!(&result,Ok(call) if call.result.is_ok()) {
             cli::print_stderr("Codex", root, self.credentials);
         }
         result
@@ -160,10 +166,7 @@ impl Llm for Codex<'_> {
             None => Err(ApiError::new(ApiErrorKind::InvalidResponse)),
             Some(input) => self.invoke(model, &input, schema),
         };
-        Call {
-            model: Some(model.id.clone()),
-            result,
-        }
+        result.unwrap_or_else(|error| Call::new(None, Err(error), None))
     }
 }
 

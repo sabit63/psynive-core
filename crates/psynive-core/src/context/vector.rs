@@ -103,6 +103,7 @@ impl Psynive {
         embedding: &Embedding<'_>,
         cancel: &Cancel,
     ) -> Result<VectorReport> {
+        cancel.check()?;
         if self.reclaim_vector_lease()?.is_some() {
             return Err(Error::Leased);
         }

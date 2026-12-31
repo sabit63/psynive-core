@@ -163,6 +163,7 @@ impl Psynive {
         Ok(backgrounds)
     }
 
+    // Shared by note and background exports and seed templates.
     pub(super) fn for_each_material(
         &self,
         scope_id: ScopeId,

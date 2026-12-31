@@ -32,6 +32,16 @@ fn validate(record: &Record) -> Result<()> {
     for input in &record.inputs {
         let mut seen = HashSet::new();
         for answer in &input.answers {
+            let settings = &record.settings;
+            if answer.model_unverified && !settings.provider.uses_cli() {
+                return Err("Unverified response model requires a CLI provider.".into());
+            }
+            // Older CLI records used "unknown" when the command omitted the model.
+            super::validate_model(
+                settings.provider,
+                &settings.answer_model,
+                (answer.model != "unknown").then_some(answer.model.as_str()),
+            )?;
             if !(1..=input.planned).contains(&answer.index) || !seen.insert(answer.index) {
                 return Err("Response index out of range or duplicated.".into());
             }
@@ -118,7 +128,16 @@ pub(super) fn group_id<'a>(
 
 impl From<&Record> for KeyRun {
     fn from(record: &Record) -> Self {
+        let mut answers = record.inputs.iter().flat_map(|input| &input.answers);
+        let model_unverified = answers
+            .clone()
+            .any(|a| a.model_unverified || a.model == "unknown");
         Self {
+            actual_model: answers
+                .next()
+                .filter(|_| !model_unverified)
+                .map(|a| a.model.clone()),
+            model_unverified,
             run_id: record.run_id.clone(),
             label: record.label.clone(),
             settings: record.settings.clone(),

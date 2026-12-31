@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS persona (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     seed_json TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
     state_version INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
@@ -110,6 +111,19 @@ CREATE TABLE IF NOT EXISTS value_trace (
     PRIMARY KEY (value_id, trace_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS value_trace_by_trace ON value_trace(trace_id);
+
+-- Remember detached evidence only until the last piece is reviewed or forgotten.
+CREATE TABLE IF NOT EXISTS removed_piece_belief (
+    trace_id INTEGER NOT NULL REFERENCES experience_trace(trace_id) ON DELETE CASCADE,
+    belief_id INTEGER NOT NULL REFERENCES belief(belief_id) ON DELETE CASCADE,
+    PRIMARY KEY (trace_id, belief_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS removed_piece_value (
+    trace_id INTEGER NOT NULL REFERENCES experience_trace(trace_id) ON DELETE CASCADE,
+    value_id TEXT NOT NULL,
+    PRIMARY KEY (trace_id, value_id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS value_read_input (
     value_id TEXT NOT NULL,

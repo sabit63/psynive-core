@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS learning_direction_override (
 
 ### 4.2 更新（版照合・リース整合付き）
 
-既存の `admin.rs` のトランザクション設計（`state_version` 照合・`SharedPersona` では `ensure_unleased()` によるリース確認）に揃える。
+既存の `admin.rs` のトランザクション設計（`state_version` 照合・単体の `Psynive` と `SharedPersona` の両方で `ensure_unleased()` によるリース確認）に揃える。
 
 - **操作の種類**:
   - `set_learning_direction(statement: &str, base_version: u64)`（`SharedPersona` は `cancel: &Cancel` 付き）— 方針を上書き設定（`mode = 'override'`、`revision += 1`）

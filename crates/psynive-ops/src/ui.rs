@@ -109,7 +109,67 @@ pub(super) fn short_path(home: &Path, path: &Path) -> String {
 }
 
 /// Validate explicit confirmation before touching the target. JSON never reads input.
-pub(super) fn needs_confirmation(
+pub(super) struct Confirmation<'a, 'id> {
+    prompt: Prompt<'a>,
+    id: &'id str,
+    confirm: bool,
+    dry_run: bool,
+    json: bool,
+}
+
+impl<'a, 'id> Confirmation<'a, 'id> {
+    pub(super) fn new(
+        args: &clap::ArgMatches,
+        prompt: Prompt<'a>,
+        id: &'id str,
+        background: bool,
+    ) -> Result<Self> {
+        let confirm = needs_confirmation(args, &prompt, id, background)?;
+        Ok(Self {
+            prompt,
+            id,
+            confirm,
+            dry_run: args.get_flag("dry-run"),
+            json: args.get_flag("json"),
+        })
+    }
+
+    pub(super) fn run(
+        self,
+        out: &mut dyn Write,
+        cancel: &psynive_core::Cancel,
+        action: &str,
+        target: &str,
+        preview: impl FnOnce(bool) -> Result<(Vec<String>, serde_json::Value)>,
+        execute: impl FnOnce() -> Result<(String, serde_json::Value)>,
+    ) -> Result<()> {
+        let terminal = self.confirm && matches!(self.prompt, Prompt::Terminal);
+        if self.dry_run || self.confirm {
+            let (lines, plan) = preview(terminal)?;
+            if self.dry_run {
+                if self.json {
+                    writeln!(out, "{plan}")?;
+                } else {
+                    writeln!(out, "Dry run: {}", lines.join("\n"))?;
+                }
+                return Ok(());
+            }
+            if !self.prompt.confirm(out, action, target, self.id, &lines)? {
+                return Ok(());
+            }
+        }
+        cancel.check()?;
+        let (message, report) = execute()?;
+        if self.json {
+            writeln!(out, "{report}")?;
+            Ok(())
+        } else {
+            finish(out, terminal, &message)
+        }
+    }
+}
+
+fn needs_confirmation(
     args: &clap::ArgMatches,
     prompt: &Prompt<'_>,
     id: &str,
@@ -145,7 +205,7 @@ pub(super) fn needs_confirmation(
     Ok(true)
 }
 
-pub(super) fn finish(out: &mut dyn Write, interactive: bool, message: &str) -> Result<()> {
+fn finish(out: &mut dyn Write, interactive: bool, message: &str) -> Result<()> {
     if interactive {
         cliclack::log::success(message)?;
         cliclack::outro("Done.")?;

@@ -13,67 +13,58 @@ pub(super) fn command(
     let target = Target::from_args(args)?;
     let Target { home, id } = &target;
     let dry_run = args.get_flag("dry-run");
-    let json = args.get_flag("json");
     let options = ResetOptions {
         force: args.get_flag("force"),
         drop_backgrounds: action == "reset" && args.get_flag("drop-backgrounds"),
     };
-    let confirm = ui::needs_confirmation(args, &prompt, id, false)?;
-    let terminal = confirm && matches!(prompt, ui::Prompt::Terminal);
-    if dry_run || confirm {
+    let preview = |terminal| {
         let info = if action == "reset" && !dry_run {
             Persona::preview_reset(home, id, options)
         } else {
             Persona::preview(home, id)
         }
         .map_err(|error| target.error(error))?;
-        if json {
-            let plan = json!({
-                "action":action, "persona":id, "dry_run":true, "path":info.dir.to_string_lossy(),
-                "is_symlink":info.is_symlink, "has_models_json":info.has_models_json,
-                "seed_name":info.seed_name.as_ref().ok(), "error":info.seed_name.as_ref().err(),
-                "active_lease":info.active_lease.as_ref().map(crate::lease_json),
-                "force":options.force, "drop_backgrounds":options.drop_backgrounds,
-            });
-            writeln!(out, "{plan}")?;
-            return Ok(());
-        }
-        let lines = summary(action, info, options, terminal);
-        if dry_run {
-            writeln!(out, "Dry run: {}", lines.join("\n"))?;
-            return Ok(());
-        }
-        if !prompt.confirm(out, action, &format!("persona '{id}'"), id, &lines)? {
-            return Ok(());
-        }
-    }
-
-    cancel.check()?;
-    let message = if action == "delete" {
-        let report =
-            Persona::delete(home, id, options.force).map_err(|error| target.error(error))?;
-        if json {
-            json!({"action":action, "persona":id, "dry_run":false, "removed_symlink":report.removed_symlink}).to_string()
-        } else if report.removed_symlink {
-            format!("Removed symlink for persona '{id}'.")
+        let plan = json!({
+            "action":action, "persona":id, "dry_run":true, "path":info.dir.to_string_lossy(),
+            "is_symlink":info.is_symlink, "has_models_json":info.has_models_json,
+            "seed_name":info.seed_name.as_ref().ok(), "error":info.seed_name.as_ref().err(),
+            "active_lease":info.active_lease.as_ref().map(crate::lease_json),
+            "force":options.force, "drop_backgrounds":options.drop_backgrounds,
+        });
+        Ok((summary(action, info, options, terminal), plan))
+    };
+    let execute = || {
+        if action == "delete" {
+            let report =
+                Persona::delete(home, id, options.force).map_err(|error| target.error(error))?;
+            let message = if report.removed_symlink {
+                format!("Removed symlink for persona '{id}'.")
+            } else {
+                format!("Deleted persona '{id}'.")
+            };
+            let result = json!({"action":action,"persona":id,"dry_run":false,"removed_symlink":report.removed_symlink});
+            Ok((message, result))
         } else {
-            format!("Deleted persona '{id}'.")
-        }
-    } else {
-        let report =
-            Persona::reset(home, id, options, cancel).map_err(|error| target.error(error))?;
-        if json {
-            json!({"action":action, "persona":id, "dry_run":false,
-                "global_backgrounds":report.global_backgrounds, "partner_backgrounds":report.partner_backgrounds,
-                "drop_backgrounds":options.drop_backgrounds}).to_string()
-        } else {
-            format!(
+            let report =
+                Persona::reset(home, id, options, cancel).map_err(|error| target.error(error))?;
+            let message = format!(
                 "Reset persona '{id}'. Kept {} global and {} partner backgrounds.",
                 report.global_backgrounds, report.partner_backgrounds
-            )
+            );
+            let result = json!({"action":action,"persona":id,"dry_run":false,
+                "global_backgrounds":report.global_backgrounds,"partner_backgrounds":report.partner_backgrounds,
+                "drop_backgrounds":options.drop_backgrounds});
+            Ok((message, result))
         }
     };
-    ui::finish(out, terminal, &message)
+    ui::Confirmation::new(args, prompt, id, false)?.run(
+        out,
+        cancel,
+        action,
+        &format!("persona '{id}'"),
+        preview,
+        execute,
+    )
 }
 
 fn summary(
@@ -110,6 +101,7 @@ fn summary(
             "Cannot reset a symlinked persona.".into()
         });
     } else if action == "reset" {
+        lines.push("The learning direction override is not carried over.".into());
         let models = if info.has_models_json {
             "keep"
         } else {

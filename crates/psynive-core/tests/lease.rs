@@ -682,3 +682,138 @@ fn unknown_lease_kind_and_usage_stage_are_invalid() {
         Err(Error::Invalid("stage"))
     ));
 }
+
+#[test]
+fn manual_retries_record_one_send_per_lease() {
+    let (_dir, sdk) = setup();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    let failed = LeaseOutcome::Failed(ApiError::new(ApiErrorKind::Timeout));
+    let first = reflect(&sdk, TTL);
+    for _ in 0..2 {
+        sdk.commit_reflection_lease(&first, &failed, "manual")
+            .unwrap();
+    }
+    let next = reflect(&sdk, TTL);
+    for _ in 0..2 {
+        sdk.commit_reflection_lease(&next, &answer(EMPTY), "manual")
+            .unwrap();
+    }
+    assert_eq!(sdk.list_model_calls().unwrap().len(), 2);
+}
+
+#[test]
+fn cancelled_acquisition_preserves_expired_token() {
+    let (_dir, sdk) = setup();
+    sdk.record_utterance(&utterance("alice"), &Cancel::new())
+        .unwrap();
+    let lease = reflect(&sdk, Duration::ZERO);
+    let c = Cancel::new();
+    c.cancel();
+    assert!(sdk.acquire_consolidation_lease(u32::MAX, TTL, &c).is_err());
+    assert!(sdk.acquire_reflection_lease(u32::MAX, TTL, &c).is_err());
+    assert_eq!(
+        sdk.commit_reflection_lease(&lease, &answer(EMPTY), "manual")
+            .unwrap()
+            .result,
+        ReflectionResult::NoProposal
+    );
+}
+
+#[test]
+fn attempts_and_admin_versions_do_not_cross_personas_or_resets() {
+    let (_root, home, sdk) = setup_persona();
+    let c = &Cancel::new();
+    let change = AdminChange::DeleteBelief {
+        belief_id: BeliefId(1),
+    };
+    let (_, version) = sdk.preview_admin_change_checked(&change).unwrap();
+    sdk.record_utterance(&utterance("alice"), c).unwrap();
+    let lease = reflect(&sdk, TTL);
+    assert!(matches!(
+        sdk.apply_admin_change(&change, 0),
+        Err(Error::Leased)
+    ));
+    let attempt = lease.generate(&Fake::new(&[EMPTY]), std::num::NonZeroU32::MAX, c);
+    drop(sdk);
+    Persona::reset(
+        &home,
+        "aoi",
+        ResetOptions {
+            force: true,
+            ..Default::default()
+        },
+        c,
+    )
+    .unwrap();
+    let (_dir, other) = setup();
+    let reset = Psynive::open(&home.persona_dir("aoi").unwrap()).unwrap();
+    for target in [&reset, &other] {
+        assert!(matches!(
+            target.commit_reflection_attempt(&attempt),
+            Err(Error::Invalid("generation_id"))
+        ));
+        assert!(matches!(
+            target.apply_admin_change_checked(&change, version),
+            Err(Error::Invalid("generation_id"))
+        ));
+        assert!(target.list_model_calls().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn consolidation_rejects_another_generation_before_usage_or_release() {
+    let (_dir, sdk) = setup();
+    let (_other_dir, other) = setup();
+    pair(&sdk);
+    pair(&other);
+    let lease = consolidate(&sdk, TTL);
+    let current = consolidate(&other, TTL);
+    let outcome = answer(r#"{"create":[]}"#);
+    assert!(matches!(
+        other.commit_consolidation_lease(&lease, &outcome, "model"),
+        Err(Error::Invalid("generation_id"))
+    ));
+    let attempt = lease.generate(&Fake::new(&[r#"{"create":[]}"#]), &Cancel::new());
+    assert!(matches!(
+        other.commit_consolidation_attempt(&attempt),
+        Err(Error::Invalid("generation_id"))
+    ));
+    assert!(other.has_active_learning_lease().unwrap());
+    assert!(other.list_model_calls().unwrap().is_empty());
+    for _ in 0..2 {
+        other
+            .commit_consolidation_lease(&current, &outcome, "model")
+            .unwrap();
+    }
+    assert_eq!(other.list_model_calls().unwrap().len(), 1);
+}
+
+#[test]
+fn failed_reservation_rolls_back_reclamation_for_both_stages() {
+    let (_dir, sdk) = setup();
+    consolidation::pair(&sdk);
+    let c = &Cancel::new();
+    sdk.record_utterance(&utterance("alice"), c).unwrap();
+    let lease = reflect(&sdk, Duration::ZERO);
+    sdk.db
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_reservation BEFORE INSERT ON learning_lease
+         BEGIN SELECT RAISE(ABORT, 'reservation failed'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        sdk.acquire_reflection_lease(u32::MAX, TTL, c),
+        Err(Error::Sqlite(_))
+    ));
+    assert!(matches!(
+        sdk.acquire_consolidation_lease(u32::MAX, TTL, c),
+        Err(Error::Sqlite(_))
+    ));
+    assert_eq!(
+        sdk.commit_reflection_lease(&lease, &answer(EMPTY), "manual")
+            .unwrap()
+            .result,
+        ReflectionResult::NoProposal
+    );
+}

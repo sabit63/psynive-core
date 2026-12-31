@@ -686,7 +686,13 @@ fn traces_follow_partner_links_through_removal_and_forgetting() {
         ],
     );
     let reviewed = sdk.list_traces("alice").unwrap();
-    let version = sdk.state_version().unwrap();
+    let version = sdk
+        .preview_admin_change_checked(&AdminChange::RemoveSupport {
+            belief_id: global,
+            trace_id: support.trace_id,
+        })
+        .unwrap()
+        .1;
     drop(sdk);
     let first = format!(
         "  {} 1970-01-01T00:00:00Z conversation=s1 reviewed={} beliefs={}:counter",

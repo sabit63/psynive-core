@@ -135,6 +135,7 @@ pub enum LearnStep {
 
 /// Configured callers that can be reused across independent database opens.
 pub struct Learner {
+    generation: uuid::Uuid,
     persona: Persona,
     job: Job,
     warning: Option<Error>,
@@ -152,17 +153,19 @@ enum Job {
 }
 
 impl Persona {
-    /// Builds only the requested callers, without opening either database.
+    /// Reads settings and the persona generation without locking the memory store.
     ///
     /// # Errors
-    /// Fails if configuration cannot be read or required settings or credentials are invalid.
+    /// Fails on folder lock errors, unreadable configuration or invalid settings or credentials.
+    /// Enabled jobs also require write access to `persona.db` to check the schema, upgrade
+    /// missing generation data if necessary and read a valid generation UUID.
     /// Missing or disabled jobs yield `None`.
     pub fn learner(
         &self,
         job: Learning<'_>,
         key: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Option<Learner>> {
-        let Some(settings) = ModelsJson::read(self.dir())? else {
+        let Some((settings, generation)) = self.learner_settings(job)? else {
             return Ok(None);
         };
         let mut warning = None;
@@ -204,6 +207,7 @@ impl Persona {
             }
         };
         Ok(job.map(|job| Learner {
+            generation,
             persona: self.clone(),
             job,
             warning,
@@ -216,6 +220,13 @@ impl Persona {
 }
 
 impl Learner {
+    fn operate<T>(&self, f: impl FnOnce(&Psynive) -> Result<T>) -> Result<T> {
+        self.persona.operate(|sdk| {
+            crate::check_generation(&sdk.db, self.generation)?;
+            f(sdk)
+        })
+    }
+
     /// Why knowledge runs without a background embedding, which skips `Entity` identity checks.
     pub fn warning(&self) -> Option<&Error> {
         self.warning.as_ref()
@@ -255,7 +266,7 @@ impl Learner {
         match &self.job {
             Job::Reflection(g) => {
                 let ttl = lease_ttl(2 * g.timeout_secs());
-                let lease = match self.persona.operate(|sdk| {
+                let lease = match self.operate(|sdk| {
                     sdk.acquire_reflection_excluding(
                         g.input_limit_bytes(),
                         ttl,
@@ -290,14 +301,13 @@ impl Learner {
                     return Ok(LearnStep::Reflection(attempt.into_not_permitted()));
                 }
                 retry_commit(commit_timeout(&attempt.primary), || {
-                    self.persona
-                        .operate(|sdk| sdk.commit_reflection_attempt(&attempt))
+                    self.operate(|sdk| sdk.commit_reflection_attempt(&attempt))
                 })
                 .map(LearnStep::Reflection)
             }
             Job::Consolidation(g) => {
                 let ttl = lease_ttl(g.timeout_secs());
-                let lease = match self.persona.operate(|sdk| {
+                let lease = match self.operate(|sdk| {
                     sdk.acquire_consolidation_lease(g.input_limit_bytes(), ttl, cancel)
                 })? {
                     AcquireConsolidation::Leased { kind, expires_at } => {
@@ -315,8 +325,7 @@ impl Learner {
                     }));
                 }
                 retry_commit(commit_timeout(attempt.outcome()), || {
-                    self.persona
-                        .operate(|sdk| sdk.commit_consolidation_attempt(&attempt))
+                    self.operate(|sdk| sdk.commit_consolidation_attempt(&attempt))
                 })
                 .map(LearnStep::Consolidation)
             }
@@ -329,7 +338,6 @@ impl Learner {
                 };
                 let ttl = lease_ttl(v.timeout_secs);
                 let (lease, work) = match self
-                    .persona
                     .operate(|sdk| sdk.acquire_vector_lease(partner, &embedding, ttl, cancel))?
                 {
                     AcquireVector::Leased(info) => {
@@ -348,7 +356,7 @@ impl Learner {
                             return Ok(report);
                         }
                         retry_commit(Duration::from_secs(COMMIT_WAIT_SECS), || {
-                            self.persona.operate(|sdk| lease.commit(sdk, &completed))
+                            self.operate(|sdk| lease.commit(sdk, &completed))
                         })
                     });
                 // A failed release expires naturally. Preserve the result of the paid call.
@@ -391,7 +399,7 @@ impl Learner {
         cancel: &Cancel,
     ) -> Result<LearnStep> {
         let lease = |sdk: &Psynive| sdk.lease_knowledge(partner, generator, embedding, cancel);
-        let Some(mut work) = self.persona.operate(lease)? else {
+        let Some(mut work) = self.operate(lease)? else {
             return Ok(LearnStep::Idle);
         };
         let mut report = KnowledgeReport::default();
@@ -404,8 +412,7 @@ impl Learner {
                 }
             }
             let outcome = retry_commit(knowledge_commit_timeout(attempt.as_ref()), || {
-                self.persona
-                    .operate(|sdk| sdk.commit_knowledge(&work, attempt.as_ref(), cancel))
+                self.operate(|sdk| sdk.commit_knowledge(&work, attempt.as_ref(), cancel))
             })?;
             if let Some(outcome) = outcome {
                 if outcome == LlmStepOutcome::Marked(LlmMarkReason::InvalidResponse) {
@@ -417,7 +424,7 @@ impl Learner {
             report.invalid += 1;
             // A concurrent edit or higher-priority item ends this unit.
             let next = retry_knowledge_lease(cancel, || {
-                self.persona.operate(|sdk| {
+                self.operate(|sdk| {
                     let next = lease(sdk)?;
                     if let Some(other) = &next
                         && other.work_hash != work.work_hash

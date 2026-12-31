@@ -1,6 +1,6 @@
 use super::{
     DeleteReport, NewBackground, Persona, PersonaTargetInfo, ResetOptions, ResetReport, database,
-    exclusive_lock, open_database, require_memory, seed_from, seed_name, stage,
+    open_database, require_memory, seed_from, seed_name, stage, target_lock,
 };
 use crate::{BeliefScope, Cancel, Error, Home, LearningLeaseInfo, Psynive, Result};
 use memnive_core::{Core, Error as MemoryError, FindInput, FindRecord};
@@ -19,12 +19,10 @@ fn target_metadata(dir: &Path) -> Result<fs::Metadata> {
 fn locked_target(
     home: &Home,
     id: &str,
-    lock: fn(&Path) -> Result<fs::File>,
+    exclusive: bool,
 ) -> Result<(PathBuf, fs::FileType, fs::File)> {
     let dir = home.persona_dir(id)?;
-    target_metadata(&dir)?;
-    let guard = lock(&dir)?;
-    // Another mutation may have finished while we waited.
+    let guard = target_lock(&dir, id, exclusive)?;
     let kind = target_metadata(&dir)?.file_type();
     Ok((dir, kind, guard))
 }
@@ -61,11 +59,11 @@ fn inspect_database<T>(dir: &Path, read: impl FnOnce(&Connection) -> Result<T>) 
 
 fn reject_shared(db: &Connection) -> Result<()> {
     let found: i32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    // Protect the entire shared namespace, including versions this SDK cannot open.
-    if found >> 16 == crate::SHARED_VERSION >> 16 {
+    // Protect newer standalone versions and the entire shared namespace.
+    if found > crate::SCHEMA_VERSION {
         return Err(Error::UnsupportedSchema {
             found,
-            expected: crate::STANDALONE_VERSION,
+            expected: crate::SCHEMA_VERSION,
         });
     }
     Ok(())
@@ -194,6 +192,7 @@ impl Persona {
 
     fn inspect(home: &Home, id: &str, reset: Option<ResetOptions>) -> Result<PersonaTargetInfo> {
         let dir = home.persona_dir(id)?;
+        let _guard = super::inspection_guard(&dir, id)?;
         let kind = target_metadata(&dir)?.file_type();
         if reset.is_some() && kind.is_symlink() {
             return Err(Error::PersonaSymlink);
@@ -234,7 +233,7 @@ impl Persona {
     /// Fails for invalid or shared targets, conflicting locks or leases, or filesystem errors.
     /// Cleanup can fail after the directory has been moved.
     pub fn delete(home: &Home, id: &str, force: bool) -> Result<DeleteReport> {
-        let (dir, kind, guard) = locked_target(home, id, exclusive_lock)?;
+        let (dir, kind, guard) = locked_target(home, id, true)?;
         // A directory in place of persona.db cannot hold a shared schema.
         // Leave it to removal_lock so force can still remove a damaged folder.
         if (kind.is_dir() || (kind.is_symlink() && dir.is_dir()))
@@ -298,9 +297,9 @@ impl Persona {
         // On Unix we can pin the original directory and verify its identity at
         // publication. Other platforms serialize the full reset instead.
         #[cfg(unix)]
-        let (dir, kind, guard) = locked_target(home, id, super::shared_lock)?;
+        let (dir, kind, guard) = locked_target(home, id, false)?;
         #[cfg(not(unix))]
-        let (dir, kind, guard) = locked_target(home, id, exclusive_lock)?;
+        let (dir, kind, guard) = locked_target(home, id, true)?;
         if kind.is_symlink() {
             return Err(Error::PersonaSymlink);
         }
@@ -350,7 +349,8 @@ impl Persona {
         #[cfg(unix)]
         let guard = {
             use std::os::unix::fs::MetadataExt;
-            let guard = exclusive_lock(&dir)?;
+            let guard = target_lock(&dir, id, true)?;
+            cancel.check()?;
             let before = original.metadata().map_err(Error::Io)?;
             let current = target_metadata(&dir)?;
             if (before.dev(), before.ino()) != (current.dev(), current.ino()) {
@@ -374,8 +374,8 @@ impl Persona {
             return Err(Error::Io(error));
         }
         let _ = staging.keep();
-        drop(guard);
         remove_backup(&backup)?;
+        drop(guard);
         let global_backgrounds = backgrounds
             .iter()
             .filter(|b| b.scope == BeliefScope::Global)
