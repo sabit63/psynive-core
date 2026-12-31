@@ -969,6 +969,212 @@ fn shared_open_rejects_the_version_without_piece_progress() {
 }
 
 #[test]
+fn inspect_access_rejects_invalid_or_cancelled_requests_before_opening() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("missing");
+    let c = &Cancel::new();
+    assert!(matches!(
+        SharedPersona::inspect_access(&dir, "Alice", false, c),
+        Err(Error::Invalid("partner_id"))
+    ));
+    c.cancel();
+    assert!(matches!(
+        SharedPersona::inspect_access(&dir, "alice", true, c),
+        Err(Error::Memory(memnive_core::Error::Cancelled))
+    ));
+    assert!(SharedPersona::inspect_access(&dir, "alice", true, &Cancel::new()).is_err());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn inspect_access_requires_an_imported_seed_without_creating_files() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("persona");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("persona.db");
+    let inspect = || SharedPersona::inspect_access(&dir, "alice", true, &Cancel::new());
+    assert!(inspect().is_err());
+    assert!(!path.exists());
+    std::fs::File::create(&path).unwrap();
+    assert!(matches!(inspect(), Err(Error::SeedMissing)));
+    assert_eq!(path.metadata().unwrap().len(), 0);
+    assert_eq!(dir.read_dir().unwrap().count(), 1);
+
+    let core = Arc::new(Core::open(root.path().join("host.db")).unwrap());
+    let _sdk = SharedPersona::open(&dir, core).unwrap();
+    let before = dir.read_dir().unwrap().count();
+    assert!(matches!(inspect(), Err(Error::SeedMissing)));
+    assert_eq!(dir.read_dir().unwrap().count(), before);
+}
+
+#[test]
+fn inspect_access_preserves_a_wal_beside_an_empty_database() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("persona.db");
+    let wal = dir.path().join("persona.db-wal");
+    std::fs::File::create(&db).unwrap();
+    std::fs::write(&wal, b"recovery evidence").unwrap();
+    assert!(matches!(
+        SharedPersona::inspect_access(dir.path(), "alice", false, &Cancel::new()),
+        Err(Error::Invalid("persona.db"))
+    ));
+    assert_eq!(std::fs::read(wal).unwrap(), b"recovery evidence");
+    assert_eq!(db.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn inspect_access_uses_seed_without_migrating_a_missing_direction_table() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    sdk.import_seed(&Seed {
+        learning_direction: Some("Listen first".into()),
+        ..seed()
+    })
+    .unwrap();
+    let expected = sdk.effective_learning_direction().unwrap();
+    sdk.0
+        .db
+        .execute("DROP TABLE learning_direction_override", [])
+        .unwrap();
+    let snapshot =
+        SharedPersona::inspect_access(dir.path(), "alice", true, &Cancel::new()).unwrap();
+    let direction = snapshot.learning_direction.unwrap();
+    assert_eq!(direction, expected);
+    assert_eq!(direction.source, LearningDirectionSource::Seed);
+    assert_eq!(direction.revision, 0);
+    assert_eq!(direction.updated_at, None);
+    assert!(
+        !sdk.0
+            .db
+            .table_exists(None, "learning_direction_override")
+            .unwrap()
+    );
+}
+
+#[test]
+fn inspect_access_reads_committed_state_during_a_live_wal_write() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    save(&sdk, "chat", 1, "first", "ok");
+    // Keep all file access inside SQLite so closing a raw fd cannot drop POSIX locks.
+    let inspect =
+        || SharedPersona::inspect_access(dir.path(), "alice", false, &Cancel::new()).unwrap();
+    let tx = sdk.0.db.unchecked_transaction().unwrap();
+    tx.execute("UPDATE shared_turn SET text_state = 'releasing'", [])
+        .unwrap();
+    assert!(!inspect().has_pending_release);
+    tx.commit().unwrap();
+    assert!(inspect().has_pending_release);
+    sdk.0.finish_releases(&Cancel::new()).unwrap();
+    assert!(!inspect().has_pending_release);
+}
+
+#[test]
+fn inspect_access_matches_seed_bindings_and_each_direction_source() {
+    let dir = tempdir().unwrap();
+    let c = &Cancel::new();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    sdk.import_seed(&Seed {
+        learning_direction: Some("Listen first".into()),
+        ..seed()
+    })
+    .unwrap();
+    save(&sdk, "chat", 1, "first", "ok");
+    sdk.ensure_notes_scope("bob", c).unwrap();
+    let check = |source| {
+        let direction = sdk.effective_learning_direction().unwrap();
+        assert_eq!(direction.source, source);
+        let snapshot = SharedPersona::inspect_access(dir.path(), "alice", true, c).unwrap();
+        assert_eq!(
+            snapshot.seed,
+            SharedPersona::inspect_seed(dir.path()).unwrap()
+        );
+        assert_eq!(
+            snapshot.bindings,
+            SharedPersona::inspect_scope_bindings(dir.path()).unwrap()
+        );
+        assert!(!snapshot.has_uncleaned_forgetting);
+        assert!(!snapshot.has_pending_release);
+        assert_eq!(snapshot.learning_direction.as_ref(), Some(&direction));
+        assert_eq!(
+            SharedPersona::inspect_access(dir.path(), "alice", false, c).unwrap(),
+            SharedAccessSnapshot {
+                learning_direction: None,
+                ..snapshot
+            }
+        );
+        direction.state_version
+    };
+    let version = check(LearningDirectionSource::Seed);
+    let _ = sdk
+        .set_learning_direction("Ask questions", version, c)
+        .unwrap();
+    let version = check(LearningDirectionSource::Override);
+    let _ = sdk.clear_learning_direction(version, c).unwrap();
+    check(LearningDirectionSource::Cleared);
+}
+
+#[test]
+fn inspect_access_reports_pending_work_without_changing_files_or_resuming_it() {
+    let root = tempdir().unwrap();
+    let dir = root.path().join("persona");
+    let core = Arc::new(Core::open(root.path().join("host.db")).unwrap());
+    let c = &Cancel::new();
+    let mut sdk = SharedPersona::open(&dir, core.clone()).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    save(&sdk, "chat", 1, "first", "ok");
+    let id = sdk.record_note("bob", "forget me", 10, c).unwrap();
+    interrupt_after_commit(&mut sdk.0, "bob", &[id]);
+    let pending = SharedPersona::inspect_access(&dir, "alice", false, c).unwrap();
+    assert!(pending.has_uncleaned_forgetting);
+    assert!(!pending.has_pending_release);
+    sdk.0
+        .db
+        .execute("UPDATE shared_turn SET text_state = 'releasing'", [])
+        .unwrap();
+
+    // Leave the committed WAL on disk, then close all handles before reading bytes.
+    sdk.0
+        .db
+        .set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+    drop(sdk);
+    let files = || {
+        ["persona.db", "persona.db-wal"].map(|name| {
+            let path = dir.join(name);
+            let modified = path.metadata().unwrap().modified().unwrap();
+            (modified, std::fs::read(path).unwrap())
+        })
+    };
+    let before = files();
+    for include_direction in [false, true] {
+        for partner in ["alice", "bob"] {
+            let snapshot =
+                SharedPersona::inspect_access(&dir, partner, include_direction, c).unwrap();
+            assert!(snapshot.has_uncleaned_forgetting);
+            assert_eq!(snapshot.has_pending_release, partner == "alice");
+            assert!(
+                files() == before,
+                "inspection changed persona.db or its WAL"
+            );
+        }
+    }
+
+    // A normal open completes both the release and its prerequisite cleanup.
+    let _sdk = SharedPersona::open(&dir, core).unwrap();
+    let snapshot = SharedPersona::inspect_access(&dir, "alice", false, c).unwrap();
+    assert!(!snapshot.has_pending_release);
+    assert!(!snapshot.has_uncleaned_forgetting);
+}
+
+#[test]
 fn inspect_scope_bindings_without_core_rejects_cross_table_duplicates() {
     let dir = tempdir().unwrap();
     let c = &Cancel::new();
@@ -990,6 +1196,10 @@ fn inspect_scope_bindings_without_core_rejects_cross_table_duplicates() {
         SharedPersona::inspect_scope_bindings(dir.path()),
         Err(Error::Invalid("scope binding"))
     ));
+    assert!(matches!(
+        SharedPersona::inspect_access(dir.path(), "alice", false, c),
+        Err(Error::Invalid("scope binding"))
+    ));
 }
 
 #[test]
@@ -1008,6 +1218,10 @@ fn inspect_scope_bindings_does_not_create_or_migrate() {
     db.execute("CREATE TABLE unknown(id)", []).unwrap();
     for version in [0, 1, 2, 0x5053_0004] {
         db.pragma_update(None, "user_version", version).unwrap();
+        assert!(matches!(
+            SharedPersona::inspect_access(dir.path(), "alice", false, &Cancel::new()),
+            Err(Error::UnsupportedSchema { found, expected: SHARED_VERSION }) if found == version
+        ));
         assert!(matches!(SharedPersona::inspect_scope_bindings(dir.path()),
             Err(Error::UnsupportedSchema { found, expected: SHARED_VERSION }) if found == version));
     }
@@ -1021,6 +1235,10 @@ fn inspect_scope_bindings_refuses_symlinks() {
     std::fs::File::create(&target).unwrap();
     std::os::unix::fs::symlink(target, dir.path().join("persona.db")).unwrap();
     assert!(SharedPersona::inspect_scope_bindings(dir.path()).is_err());
+    assert!(matches!(
+        SharedPersona::inspect_access(dir.path(), "alice", false, &Cancel::new()),
+        Err(Error::Sqlite(rusqlite::Error::SqliteFailure(_, None)))
+    ));
 }
 
 #[test]

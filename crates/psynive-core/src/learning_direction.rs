@@ -1,5 +1,5 @@
 use crate::{Error, Psynive, Result, history::version};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 /// How the current guidance was selected, even when the seed has no direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +116,38 @@ impl LearningDirectionEvent {
     }
 }
 
+pub(crate) fn effective_direction(
+    db: &Connection,
+    seed_direction: impl FnOnce() -> Result<Option<String>>,
+) -> Result<EffectiveLearningDirection> {
+    // Older stores acquire the override table on their next writable open.
+    let sql = if db.table_exists(None, "learning_direction_override")? {
+        "SELECT p.state_version, coalesce(d.mode, 'seed'), d.statement,
+                coalesce(d.revision, 0), d.updated_at
+         FROM persona p LEFT JOIN learning_direction_override d ON d.id = p.id
+         WHERE p.id = 1"
+    } else {
+        "SELECT state_version, 'seed', NULL, 0, NULL FROM persona WHERE id = 1"
+    };
+    let mut query = db.prepare_cached(sql)?;
+    let mut rows = query.query([])?;
+    let row = rows.next()?.ok_or(Error::SeedMissing)?;
+    use LearningDirectionSource::*;
+    let (source, statement) = match row.get::<_, String>(1)?.as_str() {
+        "seed" => (Seed, seed_direction()?),
+        "override" => (Override, Some(row.get(2)?)),
+        "cleared" => (Cleared, None),
+        _ => return Err(Error::Invalid("learning_direction_override.mode")),
+    };
+    Ok(EffectiveLearningDirection {
+        state_version: version(row.get(0)?)?,
+        statement,
+        source,
+        revision: direction_revision(row.get(3)?)?,
+        updated_at: row.get(4)?,
+    })
+}
+
 impl Psynive {
     /// Checks seed or override text without opening a persona. Multiple lines are allowed.
     ///
@@ -136,30 +168,7 @@ impl Psynive {
     /// # Errors
     /// Fails for a missing seed or unreadable persona state.
     pub fn effective_learning_direction(&self) -> Result<EffectiveLearningDirection> {
-        // A single statement also works inside the consolidation material transaction.
-        // Only the immutable seed can be read from the cache.
-        let mut query = self.db.prepare_cached(
-            "SELECT p.state_version, coalesce(d.mode, 'seed'), d.statement,
-                    coalesce(d.revision, 0), d.updated_at
-             FROM persona p LEFT JOIN learning_direction_override d ON d.id = p.id
-             WHERE p.id = 1",
-        )?;
-        let mut rows = query.query([])?;
-        let row = rows.next()?.ok_or(Error::SeedMissing)?;
-        use LearningDirectionSource::*;
-        let (source, statement) = match row.get::<_, String>(1)?.as_str() {
-            "seed" => (Seed, self.seed_ref()?.learning_direction.clone()),
-            "override" => (Override, Some(row.get(2)?)),
-            "cleared" => (Cleared, None),
-            _ => return Err(Error::Invalid("learning_direction_override.mode")),
-        };
-        Ok(EffectiveLearningDirection {
-            state_version: version(row.get(0)?)?,
-            statement,
-            source,
-            revision: direction_revision(row.get(3)?)?,
-            updated_at: row.get(4)?,
-        })
+        effective_direction(&self.db, || Ok(self.seed_ref()?.learning_direction.clone()))
     }
 
     /// Overrides the direction for future replies and ordinary merges.
