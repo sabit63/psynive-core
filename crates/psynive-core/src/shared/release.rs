@@ -51,7 +51,7 @@ impl SharedPersona {
     /// failure. Opening the persona or reading originals resumes a committed
     /// release. Reads that skip recovery include [`Self::consolidation_status`],
     /// [`Self::llm_usage`], [`Self::llm_usage_by_interval`] and all `inspect_*`
-    /// methods ([`Self::inspect_seed`], [`Self::inspect_scope_bindings`],
+    /// methods ([`Self::inspect_access`], [`Self::inspect_seed`], [`Self::inspect_scope_bindings`],
     /// [`Self::inspect_llm_usage`] and [`Self::inspect_llm_usage_by_interval`]).
     pub fn release_turn_text(
         &self,

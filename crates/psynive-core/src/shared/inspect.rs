@@ -1,11 +1,27 @@
 use super::{ScopePurpose, SharedPersona, parse_bindings, shared_scopes};
 use crate::{
-    Cancel, Error, LearningLeaseToken, LlmUsageInterval, LlmUsageSummary, Period, Result, Seed,
+    Cancel, EffectiveLearningDirection, Error, LearningLeaseToken, LlmUsageInterval,
+    LlmUsageSummary, Period, Psynive, Result, Seed, learning_direction,
 };
 use memnive_core::ScopeId;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::path::Path;
 use std::time::Duration;
+
+/// Persona state for host access checks, read in one transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedAccessSnapshot {
+    /// The imported seed.
+    pub seed: Seed,
+    /// All registered scopes and their purposes, across partners.
+    pub bindings: Vec<(ScopeId, ScopePurpose)>,
+    /// Whether any forgotten input still needs cleanup in the host store.
+    pub has_uncleaned_forgetting: bool,
+    /// Whether the requested partner has a turn awaiting text release.
+    pub has_pending_release: bool,
+    /// Present only when requested, including for a cleared direction.
+    pub learning_direction: Option<EffectiveLearningDirection>,
+}
 
 fn with_shared_db<T>(
     dir: &Path,
@@ -50,23 +66,77 @@ fn with_shared_db<T>(
     })
 }
 
+fn inspected_seed(db: &Connection, version: i32) -> Result<Seed> {
+    if version == 0 {
+        return Err(Error::SeedMissing);
+    }
+    Psynive::read_seed(db)
+}
+
 impl SharedPersona {
     /// Reads this persona's seed without opening the host store or resuming releases.
     ///
     /// # Errors
     /// Returns [`Error::SeedMissing`] when the database has no imported seed.
     pub fn inspect_seed(dir: &Path) -> Result<Seed> {
+        with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, inspected_seed)
+    }
+
+    /// Reads access state from `persona.db` without opening the host store,
+    /// migrating the database or resuming releases or forgetting.
+    /// `has_pending_release` covers only `partner`. Another partner's pending
+    /// release can still trigger recovery or [`Error::Leased`] on [`Self::open`].
+    /// SQLite may update WAL read marks in `persona.db-shm`. Inspection leaves
+    /// persona state, `persona.db` and existing WAL contents unchanged.
+    ///
+    /// # Errors
+    /// Returns [`Error::SeedMissing`] for an empty, unversioned database or a
+    /// missing seed. Fails for an invalid partner or binding, cancellation,
+    /// an unsupported schema, an empty database file with a WAL or a read error.
+    pub fn inspect_access(
+        dir: &Path,
+        partner: &str,
+        include_direction: bool,
+        cancel: &Cancel,
+    ) -> Result<SharedAccessSnapshot> {
+        Psynive::validate_partner_id(partner)?;
+        cancel.check()?;
+        // SQLite can discard a recovery WAL when opening a zero-length database.
+        if dir
+            .join("persona.db")
+            .symlink_metadata()
+            .map_err(Error::Io)?
+            .len()
+            == 0
+            && dir.join("persona.db-wal").try_exists().map_err(Error::Io)?
+        {
+            return Err(Error::Invalid("persona.db"));
+        }
         with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, |db, version| {
-            if version == 0 {
-                return Err(Error::SeedMissing);
-            }
-            let json: String = db
-                .query_row("SELECT seed_json FROM persona WHERE id = 1", [], |row| {
-                    row.get(0)
-                })
-                .optional()?
-                .ok_or(Error::SeedMissing)?;
-            Ok(serde_json::from_str(&json)?)
+            let seed = inspected_seed(db, version)?;
+            let bindings = parse_bindings(shared_scopes(db, cancel)?)?;
+            let (has_uncleaned_forgetting, has_pending_release) = db.query_row(
+                "SELECT EXISTS (SELECT 1 FROM forgotten_input WHERE memory_cleaned = 0),
+                        EXISTS (SELECT 1 FROM shared_turn
+                                WHERE partner_id = ?1 AND text_state = 'releasing')",
+                [partner],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let learning_direction = if include_direction {
+                Some(learning_direction::effective_direction(db, || {
+                    Ok(seed.learning_direction.clone())
+                })?)
+            } else {
+                None
+            };
+            cancel.check()?;
+            Ok(SharedAccessSnapshot {
+                seed,
+                bindings,
+                has_uncleaned_forgetting,
+                has_pending_release,
+                learning_direction,
+            })
         })
     }
 

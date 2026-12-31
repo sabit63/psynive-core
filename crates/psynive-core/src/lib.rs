@@ -141,8 +141,8 @@ pub use reflection::{
 };
 pub use shared::{
     BeliefEvidenceItem, BeliefEvidencePage, ContextDelivery, ConversationPage, ConversationSession,
-    ConversationTurn, HistoryEvent, HistoryPage, ScopePurpose, SharedPersona, SharedTurnSelection,
-    TurnMessage, is_shared_scope_name,
+    ConversationTurn, HistoryEvent, HistoryPage, ScopePurpose, SharedAccessSnapshot, SharedPersona,
+    SharedTurnSelection, TurnMessage, is_shared_scope_name,
 };
 pub use usage::{LlmUsageInterval, LlmUsageStage, LlmUsageSummary};
 pub use value::{ValueState, ValueTrace};

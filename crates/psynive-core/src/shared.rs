@@ -6,6 +6,7 @@ mod turn;
 #[cfg(test)]
 pub(crate) use read::BELIEF_EVIDENCE;
 
+pub use inspect::SharedAccessSnapshot;
 pub use read::{
     BeliefEvidenceItem, BeliefEvidencePage, ConversationPage, ConversationSession,
     ConversationTurn, HistoryEvent, HistoryPage,
