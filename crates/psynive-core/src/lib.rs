@@ -290,7 +290,7 @@ fn schema_ready(db: &Connection, shared: bool) -> Result<bool> {
              ('table', 'removed_piece_value'), ('table', 'removed_piece_belief'),
              ('table', 'reflection_input_rejected'), ('table', 'learning_direction_override'),
              ('table', 'learning_direction_event'), ('table', 'reflection_probe'),
-             ('table', 'vector_lease'),
+             ('table', 'vector_lease'), ('table', 'persona_icon'),
              ('index', 'forgotten_input_uncleaned'), ('index', 'trace_by_partner'),
              ('index', 'trace_by_session'), ('index', 'trace_unreviewed'),
              ('index', 'trace_unreviewed_by_partner'), ('index', 'belief_replacement_by_replaces'),
@@ -511,6 +511,45 @@ impl Psynive {
         if inserted != 0 {
             self.seed.get_or_init(|| seed.clone());
         }
+        Ok(())
+    }
+
+    /// Reads the stored PNG, if any.
+    ///
+    /// # Errors
+    /// Fails if the database cannot be read.
+    pub fn icon(&self) -> Result<Option<Vec<u8>>> {
+        Self::read_icon(&self.db)
+    }
+
+    fn read_icon(db: &Connection) -> Result<Option<Vec<u8>>> {
+        Ok(db
+            .query_row("SELECT png FROM persona_icon WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Stores a caller-validated PNG of at most 96 KiB after seed import.
+    ///
+    /// # Errors
+    /// Fails on empty or oversized data, a missing persona or a database error.
+    pub fn set_icon(&self, png: &[u8]) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO persona_icon(id, png) VALUES (1, ?)
+             ON CONFLICT(id) DO UPDATE SET png = excluded.png",
+            [png],
+        )?;
+        Ok(())
+    }
+
+    /// Clears the icon, if present.
+    ///
+    /// # Errors
+    /// Fails if the database cannot be updated.
+    pub fn clear_icon(&self) -> Result<()> {
+        self.db
+            .execute("DELETE FROM persona_icon WHERE id = 1", [])?;
         Ok(())
     }
 

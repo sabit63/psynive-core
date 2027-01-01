@@ -221,6 +221,30 @@ impl SharedPersona {
         self.ready(&Cancel::new())?.seed()
     }
 
+    /// Reads the stored PNG, if any.
+    ///
+    /// # Errors
+    /// Fails on release recovery or database errors.
+    pub fn icon(&self) -> Result<Option<Vec<u8>>> {
+        self.ready(&Cancel::new())?.icon()
+    }
+
+    /// Stores a caller-validated PNG as in [`Psynive::set_icon`].
+    ///
+    /// # Errors
+    /// Fails on recovery or storage errors, a missing persona or invalid size.
+    pub fn set_icon(&self, png: &[u8]) -> Result<()> {
+        self.ready(&Cancel::new())?.set_icon(png)
+    }
+
+    /// Clears the icon, if present.
+    ///
+    /// # Errors
+    /// Fails on release recovery or database errors.
+    pub fn clear_icon(&self) -> Result<()> {
+        self.ready(&Cancel::new())?.clear_icon()
+    }
+
     /// Extracts this persona's original seed and global backgrounds in [`Psynive::seed_template`] order.
     ///
     /// Background pages do not share a single snapshot. The caller must prevent
