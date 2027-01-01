@@ -61,6 +61,24 @@ fn context(sdk: &SharedPersona, c: &Cancel) -> TurnContext {
 }
 
 #[test]
+fn shared_icon_inspection_leaves_older_stores_untouched() {
+    let dir = tempdir().unwrap();
+    let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());
+    let sdk = SharedPersona::open(dir.path(), core).unwrap();
+    sdk.import_seed(&seed()).unwrap();
+    sdk.set_icon(b"icon").unwrap();
+    assert_eq!(
+        SharedPersona::inspect_icon(dir.path()).unwrap(),
+        sdk.icon().unwrap()
+    );
+    sdk.clear_icon().unwrap();
+    assert_eq!(SharedPersona::inspect_icon(dir.path()).unwrap(), None);
+    sdk.0.db.execute("DROP TABLE persona_icon", []).unwrap();
+    assert_eq!(SharedPersona::inspect_icon(dir.path()).unwrap(), None);
+    assert!(!sdk.0.db.table_exists(None, "persona_icon").unwrap());
+}
+
+#[test]
 fn shared_background_import_resumes_after_reopening_without_duplicates() {
     let dir = tempdir().unwrap();
     let core = Arc::new(Core::open(dir.path().join("host.db")).unwrap());

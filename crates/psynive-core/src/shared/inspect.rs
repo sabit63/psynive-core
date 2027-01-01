@@ -82,6 +82,19 @@ impl SharedPersona {
         with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, inspected_seed)
     }
 
+    /// Reads the icon without opening the host store or repairing older schemas.
+    ///
+    /// # Errors
+    /// Fails if the database cannot be read or uses an unsupported schema.
+    pub fn inspect_icon(dir: &Path) -> Result<Option<Vec<u8>>> {
+        with_shared_db(dir, OpenFlags::SQLITE_OPEN_READ_ONLY, |db, _| {
+            if !db.table_exists(None, "persona_icon")? {
+                return Ok(None);
+            }
+            Psynive::read_icon(db)
+        })
+    }
+
     /// Reads access state from `persona.db` without opening the host store,
     /// migrating the database or resuming releases or forgetting.
     /// `has_pending_release` covers only `partner`. Another partner's pending

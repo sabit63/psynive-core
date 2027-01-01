@@ -660,6 +660,40 @@ fn seed_trait_without_id_fails_to_deserialize() {
 }
 
 #[test]
+fn icon_survives_reopening_and_can_be_replaced_and_cleared() {
+    let (dir, sdk) = setup();
+    assert_eq!(sdk.icon().unwrap(), None);
+    sdk.set_icon(b"first").unwrap();
+    sdk.set_icon(b"second").unwrap();
+    assert!(sdk.set_icon(&vec![0; 96 * 1024 + 1]).is_err());
+    drop(sdk);
+    let reopened = Psynive::open(dir.path()).unwrap();
+    assert_eq!(reopened.icon().unwrap().unwrap(), b"second");
+    reopened.clear_icon().unwrap();
+    reopened.clear_icon().unwrap();
+    assert_eq!(reopened.icon().unwrap(), None);
+}
+
+#[test]
+fn opening_current_schema_repairs_the_missing_icon_table() {
+    let (dir, sdk) = setup();
+    sdk.db.execute("DROP TABLE persona_icon", []).unwrap();
+    drop(sdk);
+    let reopened = Psynive::open(dir.path()).unwrap();
+    assert_eq!(reopened.seed().unwrap(), seed());
+    assert_eq!(reopened.icon().unwrap(), None);
+    reopened.set_icon(b"icon").unwrap();
+    assert_eq!(reopened.icon().unwrap().unwrap(), b"icon");
+    assert_eq!(
+        reopened
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn persona_schema_version_is_set_and_survives_reopening() {
     let (dir, sdk) = setup();
     let schema_version = |sdk: &Psynive| {
