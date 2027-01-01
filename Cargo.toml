@@ -14,7 +14,7 @@ repository = "https://github.com/sabit63/psynive-core"
 publish = false
 
 [workspace.dependencies]
-memnive-core = { git = "https://github.com/sabit63/memnive-core", rev = "2e794802d15fa766162ef69695e8a5812e2171f7" }
+memnive-core = { git = "https://github.com/sabit63/memnive-core", rev = "13df5a188521f1fdcf16c75a0e98cafc97508b58" }
 psynive-core = { path = "crates/psynive-core" }
 psynive-ops = { path = "crates/psynive-ops" }
 
